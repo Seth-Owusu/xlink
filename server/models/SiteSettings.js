@@ -1,0 +1,78 @@
+import mongoose from "mongoose";
+
+const advertisementSchema = new mongoose.Schema(
+  {
+    id: { type: String, required: true, trim: true, maxlength: 64 },
+    title: { type: String, required: true, trim: true, maxlength: 100 },
+    description: { type: String, trim: true, maxlength: 500, default: "" },
+    imageUrl: { type: String, trim: true, maxlength: 2048, default: "" },
+    linkUrl: { type: String, trim: true, maxlength: 2048, default: "" },
+    enabled: { type: Boolean, default: true },
+  },
+  { _id: false, strict: "throw" },
+);
+
+const portalLayoutSchema = new mongoose.Schema(
+  {
+    sectionOrder: {
+      type: String,
+      enum: [
+        "hero-advertisements-packages",
+        "hero-packages-advertisements",
+        "advertisements-hero-packages",
+        "advertisements-packages-hero",
+        "packages-hero-advertisements",
+        "packages-advertisements-hero",
+      ],
+      default: "hero-advertisements-packages",
+    },
+    heroAlignment: { type: String, enum: ["left", "center"], default: "left" },
+    heroHeight: { type: String, enum: ["compact", "standard", "tall"], default: "standard" },
+    advertPosition: { type: String, enum: ["left", "center", "right"], default: "center" },
+    advertSize: { type: String, enum: ["small", "medium", "large"], default: "medium" },
+    packageColumns: { type: Number, enum: [1, 2, 3, 4], default: 3 },
+    theme: { type: String, enum: ["original", "ocean", "forest", "sunset"], default: "original" },
+    typography: { type: String, enum: ["system", "modern", "classic"], default: "system" },
+  },
+  { _id: false, strict: "throw" },
+);
+
+const siteSettingsSchema = new mongoose.Schema(
+  {
+    key: { type: String, required: true, unique: true, default: "default", maxlength: 40 },
+    businessName: { type: String, trim: true, maxlength: 100, default: "XLINK HOTSPOT" },
+    businessContact: { type: String, trim: true, maxlength: 30, default: "" },
+    supportPhone: { type: String, trim: true, maxlength: 30, default: "" },
+    supportHours: { type: String, trim: true, maxlength: 100, default: "" },
+    wifiSsid: { type: String, trim: true, maxlength: 32, default: "XLINK HOTSPOT" },
+    currency: { type: String, enum: ["GHS"], default: "GHS" },
+    timezone: { type: String, trim: true, maxlength: 80, default: "Africa/Accra" },
+    customerCompensationRatePercent: { type: Number, min: 0, max: 100, default: 0 },
+    logoUrl: { type: String, trim: true, maxlength: 2048, default: "" },
+    portalName: { type: String, trim: true, maxlength: 100, default: "XLINK HOTSPOT" },
+    heroTitle: { type: String, trim: true, maxlength: 100, default: "Stay Connected for Less." },
+    portalMessage: { type: String, trim: true, maxlength: 500, default: "" },
+    images: {
+      heroUrl: { type: String, trim: true, maxlength: 2048, default: "" },
+      packagesUrl: { type: String, trim: true, maxlength: 2048, default: "" },
+    },
+    packageDisplayEnabled: { type: Boolean, default: true },
+    layout: { type: portalLayoutSchema, default: () => ({}) },
+    advertScrollDurationSeconds: { type: Number, min: 3, max: 60, default: 5 },
+    advertisements: {
+      type: [advertisementSchema],
+      default: [],
+      validate: {
+        validator: (value) => value.length <= 50,
+        message: "A maximum of 50 adverts can be configured.",
+      },
+    },
+    paymentSettings: {
+      callbackUrl: { type: String, trim: true, maxlength: 2048, default: "" },
+      publicEnabled: { type: Boolean, default: false },
+    },
+  },
+  { timestamps: true, strict: "throw" },
+);
+
+export const SiteSettings = mongoose.model("SiteSettings", siteSettingsSchema);

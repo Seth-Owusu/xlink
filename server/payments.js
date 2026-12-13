@@ -1,0 +1,600 @@
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import express from "express";
+import mongoose from "mongoose";
+import { Customer } from "./models/Customer.js";
+import { Package } from "./models/Package.js";
+import { Router } from "./models/Router.js";
+import { SiteSettings } from "./models/SiteSettings.js";
+import { Transaction } from "./models/Transaction.js";
+import { HttpError } from "./errors.js";
+import {
+  createAccessCredentials,
+  decryptAccessCredentials,
+  encryptAccessCredentials,
+} from "./accessCredentials.js";
+
+const paystackBaseUrl = "https://api.paystack.co";
+
+export function createPaymentRouter({
+  paymentRepository = {
+    create: (input) => Transaction.create(input),
+    findByReference: (reference) =>
+      Transaction.findOne({ reference }).select("+accessCredentialsEncrypted"),
+    updatePending: (reference, update) =>
+      Transaction.findOneAndUpdate(
+        { reference, status: "pending" },
+        { $set: update },
+        { new: true, runValidators: true },
+      ),
+    markPaid: (reference, verifiedAt, credentialData) =>
+      Transaction.findOneAndUpdate(
+        { reference, status: "pending" },
+        { $set: { status: "success", verifiedAt, ...credentialData } },
+        { new: true, runValidators: true },
+      ).select("+accessCredentialsEncrypted"),
+    markActivation: (id, status, errorCode = null) =>
+      Transaction.findByIdAndUpdate(
+        id,
+        { $set: { activationStatus: status, errorCode }, $inc: { activationAttempts: 1 } },
+        { new: true, runValidators: true },
+      ),
+    markSms: (id, status, errorCode = null) =>
+      Transaction.findByIdAndUpdate(
+        id,
+        { $set: { smsStatus: status, smsErrorCode: errorCode } },
+        { new: true, runValidators: true },
+      ),
+    consumeAutoConnect: (reference, tokenHash) =>
+      Transaction.findOneAndUpdate(
+        {
+          reference,
+          status: "success",
+          activationStatus: "active",
+          autoConnectTokenHash: tokenHash,
+          autoConnectUsedAt: null,
+        },
+        {
+          $set: { autoConnectUsedAt: new Date() },
+          $unset: { autoConnectTokenHash: 1 },
+        },
+        { new: true, runValidators: true },
+      ).select("+accessCredentialsEncrypted"),
+  },
+  packageRepository = {
+    findEnabledById: (id) => Package.findOne({ _id: id, enabled: true }).lean(),
+  },
+  paymentRouterId = process.env.ROUTER_CONNECTOR_ROUTER_ID,
+  paymentRouterRepository = {
+    findEnabledMikroTikById: (id) =>
+      Router.findOne({ _id: id, enabled: true, vendor: "mikrotik" }).lean(),
+  },
+  customerRepository = {
+    findOrCreate: (phoneNumber) =>
+      Customer.findOneAndUpdate(
+        { phoneNumber },
+        { $setOnInsert: { phoneNumber, status: "active" } },
+        { new: true, upsert: true, setDefaultsOnInsert: true },
+      ),
+  },
+  compensationSettingsRepository = {
+    async getCustomerCompensationRatePercent() {
+      if (mongoose.connection.readyState !== 1) return 0;
+      const settings = await SiteSettings.findOne({ key: "default" })
+        .select("customerCompensationRatePercent")
+        .lean();
+      return settings?.customerCompensationRatePercent ?? 0;
+    },
+  },
+  accessProvisioning,
+  smsSender,
+  paystackSecretKey = process.env.PAYSTACK_SECRET_KEY,
+  credentialEncryptionKey = process.env.ACCESS_CREDENTIAL_ENCRYPTION_KEY,
+  callbackUrl = process.env.PAYSTACK_CALLBACK_URL,
+  fetchImpl = globalThis.fetch,
+} = {}) {
+  const router = express.Router();
+
+  router.post("/initialize", express.json({ limit: "16kb", strict: true }), async (request, response, next) => {
+    try {
+      const {
+        packageId,
+        phone,
+        recipientPhone,
+        buyingForSomeoneElse,
+        email,
+        autoConnectToken,
+      } = request.body ?? {};
+      if (
+        Object.keys(request.body ?? {}).some((key) =>
+          !["packageId", "phone", "recipientPhone", "buyingForSomeoneElse", "email", "autoConnectToken"].includes(key),
+        ) ||
+        typeof packageId !== "string" ||
+        !mongoose.isValidObjectId(packageId) ||
+        typeof phone !== "string" ||
+        typeof buyingForSomeoneElse !== "boolean" ||
+        (buyingForSomeoneElse && typeof recipientPhone !== "string") ||
+        (recipientPhone !== undefined && typeof recipientPhone !== "string") ||
+        (autoConnectToken !== undefined &&
+          (typeof autoConnectToken !== "string" || !/^[a-f0-9]{64}$/i.test(autoConnectToken))) ||
+        typeof email !== "string" ||
+        !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ||
+        email.length > 254
+      ) {
+        throw new HttpError(400, "Provide a valid package, buyer mobile number, purchase recipient, and email address.");
+      }
+
+      const buyerPhone = normalizeGhanaPhone(phone);
+      const accessPhone = buyingForSomeoneElse
+        ? normalizeGhanaPhone(recipientPhone)
+        : buyerPhone;
+      if (
+        !accessProvisioning ||
+        typeof accessProvisioning.isReady !== "function" ||
+        typeof accessProvisioning.activate !== "function"
+      ) {
+        throw new HttpError(503, "Online checkout is disabled until a live hotspot router is configured.");
+      }
+      const plan = await packageRepository.findEnabledById(packageId);
+      if (!plan) throw new HttpError(404, "The selected package is unavailable.");
+
+      if (!mongoose.isValidObjectId(paymentRouterId)) {
+        throw new HttpError(503, "Online checkout is disabled until its RouterOS target is configured.");
+      }
+      const paymentRouter = await paymentRouterRepository.findEnabledMikroTikById(paymentRouterId);
+      if (!paymentRouter) {
+        throw new HttpError(503, "The configured payment router is unavailable or disabled.");
+      }
+      if (!(await accessProvisioning.isReady(plan, paymentRouter))) {
+        throw new HttpError(503, "Online checkout is disabled until a live hotspot router is configured.");
+      }
+      if (!smsSender || typeof smsSender.send !== "function") {
+        throw new HttpError(503, "Online checkout is disabled until purchase SMS delivery is configured.");
+      }
+      if (typeof credentialEncryptionKey !== "string" || credentialEncryptionKey.length < 32) {
+        throw new HttpError(503, "Online checkout is disabled until access credential encryption is configured.");
+      }
+      if (!paystackSecretKey || !callbackUrl) {
+        throw new HttpError(503, "Online checkout is not configured. No payment has been taken.");
+      }
+      if (typeof fetchImpl !== "function") {
+        throw new HttpError(503, "Payment service is unavailable.");
+      }
+
+      let callback;
+      try {
+        callback = new URL(callbackUrl);
+      } catch {
+        throw new HttpError(503, "The payment return URL is invalid.");
+      }
+      if (
+        callback.protocol !== "https:" &&
+        !(callback.protocol === "http:" && ["localhost", "127.0.0.1", "::1"].includes(callback.hostname))
+      ) {
+        throw new HttpError(503, "The payment return URL must use HTTPS.");
+      }
+
+      const compensationRatePercent =
+        await compensationSettingsRepository.getCustomerCompensationRatePercent();
+      if (
+        typeof compensationRatePercent !== "number" ||
+        !Number.isFinite(compensationRatePercent) ||
+        compensationRatePercent < 0 ||
+        compensationRatePercent > 100
+      ) {
+        throw new HttpError(500, "Customer compensation settings are invalid.");
+      }
+
+      const customer = await customerRepository.findOrCreate(accessPhone);
+      const reference = `XL-${Date.now()}-${randomBytes(8).toString("hex")}`;
+      const transaction = await paymentRepository.create({
+        reference,
+        customerId: customer._id ?? customer.id,
+        buyerPhone,
+        recipientPhone: accessPhone,
+        buyingForSomeoneElse,
+        packageId: plan._id ?? plan.id,
+        routerId: paymentRouter._id ?? paymentRouter.id,
+        packageSnapshot: {
+          name: plan.name,
+          durationSeconds: plan.durationSeconds,
+        },
+        amountPesewas: plan.pricePesewas,
+        compensationRatePercent,
+        compensationPesewas: 0,
+        ...(autoConnectToken
+          ? {
+              autoConnectTokenHash: createHash("sha256")
+                .update(autoConnectToken, "utf8")
+                .digest("hex"),
+            }
+          : {}),
+        currency: "GHS",
+        provider: "paystack",
+        status: "pending",
+        activationStatus: "pending",
+        smsStatus: "pending",
+      });
+
+      let providerResponse;
+      try {
+        providerResponse = await fetchImpl(`${paystackBaseUrl}/transaction/initialize`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${paystackSecretKey}`,
+            "Content-Type": "application/json",
+            Accept: "application/json",
+          },
+          body: JSON.stringify({
+            email,
+            amount: plan.pricePesewas,
+            currency: "GHS",
+            reference,
+            callback_url: callback.toString(),
+            metadata: {
+              buyerPhone,
+              recipientPhone: accessPhone,
+              buyingForSomeoneElse,
+              packageId: String(plan._id ?? plan.id),
+            },
+          }),
+          signal: AbortSignal.timeout(10000),
+        });
+      } catch {
+        await paymentRepository.updatePending(reference, {
+          status: "failed",
+          errorCode: "provider_unavailable",
+        });
+        throw new HttpError(503, "Payment service is temporarily unavailable. No payment was taken.");
+      }
+
+      const providerPayload = await readProviderJson(providerResponse);
+      let authorizationUrl;
+      try {
+        authorizationUrl = new URL(providerPayload?.data?.authorization_url);
+      } catch {
+        authorizationUrl = null;
+      }
+      if (
+        !providerResponse.ok ||
+        providerPayload?.status !== true ||
+        authorizationUrl?.protocol !== "https:" ||
+        authorizationUrl?.hostname !== "checkout.paystack.com" ||
+        typeof providerPayload?.data?.reference !== "string"
+      ) {
+        await paymentRepository.updatePending(reference, {
+          status: "failed",
+          errorCode: "initialization_failed",
+        });
+        throw new HttpError(502, "The payment provider could not start checkout.");
+      }
+      if (providerPayload.data.reference !== reference) {
+        await paymentRepository.updatePending(reference, {
+          status: "failed",
+          errorCode: "reference_mismatch",
+        });
+        throw new HttpError(502, "The payment provider returned an invalid checkout reference.");
+      }
+
+      await paymentRepository.updatePending(reference, {
+        providerReference: providerPayload.data.reference,
+      });
+      response.status(201).json({
+        authorizationUrl: authorizationUrl.toString(),
+        reference,
+      });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.get("/status/:reference", async (request, response, next) => {
+    try {
+      const { reference } = request.params;
+      if (typeof reference !== "string" || !/^XL-\d{13}-[a-f0-9]{16}$/.test(reference)) {
+        throw new HttpError(400, "Invalid payment reference.");
+      }
+      const transaction = await paymentRepository.findByReference(reference);
+      if (!transaction) throw new HttpError(404, "Payment record not found.");
+      response.json({
+        reference: transaction.reference,
+        status: transaction.status,
+        activationStatus: transaction.activationStatus,
+        smsStatus: transaction.smsStatus ?? "not_configured",
+        packageName: transaction.packageSnapshot.name,
+      });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.post(
+    "/auto-connect/:reference",
+    express.json({ limit: "4kb", strict: true }),
+    async (request, response, next) => {
+      try {
+        const { reference } = request.params;
+        const { token, chapId, chapChallenge } = request.body ?? {};
+        if (
+          typeof reference !== "string" ||
+          !/^XL-\d{13}-[a-f0-9]{16}$/.test(reference) ||
+          Object.keys(request.body ?? {}).some(
+            (key) => !["token", "chapId", "chapChallenge"].includes(key),
+          ) ||
+          typeof token !== "string" ||
+          !/^[a-f0-9]{64}$/i.test(token) ||
+          typeof chapId !== "string" ||
+          !/^(?:0|[1-9]\d{0,2})$/.test(chapId) ||
+          Number(chapId) > 255 ||
+          typeof chapChallenge !== "string" ||
+          !/^[a-f0-9]{32}$/i.test(chapChallenge)
+        ) {
+          throw new HttpError(400, "Automatic hotspot sign-in details are invalid.");
+        }
+        if (typeof paymentRepository.consumeAutoConnect !== "function") {
+          throw new HttpError(503, "Automatic hotspot sign-in is unavailable.");
+        }
+        const transaction = await paymentRepository.consumeAutoConnect(
+          reference,
+          createHash("sha256").update(token, "utf8").digest("hex"),
+        );
+        if (!transaction) {
+          throw new HttpError(404, "Automatic hotspot sign-in is unavailable or already used.");
+        }
+        const credentials = transaction.accessCredentialsEncrypted
+          ? decryptAccessCredentials(
+              transaction.accessCredentialsEncrypted,
+              credentialEncryptionKey,
+              transaction.reference,
+            )
+          : null;
+        if (!credentials) {
+          throw new HttpError(500, "Hotspot credentials could not be loaded.");
+        }
+        const chapResponse = createHash("md5")
+          .update(`${chapId}${credentials.password}${chapChallenge}`, "utf8")
+          .digest("hex");
+        response.json({ username: credentials.username, chapResponse });
+      } catch (error) {
+        next(error);
+      }
+    },
+  );
+
+  router.post("/webhook", express.raw({ type: "application/json", limit: "64kb" }), async (request, response, next) => {
+    try {
+      if (!paystackSecretKey || !Buffer.isBuffer(request.body)) {
+        throw new HttpError(400, "Invalid payment notification.");
+      }
+      const signature = request.get("x-paystack-signature");
+      if (!isValidPaystackSignature(request.body, signature, paystackSecretKey)) {
+        throw new HttpError(401, "Invalid payment notification signature.");
+      }
+
+      let event;
+      try {
+        event = JSON.parse(request.body.toString("utf8"));
+      } catch {
+        throw new HttpError(400, "Invalid payment notification.");
+      }
+      if (event?.event !== "charge.success" || typeof event?.data?.reference !== "string") {
+        response.status(200).json({ received: true });
+        return;
+      }
+
+      const transaction = await paymentRepository.findByReference(event.data.reference);
+      if (!transaction) throw new HttpError(404, "Payment record not found.");
+      if (transaction.status === "success") {
+        if (transaction.activationStatus === "failed" && accessProvisioning?.activate) {
+          let credentials = null;
+          try {
+            credentials = transaction.accessCredentialsEncrypted
+              ? decryptAccessCredentials(
+                  transaction.accessCredentialsEncrypted,
+                  credentialEncryptionKey,
+                  transaction.reference,
+                )
+              : null;
+          } catch {
+            credentials = null;
+          }
+          if (credentials) {
+            try {
+              const activation = await accessProvisioning.activate(transaction, credentials);
+              if (
+                activation === true ||
+                (typeof activation === "object" && activation !== null && activation.active === true)
+              ) {
+                await paymentRepository.markActivation(transaction._id ?? transaction.id, "active");
+                transaction.activationStatus = "active";
+              }
+            } catch {
+              // Activation remains failed and can be retried safely from the admin module.
+            }
+          }
+        }
+        const smsStatus = await sendPurchaseSms({
+          transaction,
+          smsSender,
+          paymentRepository,
+          credentialEncryptionKey,
+        });
+        response.status(200).json({ received: true, smsStatus });
+        return;
+      }
+      if (transaction.status !== "pending") {
+        response.status(200).json({ received: true });
+        return;
+      }
+
+      const verified = await verifyWithPaystack({
+        reference: transaction.providerReference ?? transaction.reference,
+        paystackSecretKey,
+        fetchImpl,
+      });
+      if (
+        verified?.status !== true ||
+        verified?.data?.status !== "success" ||
+        verified.data.amount !== transaction.amountPesewas ||
+        verified.data.currency !== "GHS" ||
+        verified.data.reference !== (transaction.providerReference ?? transaction.reference)
+      ) {
+        throw new HttpError(400, "Payment verification did not match the stored transaction.");
+      }
+
+      const credentials = createAccessCredentials();
+      const encryptedCredentials = encryptAccessCredentials(
+        credentials,
+        credentialEncryptionKey,
+        transaction.reference,
+      );
+      const paidTransaction = await paymentRepository.markPaid(transaction.reference, new Date(), {
+        accessUsername: credentials.username,
+        accessCredentialsEncrypted: encryptedCredentials,
+        compensationPesewas: Math.round(
+          transaction.amountPesewas * (transaction.compensationRatePercent ?? 0) / 100,
+        ),
+      });
+      if (!paidTransaction) {
+        response.status(200).json({ received: true });
+        return;
+      }
+
+      let activationStatus = "failed";
+      try {
+        const activation = await accessProvisioning.activate(paidTransaction, credentials);
+        if (
+          activation !== true &&
+          (typeof activation !== "object" || activation === null || activation.active !== true)
+        ) {
+          throw new Error("Hotspot provisioning did not confirm activation.");
+        }
+        await paymentRepository.markActivation(paidTransaction._id ?? paidTransaction.id, "active");
+        activationStatus = "active";
+      } catch (error) {
+        console.error("Paid hotspot purchase could not be activated.", {
+          transactionId: String(paidTransaction._id ?? paidTransaction.id),
+          error: error instanceof Error ? error.name : "Error",
+        });
+        await paymentRepository.markActivation(
+          paidTransaction._id ?? paidTransaction.id,
+          "failed",
+          "activation_failed",
+        );
+      }
+      const smsStatus = await sendPurchaseSms({
+        transaction: { ...paidTransaction, activationStatus },
+        smsSender,
+        paymentRepository,
+        credentialEncryptionKey,
+      });
+      response.status(200).json({
+        received: true,
+        activated: activationStatus === "active",
+        smsStatus,
+      });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  return router;
+}
+
+function normalizeGhanaPhone(value) {
+  const digits = value.replace(/[^\d]/g, "");
+  const normalized = digits.startsWith("233")
+    ? `+${digits}`
+    : digits.startsWith("0")
+      ? `+233${digits.slice(1)}`
+      : `+233${digits}`;
+  if (!/^\+233\d{9}$/.test(normalized)) {
+    throw new HttpError(400, "Enter a valid Ghanaian phone number.");
+  }
+  return normalized;
+}
+
+function isValidPaystackSignature(body, signature, secret) {
+  if (typeof signature !== "string" || !/^[a-f0-9]{128}$/i.test(signature)) return false;
+  const expected = createHmac("sha512", secret).update(body).digest();
+  const received = Buffer.from(signature, "hex");
+  return received.length === expected.length && timingSafeEqual(received, expected);
+}
+
+async function sendPurchaseSms({ transaction, smsSender, paymentRepository, credentialEncryptionKey }) {
+  const transactionId = transaction._id ?? transaction.id;
+  if (transaction.smsStatus === "sent") return "sent";
+  if (!smsSender || typeof smsSender.send !== "function") {
+    await paymentRepository.markSms(transactionId, "not_configured", "sms_provider_not_configured");
+    return "not_configured";
+  }
+
+  const recipientPhone = transaction.recipientPhone ?? transaction.buyerPhone;
+  if (typeof recipientPhone !== "string" || !/^\+233\d{9}$/.test(recipientPhone)) {
+    await paymentRepository.markSms(transactionId, "failed", "recipient_phone_missing");
+    return "failed";
+  }
+
+  const credentials = transaction.accessCredentialsEncrypted
+    ? decryptAccessCredentials(
+        transaction.accessCredentialsEncrypted,
+        credentialEncryptionKey,
+        transaction.reference,
+      )
+    : null;
+  const credentialText = credentials
+    ? ` Wi-Fi login: username ${credentials.username}, password ${credentials.password}.`
+    : "";
+  const accessMessage = transaction.activationStatus === "active"
+    ? `${transaction.packageSnapshot.name} purchase confirmed and Wi-Fi access is active.${credentialText} Reference: ${transaction.reference}.`
+    : `Payment for ${transaction.packageSnapshot.name} is confirmed. Wi-Fi access is still being activated.${credentialText} Reference: ${transaction.reference}.`;
+  try {
+    const result = await smsSender.send({
+      to: recipientPhone,
+      message: accessMessage,
+      idempotencyKey: transaction.reference,
+    });
+    if (result !== true && (typeof result !== "object" || result === null || result.sent !== true)) {
+      throw new Error("SMS provider did not accept the request.");
+    }
+    await paymentRepository.markSms(transactionId, "sent");
+    return "sent";
+  } catch (error) {
+    console.error("Purchase confirmation SMS could not be sent.", {
+      transactionId: String(transactionId),
+      error: error instanceof Error ? error.name : "Error",
+    });
+    await paymentRepository.markSms(transactionId, "failed", "sms_delivery_failed");
+    return "failed";
+  }
+}
+
+async function verifyWithPaystack({ reference, paystackSecretKey, fetchImpl }) {
+  let providerResponse;
+  try {
+    providerResponse = await fetchImpl(
+      `${paystackBaseUrl}/transaction/verify/${encodeURIComponent(reference)}`,
+      {
+        headers: {
+          Authorization: `Bearer ${paystackSecretKey}`,
+          Accept: "application/json",
+        },
+        signal: AbortSignal.timeout(10000),
+      },
+    );
+  } catch {
+    throw new HttpError(503, "Payment verification is temporarily unavailable.");
+  }
+  const payload = await readProviderJson(providerResponse);
+  if (!providerResponse.ok || payload?.status !== true) {
+    throw new HttpError(503, "Payment verification is temporarily unavailable.");
+  }
+  return payload;
+}
+
+async function readProviderJson(response) {
+  try {
+    return await response.json();
+  } catch {
+    return null;
+  }
+}

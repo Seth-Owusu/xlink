@@ -1,0 +1,17 @@
+# XLINK gateway forwarding isolation.
+# This dedicated inet table changes only forwarded traffic involving wg0.
+# Verify the live WireGuard interface name before installation.
+define wg_iface = "wg0"
+
+table inet xlink_gateway {
+    chain forward_guard {
+        type filter hook forward priority -10; policy accept;
+
+        # Explicit peer-to-peer deny; this matches established traffic too.
+        iifname $wg_iface oifname $wg_iface counter drop comment "xlink: block gateway peer forwarding"
+        # No transit from a router peer to any other network.
+        iifname $wg_iface counter drop comment "xlink: block gateway ingress forwarding"
+        # No transit from another network to a router peer.
+        oifname $wg_iface counter drop comment "xlink: block gateway egress forwarding"
+    }
+}
