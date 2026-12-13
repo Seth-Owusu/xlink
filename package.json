@@ -1,0 +1,46 @@
+{
+  "name": "xlink-hotspot",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "engines": {
+    "node": ">=20.19.0"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc -b && vite build",
+    "preview": "vite preview",
+    "dev:api": "node --watch server/index.js",
+    "start": "node server/index.js",
+    "start:router-agent": "node server/routerAgent.js",
+    "start:gateway-agent": "node server/gatewayAgent.js",
+    "migrate:gateway-addresses": "node server/migrateGatewayAddressReservations.js",
+    "seed:packages": "node server/seedPackages.js",
+    "create:owner": "node server/createOwner.js",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "bcryptjs": "^3.0.3",
+    "connect-mongo": "^6.0.0",
+    "cors": "^2.8.6",
+    "dotenv": "^18.0.9",
+    "express": "^5.3.0",
+    "express-rate-limit": "^8.7.1",
+    "express-session": "^1.19.0",
+    "helmet": "^8.3.0",
+    "lucide-react": "^0.468.0",
+    "mongoose": "^9.11.4",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "react-router-dom": "^7.18.5"
+  },
+  "devDependencies": {
+    "@types/express-session": "^1.19.0",
+    "@types/react": "^18.3.12",
+    "@types/react-dom": "^18.3.1",
+    "@vitejs/plugin-react": "^4.3.4",
+    "supertest": "^7.3.1",
+    "typescript": "~5.6.3",
+    "vite": "^6.0.5"
+  }
+}
