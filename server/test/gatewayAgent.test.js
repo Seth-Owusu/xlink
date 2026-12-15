@@ -12,7 +12,7 @@ const gatewayPublicKey = Buffer.alloc(32, 9).toString("base64");
 const routerPublicKey = Buffer.alloc(32, 1).toString("base64");
 const routerIdentity = "00000000-0000-4000-8000-000000000001";
 const jobId = "00000000-0000-4000-8000-000000000002";
-const peerAddress = "10.88.0.2";
+const peerAddress = "10.89.0.2";
 
 function fakeWireGuard({ peers = new Map(), commandLog = [] } = {}) {
   const latestHandshake = new Map();
@@ -147,7 +147,7 @@ test("WireGuard controller rejects an allowed-IP conflict without changing the e
 });
 
 test("matching public key does not authorize an unmanaged peer", async () => {
-  const existingIps = ["10.88.0.77/32"];
+  const existingIps = ["10.89.0.77/32"];
   const fake = fakeWireGuard({ peers: new Map([[routerPublicKey, existingIps]]) });
   const controller = createWireGuardController({
     interfaceName: "wg0",
@@ -166,10 +166,27 @@ test("matching public key does not authorize an unmanaged peer", async () => {
   assert.equal(fake.commandLog.some((args) => args[0] === "set"), false);
 });
 
+test("revocation preserves a saved XLINK peer if its live allowed IPs have changed", async () => {
+  const liveAllowedIps = ["192.0.2.0/24"];
+  const fake = fakeWireGuard({ peers: new Map([[routerPublicKey, liveAllowedIps]]) });
+  const controller = createWireGuardController({
+    interfaceName: "wg0",
+    expectedGatewayPublicKey: gatewayPublicKey,
+    peerStateStore: makeMemoryPeerStateStore([makeManagedPeer()]),
+    execFileImpl: fake.execFileImpl,
+  });
+
+  await assert.rejects(controller.revoke(makeJob("revoke")), (error) =>
+    error.code === "peer_ownership_unverified"
+  );
+  assert.deepEqual(fake.peers.get(routerPublicKey), liveAllowedIps);
+  assert.equal(fake.commandLog.some((args) => args[0] === "set" && args[4] === "remove"), false);
+});
+
 test("missing and corrupted ownership state fail closed for an existing peer", async () => {
   const directory = await mkdtemp(join(tmpdir(), "xlink-gateway-ownership-"));
   const statePath = join(directory, "peers.json");
-  const existingIps = ["10.88.0.77/32"];
+  const existingIps = ["10.89.0.77/32"];
   const fake = fakeWireGuard({ peers: new Map([[routerPublicKey, existingIps]]) });
   try {
     const missingStateController = createWireGuardController({
@@ -238,7 +255,7 @@ test("provision retry reuses persisted ownership after a failed WireGuard comman
 });
 
 test("agent reconciliation repairs allowed-IP drift for the registered peer", async () => {
-  const incorrectAddress = "10.88.0.77/32";
+  const incorrectAddress = "10.89.0.77/32";
   const fake = fakeWireGuard({ peers: new Map([[routerPublicKey, [incorrectAddress]]]) });
   const statusReports = [];
   const agent = createRouterGatewayAgent({
@@ -283,6 +300,48 @@ test("agent reconciliation repairs allowed-IP drift for the registered peer", as
   await agent.pollOnce();
   assert.deepEqual(fake.peers.get(routerPublicKey), [`${peerAddress}/32`]);
   assert.equal(statusReports.length, 1);
+});
+
+test("agent preserves peer ownership state while backend revocation is pending or failed", async () => {
+  const fake = fakeWireGuard({
+    peers: new Map([[routerPublicKey, [`${peerAddress}/32`]]]),
+  });
+  const stateStore = makeMemoryPeerStateStore([makeManagedPeer()]);
+  const agent = createRouterGatewayAgent({
+    backendUrl: "https://api.example.test",
+    gatewayId,
+    sharedSecret: gatewaySecret,
+    interfaceName: "wg0",
+    gatewayPublicKey,
+    execFileImpl: fake.execFileImpl,
+    fetchImpl: async (url) => {
+      if (new URL(url).pathname.endsWith("/agent/poll")) {
+        return {
+          ok: true,
+          status: 200,
+          async text() {
+            return JSON.stringify({
+              gatewayId,
+              interfaceName: "wg0",
+              gatewayPublicKey,
+              jobs: [],
+              managedPeers: [],
+              pendingRevocations: [routerIdentity],
+            });
+          },
+        };
+      }
+      return { ok: true, status: 200, async text() { return ""; } };
+    },
+    peerStateStore: stateStore,
+    logger: { warn() {} },
+  });
+
+  await agent.pollOnce();
+
+  assert.deepEqual(fake.peers.get(routerPublicKey), [`${peerAddress}/32`]);
+  assert.deepEqual(await stateStore.list(), [makeManagedPeer()]);
+  assert.equal(fake.commandLog.some((args) => args[4] === "remove"), false);
 });
 
 test("gateway peer state is persisted without private-key fields", async () => {

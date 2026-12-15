@@ -107,17 +107,169 @@ expected public key and exact assigned `/32`, and a fresh actual
 `wg show ... latest-handshakes` value. Provisioning success or a legacy
 heartbeat claim is insufficient. The legacy heartbeat endpoint returns 410.
 
-This phase does not generate a RouterOS setup script, configure the physical
-router, automatically provision hotspots, proxy RouterOS REST/SSH/WinBox, or
-change VPS firewall/forwarding rules. The existing on-site connector remains
-available. Use a single gateway agent instance per configured gateway.
+The Router Profiles admin flow generates one short-lived command for an enabled
+MikroTik profile. Its router-specific download authorization is sent in an
+HTTPS `Authorization` header and stored only as a hash; the actual enrollment
+token is not placed in the download URL. Regeneration invalidates the previous
+download authorization. The command checks for an active default route and
+reachability of the XLINK API without assuming a WAN interface or changing WAN
+configuration. It retries a certificate-validated HTTPS Fetch to
+`/api/health` up to 30 times, without requiring ICMP, then downloads the
+personalized `.rsc` over certificate-validated HTTPS. It checks the HTTP result
+and downloaded file before import. The bootstrap refuses to overwrite or
+import a file that already exists at its generated temporary filename; it
+does not delete that file. After a successful import it removes only its
+uniquely named temporary file. Download or import failures do not trigger
+cleanup of unrelated router files; generate a fresh command to retry after a
+stale or partial download.
+
+The personalized configuration detects RouterOS version, model, architecture,
+and WireGuard command availability at runtime; saved profile firmware metadata
+is informational and does not determine compatibility. It targets RouterOS 7.x
+devices exposing WireGuard, but compatibility across models and versions is not
+yet established by device testing. RouterOS generates the private key locally;
+XLINK receives only its public key through the existing enrollment endpoint,
+which allocates an address and queues peer provisioning. The configuration adds
+only XLINK-owned WireGuard resources and the assigned `/32` address. It does not
+configure a hotspot, proxy RouterOS REST/SSH/WinBox, or change VPS
+firewall/forwarding rules. The existing on-site connector remains separate.
+Use a single gateway agent instance per gateway. Deploy the backend and gateway
+agent together for revocation retry changes: older agents do not preserve
+ownership state for pending or failed revocations.
+
+Disabling a router profile, deleting it, or changing it away from MikroTik
+queues gateway peer revocation before the profile state is changed. The API
+reports revocation as `pending` until the gateway agent confirms peer removal;
+the admin UI must not imply that a pending peer has already been removed.
+If the gateway service is unavailable, the API checks for active or
+pending/failed revocations and refuses the profile change when one exists or
+when its status cannot be verified. Failed revocations remain retryable and
+their tunnel addresses stay reserved until the agent confirms removal.
+Gateway revocation retries `wg_command_failed` and `verification_failed`
+results automatically, with five total attempts and exponential delays of
+5, 10, 20, and 40 seconds. Interface, ownership, and configuration mismatch
+failures stop for manual review; an exhausted transient retry also becomes
+`revocation_failed` and can be retried by an administrator. A queued job still
+requires the gateway agent to return online before the peer can be removed.
+
+#### RouterOS installation interruption and retry
+
+The personalized configuration checks for the XLINK ownership marker before
+creating an interface. It reuses one marked interface even if it has been
+renamed, and stops if it finds multiple marked interfaces or an unowned
+`xlink-wg` name. Both the one-command bootstrap and downloaded configuration
+are enclosed in RouterOS blocks. Paste the complete command, including its
+opening and closing braces, into WinBox Terminal. Do not run two copies at the
+same time: resource checks and creation are not atomic. The installer does not
+try to use a global-variable or persistent-resource lock because atomic
+acquisition and cleanup after a terminal interruption are not established. If
+a run is interrupted, wait until it has stopped, inspect the XLINK-marked
+resources, then regenerate the command and retry sequentially; do not remove
+unrelated configuration. If the generated temporary filename already exists,
+the bootstrap stops without importing or deleting it; use a newly generated
+command, which has a different temporary filename.
+
+Before creating an interface or redeeming authorization, the script checks
+RouterOS 7.x/WireGuard availability, XLINK ownership markers, the reserved
+interface name, marked peers, and every `/ip/address` record, including
+disabled and invalid entries. The [official RouterOS IP Address CLI
+reference](https://manual.mikrotik.com/docs/cli-reference/ip/address/) lists
+`netmask` as an `ipAddr` argument and `address` as a composite containing an IP
+address and numeric prefix. It also documents `network` as computed from those
+values and identifies disabled (`X`) and invalid (`I`) entries. Because
+computed fields may not be usable for invalid entries, the installer reads the
+configured `address` value, converts it to text, parses the address/prefix,
+derives a mask from a 0–32 prefix lookup, and checks inclusive network-range
+overlap. If the record cannot be read or parsed, it aborts before creating an
+interface or redeeming authorization; it never skips an uncertain record.
+The [official RouterOS scripting
+reference](https://manual.mikrotik.com/docs/developer-guides/scripting/)
+documents the `ip-prefix` type, `:tostr`, `:find`, `:pick`, `:tonum`, `:toip`,
+and IP bitwise operators; its `print as-value` serialization example includes
+an address in `address/prefix` form.
+After enrollment it validates the assigned address and checks it against
+existing exact-IP assignments before applying the `/32`; network, broadcast,
+and gateway addresses are rejected as unusable peer assignments. The script
+preserves JSON string types during deserialization and does not silently
+enable an existing disabled XLINK address or peer. If either is disabled,
+inspect its ownership and configuration manually, enable it only if appropriate,
+then rerun the script. It does not delete interfaces, addresses, keys, or peers
+on failure.
+
+The CLI reference is currently versioned 7.26; it confirms that `netmask` is a
+valid property, but does not establish how computed properties behave for
+invalid records or verify the generated parser on RouterOS 7.25.2. The script
+therefore avoids relying on `network` and `netmask` for preflight, but still
+requires a disposable RouterOS lab test to confirm how `address` is returned
+and stringified for invalid and disabled records. RouterOS 7.25.2 must be
+tested on a disposable lab router before broader customer testing; this source
+review and the automated tests do not certify its runtime behavior.
+
+If the command stops after enrollment, keep the router's XLINK interface and
+private key intact. Check the stage-specific terminal error and the Router
+Profiles enrollment/provisioning status. Correct the reported local conflict,
+then regenerate the short-lived command and rerun it on the same router so the
+same local public key is reused. A fresh download creates a fresh enrollment
+token; the previous download authorization is invalidated on
+regeneration.
+Do not remove the interface or rotate its key while the gateway registration
+is active. If the interface or key must be replaced, revoke the registration
+through XLINK and wait for peer revocation to complete before starting a new
+enrollment. The `json.no-string-conversion` deserialization option and the two-variable
+`:onerror error,attributes` form used to read Fetch HTTP error details are
+shown in MikroTik's current scripting/Fetch documentation, but version-specific
+support for both on RouterOS 7.25.2 has not been established.
+The generator has not been validated on a RouterOS device or simulator; use a
+disposable lab router before any operational installation.
+
+#### Universal installer compatibility test matrix
+
+The automated checks exercise generated-script safeguards, not RouterOS
+execution. The matrix below records expected behavior and current validation
+limits; model and architecture examples are dimensions for lab coverage, not
+certified support claims.
+
+| Case | Expected installer behavior | Automated coverage | Device validation |
+| --- | --- | --- | --- |
+| RouterOS 6.x | Abort at runtime version check before resource changes or token redemption | Script-generation assertions | Not run |
+| RouterOS 7.x with WireGuard commands | Continue to ownership and network preflight | Script-generation assertions | Not run across versions |
+| RouterOS 7.x without WireGuard commands | Abort at runtime feature probe | Script-generation assertions | Not run |
+| Different boards/architectures (for example hEX, RB5009, CCR, CHR; ARM, ARM64, x86) | Discover model and architecture at runtime; do not select an interface layout based on them | Checks ensure values are not hardcoded into the generated script | Not certified on these devices |
+| Existing unrelated WireGuard interface/peer | Leave unmarked resources unchanged; abort if the reserved XLINK name or gateway key conflicts | Ownership/conflict assertions | Not run |
+| Any configured address overlapping the gateway tunnel subnet | Parse each configured address/prefix and abort before interface creation and authorization redemption on overlap or unreadable data | Prefix-mask and overlap assertions | RouterOS value types need lab verification |
+| Same router, sequential retry | Reuse the one marked interface and local key; reject ambiguous ownership or disabled marked resources | Retry and ownership assertions | Not run |
+| Enrollment failure or lost response | Retain the local XLINK interface/key and report the stage; do not automatically clean up resources | Error-path assertions | Fetch error semantics need lab verification |
+| Failure after enrollment / partial application | Preserve resources and require inspection; retry with the same router/key after resolving the cause | Idempotency/error assertions | Not run |
+| Two simultaneous runs | Not made atomic; serialize runs manually | Explicit warning in generated script | No lock is implemented |
+
+### Tunnel subnet migration and existing registrations
+
+The target subnet for new registrations is `10.89.0.0/24`, with gateway
+address `10.89.0.1` and router addresses allocated from `.2` through `.254`.
+The API reads these values from `ROUTER_GATEWAY_TUNNEL_CIDR` and
+`ROUTER_GATEWAY_TUNNEL_ADDRESS`; it has no compiled-in subnet default.
+
+Changing those API variables does not rewrite existing registration documents,
+router interface addresses, or gateway-agent peer state. Registrations already
+assigned in `10.88.0.0/24` remain on their stored addresses. For a staged
+migration, keep both `10.88.0.1/24` and `10.89.0.1/24` assigned to the verified
+gateway interface until all legacy routers and peers have been separately
+migrated or revoked. Do not remove the old address or old peer assignments as
+part of changing the API variables. Existing routers must not simply rerun
+their installer after the API subnet changes: their existing registration
+address remains in the old range and is not automatically renumbered.
+
+Before removing the old subnet, plan and verify a router-by-router registration
+and key migration that preserves peer ownership and confirms each new
+handshake. No registration database rewrite or automatic RouterOS renumbering
+is performed by this configuration change.
 
 ### VPS and router network policy still required
 
 The existing `wg0` configuration is not inspected or changed by XLINK. Before
 first use, verify that the configured interface public key, interface name,
 subnet, gateway tunnel IP and UDP listener match the live VPS. When the planned
-`10.88.0.0/24` subnet and `10.88.0.1` gateway address are confirmed, the
+`10.89.0.0/24` subnet and `10.89.0.1` gateway address are confirmed, the
 allocator can assign free router addresses within `.2`–`.254`; do not assume
 those values are live until verified.
 
@@ -150,11 +302,14 @@ Set the API's protected environment only after checking the live gateway:
 | `ROUTER_GATEWAY_ENABLED` | `true` to enable registration and agent APIs |
 | `ROUTER_GATEWAY_ID` | Stable gateway identifier |
 | `ROUTER_GATEWAY_SHARED_SECRET` | Random secret of at least 32 characters; shared only with the agent |
-| `ROUTER_GATEWAY_TUNNEL_CIDR` | Verified tunnel subnet |
-| `ROUTER_GATEWAY_TUNNEL_ADDRESS` | Verified VPS tunnel address |
+| `ROUTER_GATEWAY_TUNNEL_CIDR` | `10.89.0.0/24` after the VPS is configured for the target subnet |
+| `ROUTER_GATEWAY_TUNNEL_ADDRESS` | `10.89.0.1` after the VPS is configured for the target subnet |
 | `ROUTER_GATEWAY_PUBLIC_KEY` | Public key of the existing VPS WireGuard interface |
+| `ROUTER_GATEWAY_ENDPOINT_ADDRESS` | Verified public IPv4 address used by the RouterOS peer |
+| `ROUTER_GATEWAY_ENDPOINT_PORT` | Verified WireGuard UDP port, paired with the endpoint address |
 | `ROUTER_GATEWAY_INTERFACE` | Existing interface name, normally `wg0` |
 | `ROUTER_GATEWAY_HANDSHAKE_TTL_SECONDS` | Fresh-handshake threshold; default 120 seconds |
+| `PUBLIC_API_URL` | Exact public HTTPS API origin embedded in installation scripts |
 
 Set the agent's protected environment separately to include
 `ROUTER_GATEWAY_BACKEND_URL`, `ROUTER_GATEWAY_ID`,
@@ -495,8 +650,8 @@ this implementation.
 ### First-router checklist (manual change window required)
 
 The supplied plan is Ubuntu 24.04, public endpoint `51.68.205.110:51820`,
-interface `wg0`, VPS tunnel address `10.88.0.1/24`, and router pool
-`10.88.0.2` through `10.88.0.254`. These are user-provided planned values, not
+interface `wg0`, VPS tunnel address `10.89.0.1/24`, and router pool
+`10.89.0.2` through `10.89.0.254`. These are user-provided planned values, not
 values verified against the live VPS. Before use:
 
 1. Have the VPS operator verify the live interface name/address, public key,
@@ -507,27 +662,27 @@ values verified against the live VPS. Before use:
    `ROUTER_GATEWAY_SHARED_SECRET`. Install the agent on the VPS with only its
    gateway environment, then confirm the authenticated agent heartbeat appears
    as available in the admin Routers view.
-3. In XLINK, create/enable the MikroTik profile and complete the existing
-   router enrollment flow. Generate a WireGuard key pair locally on the
-   MikroTik; submit only its public key in the gateway registration panel.
-   XLINK will display the router identity and allocated tunnel IP.
-4. In a separately approved RouterOS change, configure the local WireGuard
-   interface/address and peer using the verified VPS endpoint/public key.
-   Restrict the router-side peer route to the VPS tunnel address `/32`; do not
-   add a default route or customer LAN to the tunnel. Keep the router private
-   key on the MikroTik and use NAT keepalive appropriate to the WAN.
-5. In XLINK, queue **Provision peer** for that registered router. Wait for the
-   agent to verify the peer and then for a fresh actual WireGuard handshake.
-   The dashboard must remain offline/not verified until that evidence arrives.
+3. Configure the API's verified endpoint address/port and public API origin,
+   enable the gateway only during an approved change window, and wait for an
+   authenticated fresh agent heartbeat. The script action remains unavailable
+   while the agent is not ready.
+4. Create/enable a MikroTik router profile with RouterOS version `7.25.2`.
+   In Router Profiles, generate the installation script and run it only from a
+   trusted local management connection before its 15-minute authorization
+   expires. RouterOS creates its own private key; XLINK receives only the
+   public key, allocates the tunnel address, and queues peer provisioning.
+5. Wait for peer provisioning and a fresh actual WireGuard handshake in XLINK.
+   The dashboard must remain offline/not verified until agent and handshake
+   evidence arrive. Router management connector status remains separate.
 6. Separately review input/forwarding firewall rules and confirm one router
    cannot reach another through the VPS. Do not expose RouterOS management
    services publicly.
 
-No RouterOS setup script, hotspot provisioning, or remote RouterOS management
-proxy is implemented yet. A successful handshake proves tunnel connectivity
+Hotspot provisioning and a remote RouterOS management proxy are not implemented
+by the installation script. A successful handshake proves tunnel connectivity
 only; it does not mean XLINK can manage the router or that customer traffic is
-isolated correctly. Do not treat the feature as production-ready until those
-items are implemented and tested.
+isolated correctly. Validate generated syntax and behavior on a RouterOS
+7.25.2 lab router before production use.
 
 ## Configuration and installation
 

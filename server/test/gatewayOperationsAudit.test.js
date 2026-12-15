@@ -41,7 +41,7 @@ function makeRegistration(overrides = {}) {
     active: true,
     provisioningStatus: "queued",
     provisioningJobId: job ?? "2b888d60-9012-47a5-98d9-03d7d0873618",
-    tunnelAddress: "10.88.0.2",
+    tunnelAddress: "10.89.0.2",
     tunnelAddressReserved: true,
     registeredAt: new Date("2026-12-13T09:00:00.000Z"),
     connectedAt: null,
@@ -558,7 +558,7 @@ test("default gateway GET returns promptly when the real Mongoose connection is 
 test("gateway audit query failures return a generic error and log safe diagnostics", async () => {
   const repository = createAuditRepository();
   repository.listJobs = async () => {
-    const error = new Error("query failed for mongodb+srv://fake-user:fake-password@example.test/database");
+    const error = new Error("query failed for mongodb+srv://user:secret@example.test/database");
     error.code = "ETIMEDOUT";
     throw error;
   };
@@ -572,9 +572,9 @@ test("gateway audit query failures return a generic error and log safe diagnosti
 
     assert.equal(response.status, 500);
     assert.equal(response.body.error.message, "An unexpected server error occurred.");
-    assert.equal(JSON.stringify(response.body).includes("fake-password"), false);
+    assert.equal(JSON.stringify(response.body).includes("secret"), false);
     const logged = JSON.stringify(loggedArguments);
-    assert.equal(logged.includes("fake-password"), false);
+    assert.equal(logged.includes("secret"), false);
     assert.equal(logged.includes("mongodb+srv://"), false);
     assert.equal(logged.includes("ETIMEDOUT"), true);
     assert.ok(loggedArguments[1].stack.length > 0);

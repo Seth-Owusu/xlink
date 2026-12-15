@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { isIP } from "node:net";
 import express from "express";
 import { rateLimit } from "express-rate-limit";
 import { HttpError } from "./errors.js";
@@ -15,6 +16,10 @@ const publicKeyPattern = /^[A-Za-z0-9+/]{43}=$/;
 const agentHeartbeatExpiryMs = 45_000;
 const jobLeaseMs = 60_000;
 const maximumJobsPerPoll = 5;
+const maximumRevocationAttempts = 5;
+const revocationRetryBaseMs = 5_000;
+const revocationRetryMaxMs = 60_000;
+const retryableRevocationErrors = new Set(["wg_command_failed", "verification_failed"]);
 
 function isRecord(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -103,6 +108,15 @@ export function createMongoRouterGatewayRuntimeRepository({
     },
     findActiveByRouterId(routerId) {
       return registrationQuery(registrationModel.findOne({ routerId, active: true }));
+    },
+    findOutstandingByRouterId(routerId) {
+      return registrationModel.find({
+        routerId,
+        $or: [
+          { active: true },
+          { provisioningStatus: { $in: ["revocation_pending", "revocation_failed"] } },
+        ],
+      }).sort({ registeredAt: 1 }).select("+wireGuardPublicKey").lean();
     },
     findLatestByIdentity(routerIdentity) {
       return registrationQuery(registrationModel.findOne({ routerIdentity }));
@@ -200,12 +214,22 @@ export function createMongoRouterGatewayRuntimeRepository({
             gatewayId,
             active: true,
             $or: [
-              { status: "queued" },
+              {
+                status: "queued",
+                $or: [
+                  { nextAttemptAt: { $lte: now } },
+                  { nextAttemptAt: null },
+                ],
+              },
               { status: "running", leaseExpiresAt: { $lte: now } },
             ],
           },
           {
-            $set: { status: "running", leaseExpiresAt: new Date(now.getTime() + jobLeaseMs) },
+            $set: {
+              status: "running",
+              leaseExpiresAt: new Date(now.getTime() + jobLeaseMs),
+              nextAttemptAt: null,
+            },
             $inc: { attempts: 1 },
           },
           { sort: { createdAt: 1 }, new: true },
@@ -277,10 +301,49 @@ export function createMongoRouterGatewayRuntimeRepository({
         })),
       );
     },
+    listPendingRevocations(gatewayId) {
+      return registrationModel.find({
+        gatewayId,
+        active: false,
+        provisioningStatus: { $in: ["revocation_pending", "revocation_failed"] },
+      }).select("routerIdentity").lean()
+        .then((records) => records.map((record) => record.routerIdentity));
+    },
     listRegistrations(gatewayId) {
       return registrationQuery(registrationModel.find({ gatewayId }).sort({ registeredAt: -1 }));
     },
-    async completeJob({ jobId, gatewayId, success, errorCode, completedAt }) {
+    async completeJob({
+      jobId,
+      gatewayId,
+      success,
+      errorCode,
+      completedAt,
+      retryAt,
+      expectedAttempts,
+    }) {
+      if (retryAt) {
+        return jobModel.findOneAndUpdate(
+          {
+            jobId,
+            gatewayId,
+            active: true,
+            status: "running",
+            operation: "revoke",
+            attempts: expectedAttempts,
+          },
+          {
+            $set: {
+              status: "queued",
+              active: true,
+              errorCode,
+              completedAt: null,
+              leaseExpiresAt: null,
+              nextAttemptAt: retryAt,
+            },
+          },
+          { new: true, runValidators: true },
+        ).lean();
+      }
       const job = await jobModel.findOneAndUpdate(
         { jobId, gatewayId, active: true, status: "running" },
         {
@@ -290,6 +353,7 @@ export function createMongoRouterGatewayRuntimeRepository({
             errorCode: success ? null : errorCode,
             completedAt,
             leaseExpiresAt: null,
+            nextAttemptAt: null,
           },
         },
         { new: true, runValidators: true },
@@ -386,6 +450,8 @@ export function createRouterGatewayRuntimeService({
   gatewayTunnelAddress,
   gatewayPublicKey,
   interfaceName,
+  endpointAddress,
+  endpointPort,
   handshakeTtlSeconds = 120,
   repository = createMongoRouterGatewayRuntimeRepository(),
   routerRepository = { findById: (id) => Router.findById(id).lean() },
@@ -518,7 +584,52 @@ export function createRouterGatewayRuntimeService({
       const existingJob = registration.provisioningJobId
         ? await repository.findJob(registration.provisioningJobId)
         : await repository.findActiveJob(registration.routerIdentity, operation);
-      if (existingJob?.active) return { job: existingJob, idempotent: true };
+      if (existingJob?.active) {
+        if (
+          existingJob.routerIdentity !== registration.routerIdentity ||
+          existingJob.operation !== operation ||
+          existingJob.gatewayId !== gatewayId
+        ) {
+          throw new HttpError(409, "Gateway operation state is inconsistent; inspect the registration before retrying.");
+        }
+        return { job: existingJob, idempotent: true };
+      }
+
+      if (isRevoke && registration.provisioningStatus === "revocation_pending") {
+        if (!existingJob && registration.provisioningJobId) {
+          const recoveredJob = await repository.ensureJob({
+            jobId: registration.provisioningJobId,
+            gatewayId,
+            routerId: registration.routerId,
+            routerIdentity: registration.routerIdentity,
+            operation,
+            status: "queued",
+            active: true,
+            attempts: 0,
+            nextAttemptAt: now(),
+          });
+          if (recoveredJob?.active && recoveredJob.jobId === registration.provisioningJobId) {
+            return { job: recoveredJob, idempotent: true };
+          }
+          throw new HttpError(409, "The pending gateway revocation could not be recovered safely.");
+        }
+
+        if (existingJob && ["succeeded", "failed", "cancelled"].includes(existingJob.status)) {
+          const succeeded = existingJob.status === "succeeded";
+          await repository.completeRegistrationOperation({
+            job: existingJob,
+            success: succeeded,
+            completedAt: existingJob.completedAt ?? now(),
+          });
+          if (succeeded) return { job: null, idempotent: true };
+          registration = await repository.findLatestByIdentity(registration.routerIdentity);
+          if (!registration) {
+            throw new HttpError(409, "Gateway registration disappeared during revocation recovery.");
+          }
+        } else {
+          throw new HttpError(409, "The pending gateway revocation has no recoverable job.");
+        }
+      }
     }
     if (!isRevoke && registration.provisioningStatus === "provisioned") {
       return { job: null, idempotent: true };
@@ -550,10 +661,6 @@ export function createRouterGatewayRuntimeService({
       throw new HttpError(409, "Gateway registration changed; refresh and try again.");
     }
 
-    if (isRevoke) {
-      await repository.cancelProvisionJobs(registration.routerIdentity, now());
-    }
-
     let job;
     try {
       job = await repository.ensureJob({
@@ -565,6 +672,7 @@ export function createRouterGatewayRuntimeService({
         status: "queued",
         active: true,
         attempts: 0,
+        nextAttemptAt: now(),
       });
     } catch (error) {
       await repository.setOperationState({
@@ -649,10 +757,22 @@ export function createRouterGatewayRuntimeService({
   }
 
   async function revokeForDisabledRouter(routerId) {
-    let registration = await repository.findActiveByRouterId(routerId);
-    if (!registration) return null;
-    const outcome = await enqueueOperation(registration, "revoke", null, undefined);
-    return outcome.job ?? null;
+    let registrations;
+    if (typeof repository.findOutstandingByRouterId === "function") {
+      registrations = await repository.findOutstandingByRouterId(routerId);
+    } else {
+      let registration = await repository.findActiveByRouterId(routerId);
+      if (!registration) registration = await repository.findLatestByRouterId(routerId);
+      registrations = registration ? [registration] : [];
+    }
+
+    let firstJob = null;
+    for (const registration of registrations) {
+      if (registration.provisioningStatus === "revoked") continue;
+      const outcome = await enqueueOperation(registration, "revoke", null, undefined);
+      firstJob ??= outcome.job ?? null;
+    }
+    return firstJob;
   }
 
   async function getRouterRegistration(routerId) {
@@ -705,9 +825,33 @@ export function createRouterGatewayRuntimeService({
     };
   }
 
+  async function getInstallationConfiguration() {
+    if (
+      isIP(endpointAddress) !== 4 ||
+      !Number.isSafeInteger(endpointPort) ||
+      endpointPort < 1 ||
+      endpointPort > 65535
+    ) {
+      throw new HttpError(503, "Router installation endpoint settings are not configured.");
+    }
+    return {
+      gatewayId,
+      tunnelCidr,
+      publicKey: gatewayPublicKey,
+      gatewayTunnelAddress,
+      endpointAddress,
+      endpointPort,
+    };
+  }
+
   async function pollAgent() {
-    const jobs = await repository.claimJobs(gatewayId, now());
-    const managedPeers = await repository.listManagedPeers(gatewayId);
+    const [jobs, managedPeers, pendingRevocations] = await Promise.all([
+      repository.claimJobs(gatewayId, now()),
+      repository.listManagedPeers(gatewayId),
+      typeof repository.listPendingRevocations === "function"
+        ? repository.listPendingRevocations(gatewayId)
+        : [],
+    ]);
     return {
       gatewayId,
       interfaceName,
@@ -715,6 +859,7 @@ export function createRouterGatewayRuntimeService({
       handshakeTtlSeconds,
       jobs,
       managedPeers,
+      pendingRevocations,
     };
   }
 
@@ -737,12 +882,34 @@ export function createRouterGatewayRuntimeService({
     }
 
     const completedAt = now();
+    let retryAt;
+    let expectedAttempts;
+    if (!success && retryableRevocationErrors.has(errorCode)) {
+      const current = await repository.findJob(jobId);
+      if (
+        current?.gatewayId === gatewayId &&
+        current.active === true &&
+        current.status === "running" &&
+        current.operation === "revoke" &&
+        Number.isSafeInteger(current.attempts) &&
+        current.attempts < maximumRevocationAttempts
+      ) {
+        expectedAttempts = current.attempts;
+        const delay = Math.min(
+          revocationRetryMaxMs,
+          revocationRetryBaseMs * (2 ** Math.max(0, current.attempts - 1)),
+        );
+        retryAt = new Date(completedAt.getTime() + delay);
+      }
+    }
     const job = await repository.completeJob({
       jobId,
       gatewayId,
       success,
       errorCode: success ? null : errorCode,
       completedAt,
+      retryAt,
+      expectedAttempts,
     });
     if (!job) {
       const previous = await repository.findJob(jobId);
@@ -751,9 +918,33 @@ export function createRouterGatewayRuntimeService({
         !previous.active &&
         previous.status === (success ? "succeeded" : "failed")
       ) {
+        await repository.completeRegistrationOperation({
+          job: previous,
+          success,
+          completedAt: previous.completedAt ?? completedAt,
+        });
         return { jobId, status: previous.status, idempotent: true };
       }
+      if (
+        !success &&
+        previous?.gatewayId === gatewayId &&
+        previous.operation === "revoke" &&
+        previous.active === true &&
+        previous.status === "queued" &&
+        previous.errorCode === errorCode
+      ) {
+        return { jobId, status: previous.status, idempotent: true, retryScheduled: true };
+      }
       throw new HttpError(409, "Gateway job is no longer active.");
+    }
+    if (job.status === "queued" && retryAt) {
+      return {
+        jobId,
+        status: job.status,
+        idempotent: false,
+        retryScheduled: true,
+        nextAttemptAt: job.nextAttemptAt ?? retryAt,
+      };
     }
     await repository.completeRegistrationOperation({ job, success, completedAt });
     return { jobId, status: job.status, idempotent: false };
@@ -863,6 +1054,7 @@ export function createRouterGatewayRuntimeService({
     getRouterRegistration,
     listRouterRegistrations,
     getProvisioningStatus,
+    getInstallationConfiguration,
     pollAgent,
     completeJob,
     recordAgentSnapshot,

@@ -57,6 +57,7 @@ const routerSchema = new mongoose.Schema(
       minlength: 1,
       maxlength: 100,
     },
+    location: { type: String, trim: true, maxlength: 120, default: "" },
     ownerId: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "AdminUser",
@@ -96,8 +97,41 @@ const routerSchema = new mongoose.Schema(
       select: false,
       match: /^[a-f\d]{64}$/,
     },
+    enrollmentPurpose: {
+      type: String,
+      enum: ["device", "routeros-installation"],
+      default: "device",
+    },
+    enrollmentCreatedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "AdminUser",
+      select: false,
+    },
+    enrollmentGatewayId: {
+      type: String,
+      trim: true,
+      match: /^[A-Za-z0-9_-]{1,100}$/,
+      default: null,
+    },
     enrollmentCreatedAt: { type: Date, default: null },
     enrollmentExpiresAt: { type: Date, default: null },
+    installationAuthorizationHash: {
+      type: String,
+      select: false,
+      match: /^[a-f\d]{64}$/,
+    },
+    installationAuthorizationExpiresAt: { type: Date, default: null },
+    installationAuthorizationCreatedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "AdminUser",
+      select: false,
+    },
+    installationAuthorizationGatewayId: {
+      type: String,
+      trim: true,
+      match: /^[A-Za-z0-9_-]{1,100}$/,
+      default: null,
+    },
     registeredAt: { type: Date, default: null },
     gatewayHandshakeAt: { type: Date, default: null },
     routerAuthenticatedAt: { type: Date, default: null },
@@ -122,6 +156,7 @@ const routerSchema = new mongoose.Schema(
 
 routerSchema.index({ displayName: 1 }, { unique: true });
 routerSchema.index({ enrollmentTokenHash: 1 }, { unique: true, sparse: true });
+routerSchema.index({ installationAuthorizationHash: 1 }, { unique: true, sparse: true });
 routerSchema.index({ devicePublicKey: 1 }, { unique: true, sparse: true });
 routerSchema.index({ ownerId: 1, registrationStatus: 1 });
 

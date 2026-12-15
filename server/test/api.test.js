@@ -548,6 +548,232 @@ test("admin router setup validates and persists onboarding options", async () =>
   assert.equal(created.length, 2);
 });
 
+test("router disable queues gateway revocation before changing the profile", async () => {
+  const identity = {
+    _id: "507f1f77bcf86cd799439011",
+    email: "owner@example.com",
+    passwordHash: "stored-hash",
+    role: "owner",
+    active: true,
+  };
+  const routerId = "607f1f77bcf86cd799439011";
+  const events = [];
+  const existingRouter = {
+    _id: routerId,
+    displayName: "Office router",
+    vendor: "mikrotik",
+    managementMode: "private-network",
+    managementAddress: "192.168.88.1",
+    enabled: true,
+  };
+  const app = createApp({
+    userRepository: {
+      async findByEmail() { return identity; },
+      async findActiveById(id) { return id === identity._id ? identity : null; },
+      async updateLastLogin() {},
+    },
+    routerRepository: {
+      async findById() { return existingRouter; },
+      async update(_id, input) {
+        events.push("update");
+        return { ...existingRouter, ...input };
+      },
+    },
+    routerEnrollmentService: {
+      async revokePendingForDisabledRouter() { events.push("revoke-enrollment"); },
+    },
+    routerGatewayService: {
+      async revokeForDisabledRouter() {
+        events.push("queue-gateway-revocation");
+        return { jobId: "job-123" };
+      },
+    },
+    auditRepository: { async create() {} },
+    comparePassword: async (password) => password === "test-password",
+  });
+  const agent = request.agent(app);
+  await agent.post("/api/admin/auth/login")
+    .set("Origin", "http://localhost:5173")
+    .send({ email: identity.email, password: "test-password" });
+
+  const response = await agent.patch(`/api/admin/routers/${routerId}`)
+    .set("Origin", "http://localhost:5173")
+    .send({ enabled: false });
+
+  assert.equal(response.status, 200);
+  assert.deepEqual(response.body.gatewayRevocation, {
+    status: "pending",
+    jobId: "job-123",
+  });
+  assert.equal(response.body.router.enabled, false);
+  assert.deepEqual(events, ["queue-gateway-revocation", "revoke-enrollment", "update"]);
+});
+
+test("router disable fails closed when gateway revocation cannot be queued", async () => {
+  const identity = {
+    _id: "507f1f77bcf86cd799439011",
+    email: "owner@example.com",
+    passwordHash: "stored-hash",
+    role: "owner",
+    active: true,
+  };
+  const routerId = "607f1f77bcf86cd799439011";
+  let disabled = false;
+  const app = createApp({
+    userRepository: {
+      async findByEmail() { return identity; },
+      async findActiveById(id) { return id === identity._id ? identity : null; },
+      async updateLastLogin() {},
+    },
+    routerRepository: {
+      async findById() {
+        return {
+          _id: routerId,
+          displayName: "Office router",
+          vendor: "mikrotik",
+          managementMode: "private-network",
+          managementAddress: "192.168.88.1",
+          enabled: true,
+        };
+      },
+      async disable() {
+        disabled = true;
+        return { _id: routerId, enabled: false };
+      },
+    },
+    routerEnrollmentService: {
+      async revokePendingForDisabledRouter() {},
+    },
+    routerGatewayService: {
+      async revokeForDisabledRouter() {
+        throw new Error("Gateway queue unavailable.");
+      },
+    },
+    auditRepository: { async create() {} },
+    comparePassword: async (password) => password === "test-password",
+  });
+  const agent = request.agent(app);
+  await agent.post("/api/admin/auth/login")
+    .set("Origin", "http://localhost:5173")
+    .send({ email: identity.email, password: "test-password" });
+
+  const response = await agent.delete(`/api/admin/routers/${routerId}`)
+    .set("Origin", "http://localhost:5173");
+
+  assert.equal(response.status, 503);
+  assert.match(response.body.error.message, /router was not disabled/i);
+  assert.equal(disabled, false);
+});
+
+test("router disable fails closed when gateway is unavailable and revocation is outstanding", async () => {
+  const identity = {
+    _id: "507f1f77bcf86cd799439011",
+    email: "owner@example.com",
+    passwordHash: "stored-hash",
+    role: "owner",
+    active: true,
+  };
+  const routerId = "607f1f77bcf86cd799439011";
+  let updated = false;
+  const app = createApp({
+    userRepository: {
+      async findByEmail() { return identity; },
+      async findActiveById(id) { return id === identity._id ? identity : null; },
+      async updateLastLogin() {},
+    },
+    routerRepository: {
+      async findById() {
+        return {
+          _id: routerId,
+          displayName: "Office router",
+          vendor: "mikrotik",
+          managementMode: "private-network",
+          managementAddress: "192.168.88.1",
+          enabled: true,
+        };
+      },
+      async update() {
+        updated = true;
+        return { _id: routerId, enabled: false };
+      },
+    },
+    routerEnrollmentService: {
+      async revokePendingForDisabledRouter() {},
+    },
+    routerGatewayRegistrationRepository: {
+      async findOutstandingByRouterId() {
+        return { provisioningStatus: "revocation_failed" };
+      },
+    },
+    auditRepository: { async create() {} },
+    comparePassword: async (password) => password === "test-password",
+  });
+  const agent = request.agent(app);
+  await agent.post("/api/admin/auth/login")
+    .set("Origin", "http://localhost:5173")
+    .send({ email: identity.email, password: "test-password" });
+
+  const response = await agent.patch(`/api/admin/routers/${routerId}`)
+    .set("Origin", "http://localhost:5173")
+    .send({ enabled: false });
+
+  assert.equal(response.status, 503);
+  assert.match(response.body.error.message, /gateway service is unavailable/i);
+  assert.equal(updated, false);
+});
+
+test("router disable reports no gateway revocation when no registration exists", async () => {
+  const identity = {
+    _id: "507f1f77bcf86cd799439011",
+    email: "owner@example.com",
+    passwordHash: "stored-hash",
+    role: "owner",
+    active: true,
+  };
+  const routerId = "607f1f77bcf86cd799439011";
+  const app = createApp({
+    userRepository: {
+      async findByEmail() { return identity; },
+      async findActiveById(id) { return id === identity._id ? identity : null; },
+      async updateLastLogin() {},
+    },
+    routerRepository: {
+      async findById() {
+        return {
+          _id: routerId,
+          displayName: "Office router",
+          vendor: "mikrotik",
+          managementMode: "private-network",
+          managementAddress: "192.168.88.1",
+          enabled: true,
+        };
+      },
+      async disable() {
+        return { _id: routerId, enabled: false };
+      },
+    },
+    routerEnrollmentService: {
+      async revokePendingForDisabledRouter() {},
+    },
+    routerGatewayRegistrationRepository: {
+      async findOutstandingByRouterId() { return null; },
+    },
+    auditRepository: { async create() {} },
+    comparePassword: async (password) => password === "test-password",
+  });
+  const agent = request.agent(app);
+  await agent.post("/api/admin/auth/login")
+    .set("Origin", "http://localhost:5173")
+    .send({ email: identity.email, password: "test-password" });
+
+  const response = await agent.delete(`/api/admin/routers/${routerId}`)
+    .set("Origin", "http://localhost:5173");
+
+  assert.equal(response.status, 200);
+  assert.deepEqual(response.body.gatewayRevocation, { status: "not_required" });
+  assert.equal(response.body.router.enabled, false);
+});
+
 test("online checkout stays disabled until live hotspot provisioning is configured", async () => {
   let providerCalled = false;
   const app = createApp({

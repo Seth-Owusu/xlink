@@ -138,6 +138,7 @@ function desiredAddressIndex() {
   };
 }
 
+// These are legacy persisted assignments; this index migration must preserve them.
 const statusRecords = [
   registration({
     id: "active",
@@ -189,7 +190,7 @@ const statusRecords = [
 ];
 
 test("Atlas migration test target requires explicit host and database flags", () => {
-  const uri = "mongodb+srv://fake-user:fake-password@cluster0.example.mongodb.net/xlink_migration_test_ci";
+  const uri = "mongodb+srv://user:secret@cluster0.example.mongodb.net/xlink_migration_test_ci";
   assert.throws(
     () => resolveMigrationTestTarget({
       MONGODB_MIGRATION_TEST_URI: uri,
@@ -223,7 +224,7 @@ test("Atlas migration test target rejects hostname mismatch", () => {
       XLINK_MIGRATION_TEST_ATLAS_HOST: "cluster1.example.mongodb.net",
       XLINK_MIGRATION_TEST_ATLAS_DATABASE: "xlink_migration_test_ci",
       MONGODB_MIGRATION_TEST_URI:
-        "mongodb+srv://fake-user:fake-password@cluster0.example.mongodb.net/xlink_migration_test_ci",
+        "mongodb+srv://user:secret@cluster0.example.mongodb.net/xlink_migration_test_ci",
     }, "xlink_migration_test_local"),
     /hostname does not match/,
   );
@@ -239,7 +240,7 @@ test("Atlas migration test target rejects production-like database names and pre
       ...env,
       XLINK_MIGRATION_TEST_ATLAS_DATABASE: "xlink_migration_test_production",
       MONGODB_MIGRATION_TEST_URI:
-        "mongodb+srv://fake-user:fake-password@cluster0.example.mongodb.net/xlink_migration_test_production",
+        "mongodb+srv://user:secret@cluster0.example.mongodb.net/xlink_migration_test_production",
     }, "xlink_migration_test_local"),
     /Production-like database names/,
   );
@@ -248,7 +249,7 @@ test("Atlas migration test target rejects production-like database names and pre
       ...env,
       XLINK_MIGRATION_TEST_ATLAS_DATABASE: "xlink_migration_test_prod1",
       MONGODB_MIGRATION_TEST_URI:
-        "mongodb+srv://fake-user:fake-password@cluster0.example.mongodb.net/xlink_migration_test_prod1",
+        "mongodb+srv://user:secret@cluster0.example.mongodb.net/xlink_migration_test_prod1",
     }, "xlink_migration_test_local"),
     /Production-like database names/,
   );
@@ -257,7 +258,7 @@ test("Atlas migration test target rejects production-like database names and pre
       ...env,
       XLINK_MIGRATION_TEST_ATLAS_DATABASE: "xlink_production",
       MONGODB_MIGRATION_TEST_URI:
-        "mongodb+srv://fake-user:fake-password@cluster0.example.mongodb.net/xlink_production",
+        "mongodb+srv://user:secret@cluster0.example.mongodb.net/xlink_production",
     }, "xlink_migration_test_local"),
     /Production-like database names|must start with/,
   );
@@ -266,7 +267,7 @@ test("Atlas migration test target rejects production-like database names and pre
       ...env,
       XLINK_MIGRATION_TEST_ATLAS_DATABASE: "xlink_test_ci",
       MONGODB_MIGRATION_TEST_URI:
-        "mongodb+srv://fake-user:fake-password@cluster0.example.mongodb.net/xlink_test_ci",
+        "mongodb+srv://user:secret@cluster0.example.mongodb.net/xlink_test_ci",
     }, "xlink_migration_test_local"),
     /must start with xlink_migration_test_/,
   );
@@ -278,18 +279,18 @@ test("Atlas migration test target matches explicit target without exposing crede
     XLINK_MIGRATION_TEST_ATLAS_HOST: "cluster0.example.mongodb.net",
     XLINK_MIGRATION_TEST_ATLAS_DATABASE: "xlink_migration_test_ci",
     MONGODB_MIGRATION_TEST_URI:
-      "mongodb+srv://fake-user:fake-password@cluster0.example.mongodb.net/xlink_migration_test_ci?retryWrites=true",
+      "mongodb+srv://user:secret@cluster0.example.mongodb.net/xlink_migration_test_ci?retryWrites=true",
   };
   const target = resolveMigrationTestTarget(env, "xlink_migration_test_local");
   assert.equal(target.atlasMode, true);
   assert.equal(target.hostname, "cluster0.example.mongodb.net");
   assert.equal(target.databaseName, "xlink_migration_test_ci");
-  assert.equal(target.uri.includes("fake-password"), true);
+  assert.equal(target.uri.includes("secret"), true);
   assert.equal(JSON.stringify({
     hostname: target.hostname,
     databaseName: target.databaseName,
     mode: "atlas",
-  }).includes("fake-password"), false);
+  }).includes("secret"), false);
   assert.throws(
     () => resolveMigrationTestTarget({
       ...env,
@@ -301,7 +302,7 @@ test("Atlas migration test target matches explicit target without exposing crede
     () => resolveMigrationTestTarget({
       ...env,
       MONGODB_MIGRATION_TEST_URI:
-        "mongodb+srv://fake-user:fake-password@cluster0.example.mongodb.net/xlink_migration_test_ci?tls=false",
+        "mongodb+srv://user:secret@cluster0.example.mongodb.net/xlink_migration_test_ci?tls=false",
     }, "xlink_migration_test_local"),
     /TLS cannot be disabled/,
   );
@@ -318,7 +319,7 @@ test("standard Atlas seed-list URI accepts only the exact approved shard host se
     XLINK_MIGRATION_TEST_ATLAS_DATABASE: "xlink_migration_test_atlas",
     XLINK_MIGRATION_TEST_ATLAS_HOSTS: shardHosts.join(","),
     MONGODB_MIGRATION_TEST_URI:
-      `mongodb://fake-user:fake-password@${shardHosts.map((host) => `${host}:27017`).join(",")}/xlink_migration_test_atlas?tls=true&replicaSet=atlas-test&authSource=admin`,
+      `mongodb://testuser:testpass@${shardHosts.map((host) => `${host}:27017`).join(",")}/xlink_migration_test_atlas?tls=true&replicaSet=atlas-test&authSource=admin`,
   };
   const target = resolveMigrationTestTarget(env, "xlink_migration_test_local");
   assert.equal(target.atlasMode, true);
@@ -363,7 +364,7 @@ test("standard Atlas URI rejects missing TLS and TLS-validation bypasses", () =>
     XLINK_MIGRATION_TEST_ATLAS_HOSTS: hosts,
   };
   const uriBase =
-    "mongodb://fake-user:fake-password@shard-a.example.mongodb.net,shard-b.example.mongodb.net/xlink_migration_test_atlas";
+    "mongodb://testuser:testpass@shard-a.example.mongodb.net,shard-b.example.mongodb.net/xlink_migration_test_atlas";
   assert.throws(
     () => resolveMigrationTestTarget({
       ...baseEnv,
@@ -423,7 +424,7 @@ test("standard Atlas URI rejects invalid hosts, ports, and production databases"
       XLINK_MIGRATION_TEST_ATLAS_HOSTS:
         "shard-a.example.mongodb.net,not-an-atlas-host.example.org",
       MONGODB_MIGRATION_TEST_URI:
-        "mongodb://fake-user:fake-password@shard-a.example.mongodb.net,not-an-atlas-host.example.org/xlink_migration_test_atlas?tls=true&authSource=admin",
+        "mongodb://testuser:testpass@shard-a.example.mongodb.net,not-an-atlas-host.example.org/xlink_migration_test_atlas?tls=true&authSource=admin",
     }, "xlink_migration_test_local"),
     /Approved Atlas shard hostnames are invalid/,
   );
@@ -431,7 +432,7 @@ test("standard Atlas URI rejects invalid hosts, ports, and production databases"
     () => resolveMigrationTestTarget({
       ...env,
       MONGODB_MIGRATION_TEST_URI:
-        "mongodb://fake-user:fake-password@shard-a.example.mongodb.net:27018,shard-b.example.mongodb.net/xlink_migration_test_atlas?tls=true&authSource=admin",
+        "mongodb://testuser:testpass@shard-a.example.mongodb.net:27018,shard-b.example.mongodb.net/xlink_migration_test_atlas?tls=true&authSource=admin",
     }, "xlink_migration_test_local"),
     /unapproved Atlas host or port/,
   );
@@ -440,7 +441,7 @@ test("standard Atlas URI rejects invalid hosts, ports, and production databases"
       ...env,
       XLINK_MIGRATION_TEST_ATLAS_DATABASE: "xlink_migration_test_production",
       MONGODB_MIGRATION_TEST_URI:
-        "mongodb://fake-user:fake-password@shard-a.example.mongodb.net,shard-b.example.mongodb.net/xlink_migration_test_production?tls=true",
+        "mongodb://testuser:testpass@shard-a.example.mongodb.net,shard-b.example.mongodb.net/xlink_migration_test_production?tls=true",
     }, "xlink_migration_test_local"),
     /Production-like database names/,
   );
@@ -448,7 +449,7 @@ test("standard Atlas URI rejects invalid hosts, ports, and production databases"
 
 test("local migration test target remains loopback-only and uses a generated prefixed database", () => {
   const target = resolveMigrationTestTarget({
-    MONGODB_MIGRATION_TEST_URI: "mongodb://fake-user:fake-password@127.0.0.1:27017/ignored",
+    MONGODB_MIGRATION_TEST_URI: "mongodb://user:secret@127.0.0.1:27017/ignored",
     MONGODB_URI: "mongodb://production.example/xlink",
   }, "xlink_migration_test_generated");
   assert.equal(target.hostname, "127.0.0.1");

@@ -12,6 +12,7 @@ import { createAdminDataRouter } from "./adminData.js";
 import {
   createMongoRouterEnrollmentRepository,
   createRouterEnrollmentRouter,
+  createRouterInstallationRouter,
   createRouterEnrollmentService,
 } from "./routerEnrollment.js";
 import { Package } from "./models/Package.js";
@@ -60,6 +61,7 @@ export function createApp({
   routerEnrollmentRepository,
   routerEnrollmentService,
   routerEnrollmentTokenTtlMs = 15 * 60 * 1000,
+  routerInstallationApiUrl = process.env.PUBLIC_API_URL,
   paymentRepository,
   paymentPackageRepository = {
     findEnabledById(id) {
@@ -82,6 +84,9 @@ export function createApp({
   comparePassword,
   databaseType = "connected",
   localRepository,
+  routerGatewayRegistrationRepository = localRepository
+    ? { findOutstandingByRouterId: async () => null }
+    : undefined,
   publicSettingsRepository,
   liveMonitorService,
   routerConnectorRouter,
@@ -119,6 +124,8 @@ export function createApp({
     userRepository,
     auditRepository,
     tokenTtlMs: routerEnrollmentTokenTtlMs,
+    routerGatewayService,
+    installationApiUrl: routerInstallationApiUrl,
   });
   app.disable("x-powered-by");
   if (secureCookies) app.set("trust proxy", 1);
@@ -184,6 +191,10 @@ export function createApp({
   app.use(
     "/api/router-enrollment",
     createRouterEnrollmentRouter({ service: enrollmentService }),
+  );
+  app.use(
+    "/api/router-installation",
+    createRouterInstallationRouter({ service: enrollmentService }),
   );
   app.get("/api/health", (_request, response) => {
     const databaseConnected = isDatabaseReady();
@@ -330,6 +341,7 @@ export function createApp({
       routerRepository,
       routerEnrollmentService: enrollmentService,
       routerGatewayService,
+      routerGatewayRegistrationRepository,
       auditRepository,
       comparePassword,
     }),

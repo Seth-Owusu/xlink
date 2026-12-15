@@ -82,6 +82,15 @@ function createRuntimeFixture({
         record.routerId === routerId && record.active
       ));
     },
+    async findOutstandingByRouterId(routerId) {
+      return [...registrations.values()]
+        .filter((record) =>
+          record.routerId === routerId &&
+          (record.active || ["revocation_pending", "revocation_failed"].includes(record.provisioningStatus))
+        )
+        .sort((a, b) => a.registeredAt - b.registeredAt)
+        .map(clone);
+    },
     async findLatestByIdentity(identity) {
       return clone(registrations.get(identity));
     },
@@ -143,6 +152,7 @@ function createRuntimeFixture({
       jobs.set(input.jobId, {
         ...structuredClone(input),
         leaseExpiresAt: null,
+        nextAttemptAt: input.nextAttemptAt ?? now(),
         errorCode: null,
       });
       return clone(jobs.get(input.jobId));
@@ -161,7 +171,10 @@ function createRuntimeFixture({
         if (
           job.gatewayId !== selectedGatewayId ||
           !job.active ||
-          !(job.status === "queued" || (job.status === "running" && job.leaseExpiresAt <= at))
+          !(
+            (job.status === "queued" && (!job.nextAttemptAt || job.nextAttemptAt <= at)) ||
+            (job.status === "running" && job.leaseExpiresAt <= at)
+          )
         ) continue;
         const registration = registrations.get(job.routerIdentity);
         const isCurrent = registration &&
@@ -206,6 +219,15 @@ function createRuntimeFixture({
           allowedIps: [`${record.tunnelAddress}/32`],
         }));
     },
+    async listPendingRevocations(selectedGatewayId) {
+      return [...registrations.values()]
+        .filter((record) =>
+          record.gatewayId === selectedGatewayId &&
+          !record.active &&
+          ["revocation_pending", "revocation_failed"].includes(record.provisioningStatus)
+        )
+        .map((record) => record.routerIdentity);
+    },
     async findRegistrationsByPublicKeys(selectedGatewayId, keys) {
       return [...registrations.values()].filter((record) =>
         record.gatewayId === selectedGatewayId &&
@@ -218,15 +240,36 @@ function createRuntimeFixture({
         record.gatewayId === selectedGatewayId && record.active
       ).map(clone);
     },
-    async completeJob({ jobId, gatewayId: selectedGatewayId, success, errorCode, completedAt }) {
+    async completeJob({
+      jobId,
+      gatewayId: selectedGatewayId,
+      success,
+      errorCode,
+      completedAt,
+      retryAt,
+      expectedAttempts,
+    }) {
       const job = jobs.get(jobId);
       if (!job || !job.active || job.status !== "running" || job.gatewayId !== selectedGatewayId) return null;
+      if (retryAt) {
+        if (job.operation !== "revoke" || job.attempts !== expectedAttempts) return null;
+        Object.assign(job, {
+          status: "queued",
+          active: true,
+          errorCode,
+          completedAt: null,
+          leaseExpiresAt: null,
+          nextAttemptAt: retryAt,
+        });
+        return clone(job);
+      }
       Object.assign(job, {
         status: success ? "succeeded" : "failed",
         active: false,
         errorCode: success ? null : errorCode,
         completedAt,
         leaseExpiresAt: null,
+        nextAttemptAt: null,
       });
       return clone(job);
     },
@@ -283,10 +326,12 @@ function createRuntimeFixture({
   };
   const service = createRuntimeService({
     gatewayId,
-    tunnelCidr: "10.88.0.0/24",
-    gatewayTunnelAddress: "10.88.0.1",
+    tunnelCidr: "10.89.0.0/24",
+    gatewayTunnelAddress: "10.89.0.1",
     gatewayPublicKey,
     interfaceName: "wg0",
+    endpointAddress: "203.0.113.8",
+    endpointPort: 51820,
     handshakeTtlSeconds: 120,
     repository,
     routerRepository: {
@@ -304,6 +349,19 @@ function createRuntimeFixture({
   });
   return { service, repository, routers, audits };
 }
+
+test("installation configuration exposes the gateway tunnel CIDR and endpoint", async () => {
+  const { service } = createRuntimeFixture();
+
+  assert.deepEqual(await service.getInstallationConfiguration(), {
+    gatewayId,
+    tunnelCidr: "10.89.0.0/24",
+    publicKey: gatewayPublicKey,
+    gatewayTunnelAddress: "10.89.0.1",
+    endpointAddress: "203.0.113.8",
+    endpointPort: 51820,
+  });
+});
 
 async function register(service, routerId = firstRouterId, key = firstPublicKey) {
   return service.registerRouter({
@@ -330,8 +388,8 @@ test("gateway registration assigns distinct tunnel addresses and rejects reused 
   const first = await register(service);
   const second = await register(service, secondRouterId, secondPublicKey);
 
-  assert.equal(first.registration.tunnelAddress, "10.88.0.2");
-  assert.equal(second.registration.tunnelAddress, "10.88.0.3");
+  assert.equal(first.registration.tunnelAddress, "10.89.0.2");
+  assert.equal(second.registration.tunnelAddress, "10.89.0.3");
   assert.notEqual(first.registration.routerIdentity, second.registration.routerIdentity);
   assert.equal(first.registration.publicKeyFingerprint.length, 16);
   assert.equal("wireGuardPublicKey" in first.registration, false);
@@ -347,7 +405,7 @@ test("revoked addresses stay reserved until peer removal succeeds, then can be r
   const revoked = await service.revokeRouter({ routerId: firstRouterId, actor: { id: ownerId } });
 
   const whilePending = await register(service, secondRouterId, secondPublicKey);
-  assert.equal(whilePending.registration.tunnelAddress, "10.88.0.3");
+  assert.equal(whilePending.registration.tunnelAddress, "10.89.0.3");
   assert.equal(repository.registrations.get(first.registration.routerIdentity).tunnelAddressReserved, true);
 
   const claimed = await service.pollAgent();
@@ -357,7 +415,7 @@ test("revoked addresses stay reserved until peer removal succeeds, then can be r
   assert.equal(repository.registrations.get(first.registration.routerIdentity).tunnelAddressReserved, false);
 
   const afterRevocation = await register(service, thirdRouterId, Buffer.alloc(32, 3).toString("base64"));
-  assert.equal(afterRevocation.registration.tunnelAddress, "10.88.0.2");
+  assert.equal(afterRevocation.registration.tunnelAddress, "10.89.0.2");
 });
 
 test("ownership-verification failures preserve revocation failure state and address reservation", async () => {
@@ -380,6 +438,199 @@ test("ownership-verification failures preserve revocation failure state and addr
   assert.equal(registration.tunnelAddressReserved, true);
 });
 
+test("transient revocation failures are retried with backoff and can complete successfully", async () => {
+  let currentTime = new Date("2026-12-12T14:00:00.000Z");
+  const { service, repository } = createRuntimeFixture({
+    now: () => new Date(currentTime),
+  });
+  const { registration } = await register(service);
+  const queued = await service.revokeRouter({
+    routerId: firstRouterId,
+    actor: { id: ownerId },
+  });
+  const initialClaim = await service.pollAgent();
+  const failure = await service.completeJob({
+    jobId: queued.job.jobId,
+    success: false,
+    errorCode: "wg_command_failed",
+  });
+  const retryJob = repository.jobs.get(queued.job.jobId);
+  const registrationWhileRetrying = repository.registrations.get(registration.routerIdentity);
+
+  assert.equal(initialClaim.jobs[0].jobId, queued.job.jobId);
+  assert.equal(failure.status, "queued");
+  assert.equal(failure.retryScheduled, true);
+  assert.equal(retryJob.active, true);
+  assert.equal(retryJob.attempts, 1);
+  assert.equal(retryJob.nextAttemptAt.getTime(), currentTime.getTime() + 5_000);
+  assert.equal(registrationWhileRetrying.provisioningStatus, "revocation_pending");
+  assert.equal((await service.pollAgent()).jobs.length, 0);
+
+  const duplicateFailure = await service.completeJob({
+    jobId: queued.job.jobId,
+    success: false,
+    errorCode: "wg_command_failed",
+  });
+  assert.equal(duplicateFailure.idempotent, true);
+
+  currentTime = new Date(retryJob.nextAttemptAt);
+  const retryClaim = await service.pollAgent();
+  assert.equal(retryClaim.jobs.length, 1);
+  assert.equal(repository.jobs.get(queued.job.jobId).attempts, 2);
+
+  const success = await service.completeJob({
+    jobId: queued.job.jobId,
+    success: true,
+  });
+  const revoked = repository.registrations.get(registration.routerIdentity);
+  assert.equal(success.status, "succeeded");
+  assert.equal(revoked.provisioningStatus, "revoked");
+  assert.equal(revoked.tunnelAddressReserved, false);
+});
+
+test("transient revocation retries stop after five attempts", async () => {
+  let currentTime = new Date("2026-12-12T14:00:00.000Z");
+  const { service, repository } = createRuntimeFixture({
+    now: () => new Date(currentTime),
+  });
+  const { registration } = await register(service);
+  const queued = await service.revokeRouter({
+    routerId: firstRouterId,
+    actor: { id: ownerId },
+  });
+
+  for (let attempt = 1; attempt <= 5; attempt += 1) {
+    const claimed = await service.pollAgent();
+    assert.equal(claimed.jobs.length, 1);
+    assert.equal(repository.jobs.get(queued.job.jobId).attempts, attempt);
+    const result = await service.completeJob({
+      jobId: queued.job.jobId,
+      success: false,
+      errorCode: "verification_failed",
+    });
+
+    if (attempt < 5) {
+      const delay = 5_000 * (2 ** (attempt - 1));
+      const job = repository.jobs.get(queued.job.jobId);
+      assert.equal(result.status, "queued");
+      assert.equal(job.nextAttemptAt.getTime(), currentTime.getTime() + delay);
+      assert.equal(
+        repository.registrations.get(registration.routerIdentity).provisioningStatus,
+        "revocation_pending",
+      );
+      currentTime = new Date(job.nextAttemptAt);
+    } else {
+      assert.equal(result.status, "failed");
+      assert.equal(repository.jobs.get(queued.job.jobId).active, false);
+      assert.equal(
+        repository.registrations.get(registration.routerIdentity).provisioningStatus,
+        "revocation_failed",
+      );
+    }
+  }
+});
+
+test("disabling a router retries failed revocation and queues all outstanding peers", async () => {
+  const { service, repository } = createRuntimeFixture();
+  await register(service);
+  const firstRevocation = await service.revokeForDisabledRouter(firstRouterId);
+  const firstClaim = await service.pollAgent();
+  await service.completeJob({
+    jobId: firstClaim.jobs[0].jobId,
+    success: false,
+    errorCode: "peer_ownership_unverified",
+  });
+
+  await register(service, firstRouterId, secondPublicKey);
+  const retry = await service.revokeForDisabledRouter(firstRouterId);
+  const registrations = [...repository.registrations.values()]
+    .filter((registration) => registration.routerId === firstRouterId);
+  const jobs = await service.pollAgent();
+
+  assert.ok(retry);
+  assert.notEqual(retry.jobId, firstRevocation.jobId);
+  assert.equal(jobs.jobs.length, 2);
+  assert.ok(jobs.jobs.every((job) => job.operation === "revoke"));
+  assert.ok(registrations.every((registration) => registration.provisioningStatus === "revocation_pending"));
+  assert.ok(registrations.every((registration) => registration.active === false));
+});
+
+test("disabling a router recreates a revocation job lost after the pending state was saved", async () => {
+  const { service, repository } = createRuntimeFixture();
+  const { registration } = await register(service);
+  const recoveredJobId = "00000000-0000-4000-8000-000000000001";
+  await repository.setOperationState({
+    routerIdentity: registration.routerIdentity,
+    expectedStatuses: ["not_requested"],
+    provisioningStatus: "revocation_pending",
+    provisioningJobId: recoveredJobId,
+    active: true,
+  });
+
+  const recovery = await service.revokeForDisabledRouter(firstRouterId);
+  const claimed = await service.pollAgent();
+
+  assert.equal(recovery.jobId, recoveredJobId);
+  assert.equal(claimed.jobs.length, 1);
+  assert.equal(claimed.jobs[0].jobId, recoveredJobId);
+  assert.equal(claimed.jobs[0].operation, "revoke");
+});
+
+test("gateway result retries reconcile a job completed before registration state was saved", async () => {
+  const { service, repository } = createRuntimeFixture();
+  const { registration } = await register(service);
+  const queued = await service.revokeRouter({
+    routerId: firstRouterId,
+    actor: { id: ownerId },
+  });
+  const claimed = await service.pollAgent();
+  const completedAt = new Date("2026-12-12T14:01:00.000Z");
+  await repository.completeJob({
+    jobId: queued.job.jobId,
+    gatewayId,
+    success: true,
+    errorCode: null,
+    completedAt,
+  });
+
+  const retryResult = await service.completeJob({
+    jobId: queued.job.jobId,
+    success: true,
+  });
+  const recovered = repository.registrations.get(registration.routerIdentity);
+
+  assert.equal(claimed.jobs[0].jobId, queued.job.jobId);
+  assert.equal(retryResult.idempotent, true);
+  assert.equal(recovered.provisioningStatus, "revoked");
+  assert.equal(recovered.status, "revoked");
+  assert.equal(recovered.tunnelAddressReserved, false);
+});
+
+test("retrying a pending router revocation processes a persisted failed job and requeues it", async () => {
+  const { service, repository } = createRuntimeFixture();
+  const { registration } = await register(service);
+  const queued = await service.revokeRouter({
+    routerId: firstRouterId,
+    actor: { id: ownerId },
+  });
+  const claimed = await service.pollAgent();
+  await repository.completeJob({
+    jobId: queued.job.jobId,
+    gatewayId,
+    success: false,
+    errorCode: "peer_ownership_unverified",
+    completedAt: new Date("2026-12-12T14:01:00.000Z"),
+  });
+
+  const retry = await service.revokeForDisabledRouter(firstRouterId);
+  const recovered = repository.registrations.get(registration.routerIdentity);
+
+  assert.equal(claimed.jobs[0].jobId, queued.job.jobId);
+  assert.notEqual(retry.jobId, queued.job.jobId);
+  assert.equal(recovered.provisioningStatus, "revocation_pending");
+  assert.equal((await service.pollAgent()).jobs[0].jobId, retry.jobId);
+});
+
 test("gateway registration rejects the gateway interface key and malformed router keys", async () => {
   const { service } = createRuntimeFixture();
   await assert.rejects(register(service, firstRouterId, gatewayPublicKey), (error) =>
@@ -400,7 +651,7 @@ test("peer provisioning is idempotent and does not imply a WireGuard connection"
 
   const claimed = await service.pollAgent();
   assert.equal(claimed.jobs.length, 1);
-  assert.deepEqual(claimed.jobs[0].allowedIps, ["10.88.0.2/32"]);
+  assert.deepEqual(claimed.jobs[0].allowedIps, ["10.89.0.2/32"]);
   await service.completeJob({ jobId: claimed.jobs[0].jobId, success: true });
 
   const status = await service.getRouterRegistration(firstRouterId);
@@ -437,14 +688,14 @@ test("only a fresh, correctly routed WireGuard handshake marks a provisioned rou
     }],
   });
 
-  await report(["10.88.0.2/32"], currentTime.getTime() - 10_000);
+  await report(["10.89.0.2/32"], currentTime.getTime() - 10_000);
   let status = await service.getRouterRegistration(firstRouterId);
   assert.equal(status.registration.status, "connected");
   assert.equal(status.registration.transferRxBytes, 1200);
   assert.ok(status.registration.lastHandshakeAt);
 
   currentTime = new Date(currentTime.getTime() + 130_000);
-  await report(["10.88.0.2/32"], currentTime.getTime() - 130_000);
+  await report(["10.89.0.2/32"], currentTime.getTime() - 130_000);
   status = await service.getRouterRegistration(firstRouterId);
   assert.equal(status.registration.status, "offline");
   assert.equal(status.registration.statusReason, "handshake_stale");
@@ -465,7 +716,7 @@ test("future handshake evidence is rejected before the gateway heartbeat is upda
     gatewayPublicKey,
     peers: [{
       publicKey: firstPublicKey,
-      allowedIps: ["10.88.0.2/32"],
+      allowedIps: ["10.89.0.2/32"],
       latestHandshakeSeconds: Math.floor((now.getTime() + 60_000) / 1000),
       rxBytes: 0,
       txBytes: 0,

@@ -30,42 +30,117 @@ function createMemoryEnrollmentRepository(records = []) {
       record.ownerId = businessOwnerId;
       return structuredClone(record);
     },
-    async issueToken({ routerId, ownerId: businessOwnerId, tokenHash, createdAt, expiresAt }) {
+    async issueToken({
+      routerId,
+      ownerId: businessOwnerId,
+      actorId,
+      tokenHash,
+      createdAt,
+      expiresAt,
+      purpose,
+      gatewayId,
+      replacePending,
+      allowRegistered,
+    }) {
       const record = routers.get(routerId);
       if (
         !record ||
         String(record.ownerId) !== String(businessOwnerId) ||
         !record.enabled ||
-        record.registrationStatus === "registered" ||
+        (record.registrationStatus === "registered" && !allowRegistered) ||
         (
           record.registrationStatus === "pending" &&
           record.enrollmentExpiresAt &&
-          new Date(record.enrollmentExpiresAt) > createdAt
+          new Date(record.enrollmentExpiresAt) > createdAt &&
+          !replacePending
         )
       ) {
         return null;
       }
-      record.registrationStatus = "pending";
+      record.registrationStatus = allowRegistered ? "registered" : "pending";
       record.enrollmentTokenHash = tokenHash;
       record.enrollmentCreatedAt = createdAt;
       record.enrollmentExpiresAt = expiresAt;
-      record.registeredAt = null;
-      delete record.devicePublicKey;
+      record.enrollmentPurpose = purpose;
+      record.enrollmentCreatedBy = actorId;
+      record.enrollmentGatewayId = gatewayId ?? null;
+      if (!allowRegistered) {
+        record.registeredAt = null;
+        delete record.devicePublicKey;
+      }
       return structuredClone(record);
     },
-    async revokeToken({ routerId, ownerId: businessOwnerId }) {
+    async revokeToken({ routerId, ownerId: businessOwnerId, allowRegistered = false }) {
       const record = routers.get(routerId);
       if (
         !record ||
         String(record.ownerId) !== String(businessOwnerId) ||
-        record.registrationStatus !== "pending" ||
-        !record.enrollmentTokenHash
+        !["pending", "unregistered", ...(allowRegistered ? ["registered"] : [])]
+          .includes(record.registrationStatus) ||
+        (!record.enrollmentTokenHash && !record.installationAuthorizationHash)
       ) {
         return null;
       }
-      record.registrationStatus = "unregistered";
+      if (!allowRegistered) record.registrationStatus = "unregistered";
       delete record.enrollmentTokenHash;
       delete record.enrollmentExpiresAt;
+      delete record.enrollmentPurpose;
+      delete record.enrollmentCreatedBy;
+      delete record.enrollmentGatewayId;
+      delete record.installationAuthorizationHash;
+      delete record.installationAuthorizationExpiresAt;
+      delete record.installationAuthorizationCreatedBy;
+      delete record.installationAuthorizationGatewayId;
+      return structuredClone(record);
+    },
+    async issueInstallationAuthorization({
+      routerId,
+      ownerId: businessOwnerId,
+      tokenHash,
+      expiresAt,
+      actorId,
+      gatewayId,
+      registrationStatus,
+    }) {
+      const record = routers.get(routerId);
+      if (
+        !record ||
+        String(record.ownerId) !== String(businessOwnerId) ||
+        !record.enabled ||
+        record.vendor !== "mikrotik" ||
+        record.registrationStatus !== registrationStatus
+      ) return null;
+      if (registrationStatus === "pending") record.registrationStatus = "unregistered";
+      delete record.enrollmentTokenHash;
+      delete record.enrollmentExpiresAt;
+      if (registrationStatus !== "registered") {
+        delete record.enrollmentPurpose;
+        delete record.enrollmentCreatedBy;
+        delete record.enrollmentGatewayId;
+      }
+      record.installationAuthorizationHash = tokenHash;
+      record.installationAuthorizationExpiresAt = expiresAt;
+      record.installationAuthorizationCreatedBy = actorId;
+      record.installationAuthorizationGatewayId = gatewayId;
+      return structuredClone(record);
+    },
+    async findByInstallationAuthorizationHash(tokenHash) {
+      const record = [...routers.values()].find((router) =>
+        router.installationAuthorizationHash === tokenHash
+      );
+      return record ? structuredClone(record) : null;
+    },
+    async revokeInstallationAuthorization({ routerId, ownerId: businessOwnerId, tokenHash }) {
+      const record = routers.get(routerId);
+      if (
+        !record ||
+        String(record.ownerId) !== String(businessOwnerId) ||
+        record.installationAuthorizationHash !== tokenHash
+      ) return null;
+      delete record.installationAuthorizationHash;
+      delete record.installationAuthorizationExpiresAt;
+      delete record.installationAuthorizationCreatedBy;
+      delete record.installationAuthorizationGatewayId;
       return structuredClone(record);
     },
     async findByEnrollmentTokenHash(tokenHash) {
@@ -102,10 +177,17 @@ function createMemoryEnrollmentRepository(records = []) {
     },
     async revokePendingForDisabledRouter(routerId) {
       const record = routers.get(routerId);
+      delete record?.installationAuthorizationHash;
+      delete record?.installationAuthorizationExpiresAt;
+      delete record?.installationAuthorizationCreatedBy;
+      delete record?.installationAuthorizationGatewayId;
       if (record?.registrationStatus === "pending") {
         record.registrationStatus = "unregistered";
         delete record.enrollmentTokenHash;
         delete record.enrollmentExpiresAt;
+        delete record.enrollmentPurpose;
+        delete record.enrollmentCreatedBy;
+        delete record.enrollmentGatewayId;
       }
     },
   };
@@ -116,6 +198,8 @@ function createRouterRecord(id = firstRouterId, routerOwnerId = ownerId) {
     _id: id,
     ownerId: routerOwnerId,
     displayName: "Test router",
+    vendor: "mikrotik",
+    firmwareVersion: "7.25.2",
     enabled: true,
     registrationStatus: "unregistered",
     connectionStatus: "unknown",
@@ -127,6 +211,8 @@ function createService({
   now = () => new Date("2026-01-01T00:00:00.000Z"),
   generateToken,
   tokenTtlMs = 60_000,
+  routerGatewayService,
+  installationApiUrl,
 } = {}) {
   const repository = createMemoryEnrollmentRepository(records);
   const auditEvents = [];
@@ -146,8 +232,57 @@ function createService({
     now,
     generateToken: generateToken ?? (() => Buffer.alloc(32, ++tokenSequence).toString("base64url")),
     tokenTtlMs,
+    routerGatewayService,
+    installationApiUrl,
   });
   return { service, repository, auditEvents };
+}
+
+function createInstallationGateway() {
+  let registration = null;
+  const calls = [];
+  const gatewaySettings = {
+    gatewayId: "edge-gateway-1",
+    tunnelCidr: "10.89.0.0/24",
+    publicKey: Buffer.alloc(32, 9).toString("base64"),
+    gatewayTunnelAddress: "10.89.0.1",
+    endpointAddress: "203.0.113.8",
+    endpointPort: 51820,
+  };
+  return {
+    calls,
+    getRegistration() {
+      return registration;
+    },
+    setRegistration(value) {
+      registration = structuredClone(value);
+    },
+    async getProvisioningStatus() {
+      return { status: "available" };
+    },
+    async getInstallationConfiguration() {
+      return gatewaySettings;
+    },
+    async getRouterRegistration() {
+      return { registration: registration && structuredClone(registration) };
+    },
+    async registerRouter({ routerId, wireGuardPublicKey, actor }) {
+      calls.push({ operation: "register", routerId, wireGuardPublicKey, actorId: actor.id });
+      registration = {
+        routerId,
+        tunnelAddress: "10.89.0.2",
+        active: true,
+        status: "offline",
+        provisioningStatus: "not_requested",
+      };
+      return { registration: structuredClone(registration) };
+    },
+    async requestProvisioning({ routerId, actor }) {
+      calls.push({ operation: "provision", routerId, actorId: actor.id });
+      registration.provisioningStatus = "queued";
+      return { registration: structuredClone(registration) };
+    },
+  };
 }
 
 test("enrollment token generation stores only its SHA-256 hash and returns the raw token once", async () => {
@@ -167,6 +302,224 @@ test("enrollment token generation stores only its SHA-256 hash and returns the r
   assert.equal(Object.values(router).includes(token), false);
   assert.equal(JSON.stringify(auditEvents).includes(token), false);
   assert.equal(JSON.stringify(auditEvents).includes(router.enrollmentTokenHash), false);
+});
+
+test("installation command uses a separate hashed download authorization and returns a personalized configuration", async () => {
+  const gateway = createInstallationGateway();
+  const { service, repository, auditEvents } = createService({
+    routerGatewayService: gateway,
+    installationApiUrl: "https://api.xlink.test",
+    tokenTtlMs: 24 * 60 * 60 * 1000,
+  });
+  const generated = await service.createInstallationScript({
+    routerId: firstRouterId,
+    actor: { id: ownerId, role: "owner" },
+    ipAddress: "127.0.0.1",
+  });
+  const authorization = generated.script.match(/http-header-field="Authorization: Bearer ([A-Za-z0-9_-]{43})"/)?.[1];
+  const router = repository.routers.get(firstRouterId);
+
+  assert.ok(authorization);
+  assert.match(generated.script, /\/api\/router-installation\/607f1f77bcf86cd799439011\/config/);
+  assert.doesNotMatch(generated.script, /\/api\/router-installation\/[^"\r\n]*\?/);
+  assert.doesNotMatch(generated.script, /\/interface\/wireguard\/add/);
+  assert.doesNotMatch(generated.script, /private-key=/i);
+  assert.equal(router.installationAuthorizationHash, createHash("sha256").update(authorization).digest("hex"));
+  assert.equal(router.enrollmentTokenHash, undefined);
+  assert.equal(JSON.stringify(auditEvents).includes(authorization), false);
+  assert.ok(generated.expiresAt.getTime() <= Date.parse("2026-01-01T00:15:00.000Z"));
+
+  const configuration = await service.createInstallationConfiguration({
+    routerId: firstRouterId,
+    authorization,
+    ipAddress: "127.0.0.1",
+  });
+  const token = configuration.match(/token\\":\\"([A-Za-z0-9_-]{43})/)?.[1];
+  assert.ok(token);
+  assert.match(configuration, /\/interface\/wireguard\/add/);
+  assert.match(configuration, /devicePublicKey/);
+  assert.doesNotMatch(configuration, /private-key=/i);
+  assert.equal(router.enrollmentPurpose, "routeros-installation");
+  assert.equal(router.enrollmentGatewayId, "edge-gateway-1");
+  assert.equal(router.enrollmentTokenHash, createHash("sha256").update(token).digest("hex"));
+  assert.equal(JSON.stringify(auditEvents).includes(token), false);
+  assert.equal(JSON.stringify(auditEvents).includes(configuration), false);
+
+  const redemption = await service.redeem({
+    token,
+    devicePublicKey: deviceKey,
+    ipAddress: "127.0.0.1",
+  });
+  assert.equal(redemption.gateway.tunnelAddress, "10.89.0.2");
+  assert.equal(redemption.gateway.tunnelCidr, "10.89.0.0/24");
+  assert.equal(redemption.gateway.publicKey, Buffer.alloc(32, 9).toString("base64"));
+  assert.equal(redemption.gateway.endpointPort, 51820);
+  assert.deepEqual(gateway.calls.map((call) => call.operation), ["register", "provision"]);
+  assert.equal(gateway.calls[0].wireGuardPublicKey, deviceKey);
+  assert.equal(gateway.calls[0].actorId, ownerId);
+  assert.equal(JSON.stringify(gateway.calls).includes("privateKey"), false);
+});
+
+test("an active enrolled router can regenerate its command and download retry configuration without rotating identity", async () => {
+  const gateway = createInstallationGateway();
+  const { service, repository } = createService({
+    routerGatewayService: gateway,
+    installationApiUrl: "https://api.xlink.test",
+  });
+  const args = { routerId: firstRouterId, actor: { id: ownerId, role: "owner" } };
+  const initial = await service.createInstallationScript(args);
+  const initialAuthorization = initial.script.match(/http-header-field="Authorization: Bearer ([A-Za-z0-9_-]{43})"/)?.[1];
+  const initialConfiguration = await service.createInstallationConfiguration({
+    routerId: firstRouterId,
+    authorization: initialAuthorization,
+  });
+  const initialToken = initialConfiguration.match(/token\\":\\"([A-Za-z0-9_-]{43})/)?.[1];
+  await service.redeem({ token: initialToken, devicePublicKey: deviceKey });
+
+  const regenerated = await service.createInstallationScript(args);
+  const regeneratedAuthorization = regenerated.script.match(/http-header-field="Authorization: Bearer ([A-Za-z0-9_-]{43})"/)?.[1];
+  const regeneratedConfiguration = await service.createInstallationConfiguration({
+    routerId: firstRouterId,
+    authorization: regeneratedAuthorization,
+  });
+  const regeneratedToken = regeneratedConfiguration.match(/token\\":\\"([A-Za-z0-9_-]{43})/)?.[1];
+  const router = repository.routers.get(firstRouterId);
+
+  assert.notEqual(regeneratedAuthorization, initialAuthorization);
+  assert.notEqual(regeneratedToken, initialToken);
+  assert.equal(router.registrationStatus, "registered");
+  assert.equal(router.devicePublicKey, deviceKey);
+  assert.equal(router.enrollmentGatewayId, "edge-gateway-1");
+  const retry = await service.redeem({ token: regeneratedToken, devicePublicKey: deviceKey });
+  assert.equal(retry.gateway.tunnelAddress, "10.89.0.2");
+});
+
+test("personalized configuration is rejected if the configured gateway changes after command generation", async () => {
+  const gateway = createInstallationGateway();
+  const { service } = createService({
+    routerGatewayService: gateway,
+    installationApiUrl: "https://api.xlink.test",
+  });
+  const generated = await service.createInstallationScript({
+    routerId: firstRouterId,
+    actor: { id: ownerId, role: "owner" },
+  });
+  const authorization = generated.script.match(/http-header-field="Authorization: Bearer ([A-Za-z0-9_-]{43})"/)?.[1];
+  gateway.getInstallationConfiguration = async () => ({
+    gatewayId: "different-gateway",
+    tunnelCidr: "10.89.0.0/24",
+    publicKey: Buffer.alloc(32, 9).toString("base64"),
+    gatewayTunnelAddress: "10.89.0.1",
+    endpointAddress: "203.0.113.8",
+    endpointPort: 51820,
+  });
+
+  await assert.rejects(
+    service.createInstallationConfiguration({ routerId: firstRouterId, authorization }),
+    (error) => error instanceof HttpError && error.status === 409,
+  );
+  assert.equal(gateway.calls.length, 0);
+});
+
+test("installation script requires an available gateway and defers OS compatibility to the device", async () => {
+  const gateway = createInstallationGateway();
+  gateway.getProvisioningStatus = async () => ({ status: "unavailable" });
+  const { service, repository } = createService({
+    routerGatewayService: gateway,
+    installationApiUrl: "https://api.xlink.test",
+  });
+
+  await assert.rejects(
+    service.createInstallationScript({
+      routerId: firstRouterId,
+      actor: { id: ownerId, role: "owner" },
+    }),
+    (error) => error instanceof HttpError && error.status === 503,
+  );
+  assert.equal(repository.routers.get(firstRouterId).registrationStatus, "unregistered");
+
+  const unsupportedRouter = createRouterRecord(firstRouterId);
+  unsupportedRouter.firmwareVersion = "6.49.17";
+  const legacyProfile = createService({
+    records: [unsupportedRouter],
+    routerGatewayService: createInstallationGateway(),
+    installationApiUrl: "https://api.xlink.test",
+  });
+  const legacyProfileCommand = await legacyProfile.service.createInstallationScript({
+    routerId: firstRouterId,
+    actor: { id: ownerId, role: "owner" },
+  });
+  const legacyAuthorization = legacyProfileCommand.script.match(/http-header-field="Authorization: Bearer ([A-Za-z0-9_-]{43})"/)?.[1];
+  const legacyProfileScript = await legacyProfile.service.createInstallationConfiguration({
+    routerId: firstRouterId,
+    authorization: legacyAuthorization,
+  });
+  assert.match(legacyProfileScript, /RouterOS 7\.x WireGuard installation/);
+  assert.match(legacyProfileScript, /Unsupported RouterOS version/);
+
+  const disabledRouter = createRouterRecord(firstRouterId);
+  disabledRouter.enabled = false;
+  const disabled = createService({
+    records: [disabledRouter],
+    routerGatewayService: createInstallationGateway(),
+    installationApiUrl: "https://api.xlink.test",
+  });
+  await assert.rejects(
+    disabled.service.createInstallationScript({
+      routerId: firstRouterId,
+      actor: { id: ownerId, role: "owner" },
+    }),
+    (error) => error instanceof HttpError && error.status === 409,
+  );
+});
+
+test("regeneration invalidates prior download authorization and revoked peers cannot be restored", async () => {
+  let currentTime = new Date("2026-01-01T00:00:00.000Z");
+  const gateway = createInstallationGateway();
+  const { service } = createService({
+    now: () => currentTime,
+    routerGatewayService: gateway,
+    installationApiUrl: "https://api.xlink.test",
+  });
+  const args = { routerId: firstRouterId, actor: { id: ownerId, role: "owner" } };
+  const first = await service.createInstallationScript(args);
+  const firstAuthorization = first.script.match(/http-header-field="Authorization: Bearer ([A-Za-z0-9_-]{43})"/)?.[1];
+  const second = await service.createInstallationScript(args);
+  const secondAuthorization = second.script.match(/http-header-field="Authorization: Bearer ([A-Za-z0-9_-]{43})"/)?.[1];
+
+  assert.notEqual(firstAuthorization, secondAuthorization);
+  await assert.rejects(
+    service.createInstallationConfiguration({
+      routerId: firstRouterId,
+      authorization: firstAuthorization,
+    }),
+    (error) => error instanceof HttpError && error.status === 401,
+  );
+  const configuration = await service.createInstallationConfiguration({
+    routerId: firstRouterId,
+    authorization: secondAuthorization,
+  });
+  const secondToken = configuration.match(/token\\":\\"([A-Za-z0-9_-]{43})/)?.[1];
+  await service.redeem({ token: secondToken, devicePublicKey: deviceKey });
+  gateway.setRegistration({
+    ...gateway.getRegistration(),
+    active: false,
+    status: "revoked",
+    provisioningStatus: "revoked",
+  });
+  await assert.rejects(
+    service.redeem({ token: secondToken, devicePublicKey: deviceKey }),
+    (error) => error instanceof HttpError && error.status === 409,
+  );
+
+  currentTime = new Date(second.expiresAt.getTime() + 1);
+  await assert.rejects(
+    service.createInstallationConfiguration({
+      routerId: firstRouterId,
+      authorization: secondAuthorization,
+    }),
+    (error) => error instanceof HttpError && error.status === 401,
+  );
 });
 
 test("successful redemption records registration without claiming a live connection", async () => {
@@ -292,6 +645,10 @@ test("admin enrollment endpoints reject unauthenticated requests", async () => {
     .set("Origin", "http://localhost:5173");
 
   assert.equal(response.status, 401);
+  const installationResponse = await request(app)
+    .post(`/api/admin/routers/${firstRouterId}/installation-script`)
+    .set("Origin", "http://localhost:5173");
+  assert.equal(installationResponse.status, 401);
 });
 
 test("gateway readiness is authenticated and unavailable until a real gateway check exists", async () => {
@@ -409,4 +766,97 @@ test("authenticated admins can create, inspect, and revoke enrollment requests",
     .post("/api/router-enrollment/redeem")
     .send({ token: secondEnrollment.body.enrollment.token, devicePublicKey: otherDeviceKey });
   assert.equal(redemption.status, 401);
+});
+
+test("authorized admin generation returns one bootstrap command and serves only its router-bound configuration", async () => {
+  const storage = createDevelopmentStorage({
+    email: "owner@localhost.test",
+    passwordHash: await bcrypt.hash("development-password", 4),
+  });
+  const gateway = createInstallationGateway();
+  const app = createApp({
+    ...storage,
+    allowedOrigins: ["http://localhost:5173"],
+    sessionSecret,
+    databaseType: "in-memory",
+    isDatabaseReady: () => true,
+    routerGatewayService: gateway,
+    routerInstallationApiUrl: "https://api.xlink.test",
+    routerEnrollmentTokenTtlMs: 24 * 60 * 60 * 1000,
+  });
+  const admin = request.agent(app);
+  await admin
+    .post("/api/admin/auth/login")
+    .set("Origin", "http://localhost:5173")
+    .send({ email: "owner@localhost.test", password: "development-password" });
+  const createdRouter = await admin
+    .post("/api/admin/routers")
+    .set("Origin", "http://localhost:5173")
+    .send({
+      displayName: "Installation API router",
+      vendor: "mikrotik",
+      firmwareVersion: "7.25.2",
+      managementMode: "private-network",
+      managementAddress: "192.168.88.10",
+    });
+  assert.equal(createdRouter.status, 201);
+
+  const generated = await admin
+    .post(`/api/admin/routers/${createdRouter.body.router.id}/installation-script`)
+    .set("Origin", "http://localhost:5173");
+  assert.equal(generated.status, 201);
+  assert.equal(generated.body.gatewayId, "edge-gateway-1");
+  assert.equal("token" in generated.body, false);
+  assert.ok(new Date(generated.body.expiresAt).getTime() <= Date.now() + 15 * 60 * 1000);
+
+  const authorization = generated.body.script.match(/http-header-field="Authorization: Bearer ([A-Za-z0-9_-]{43})"/)?.[1];
+  assert.ok(authorization);
+  assert.doesNotMatch(generated.body.script, /\/api\/router-installation\/[^"\r\n]*\?/);
+  const routerId = createdRouter.body.router.id;
+  const unauthorized = await request(app)
+    .get(`/api/router-installation/${routerId}/config`);
+  assert.equal(unauthorized.status, 401);
+  const wrongRouter = await request(app)
+    .get(`/api/router-installation/${secondRouterId}/config`)
+    .set("Authorization", `Bearer ${authorization}`);
+  assert.equal(wrongRouter.status, 401);
+
+  const downloaded = await request(app)
+    .get(`/api/router-installation/${routerId}/config`)
+    .set("Authorization", `Bearer ${authorization}`);
+  assert.equal(downloaded.status, 200);
+  assert.match(downloaded.headers["content-type"], /text\/plain/);
+  assert.equal(downloaded.headers["cache-control"], "no-store");
+  assert.match(downloaded.text, /RouterOS 7\.x WireGuard installation/);
+  const firstToken = downloaded.text.match(/token\\":\\"([A-Za-z0-9_-]{43})/)?.[1];
+  assert.ok(firstToken);
+  const retriedDownload = await request(app)
+    .get(`/api/router-installation/${routerId}/config`)
+    .set("Authorization", `Bearer ${authorization}`);
+  assert.equal(retriedDownload.status, 200);
+  const token = retriedDownload.text.match(/token\\":\\"([A-Za-z0-9_-]{43})/)?.[1];
+  assert.ok(token);
+  assert.notEqual(token, firstToken);
+  const staleEnrollment = await request(app)
+    .post("/api/router-enrollment/redeem")
+    .send({ token: firstToken, devicePublicKey: deviceKey });
+  assert.equal(staleEnrollment.status, 401);
+  const redeemed = await request(app)
+    .post("/api/router-enrollment/redeem")
+    .send({ token, devicePublicKey: deviceKey });
+  assert.equal(redeemed.status, 200);
+  assert.equal(redeemed.body.gateway.tunnelAddress, "10.89.0.2");
+
+  gateway.getInstallationConfiguration = async () => ({
+    gatewayId: "different-gateway",
+    tunnelCidr: "10.89.0.0/24",
+    publicKey: Buffer.alloc(32, 9).toString("base64"),
+    gatewayTunnelAddress: "10.89.0.1",
+    endpointAddress: "203.0.113.8",
+    endpointPort: 51820,
+  });
+  const staleGateway = await request(app)
+    .get(`/api/router-installation/${routerId}/config`)
+    .set("Authorization", `Bearer ${authorization}`);
+  assert.equal(staleGateway.status, 409);
 });

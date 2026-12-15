@@ -356,7 +356,17 @@ export function createWireGuardController({
       throw ownershipError("The peer is not present in XLINK ownership state.");
     }
     const before = await readSnapshot();
-    if (before.peers.some((peer) => peer.publicKey === publicKey)) {
+    const actualPeer = before.peers.find((peer) => peer.publicKey === publicKey);
+    if (
+      actualPeer &&
+      (
+        actualPeer.allowedIps.length !== allowedIps.length ||
+        !actualPeer.allowedIps.every((allowedIp, index) => allowedIp === allowedIps[index])
+      )
+    ) {
+      throw ownershipError("The live WireGuard peer no longer matches XLINK's recorded allowed IPs.");
+    }
+    if (actualPeer) {
       await run(["set", interfaceName, "peer", publicKey, "remove"]);
     }
     const after = await readSnapshot();
@@ -485,13 +495,20 @@ export function createRouterGatewayAgent({
     return completedJob;
   }
 
-  async function reconcileManagedPeers(backendPeers, provisionedJobs) {
-    if (!Array.isArray(backendPeers)) {
-      throw new Error("Gateway backend returned an invalid managed peer list.");
+  async function reconcileManagedPeers(backendPeers, provisionedJobs, pendingRevocations) {
+    if (!Array.isArray(backendPeers) || !Array.isArray(pendingRevocations)) {
+      throw new Error("Gateway backend returned invalid managed peer state.");
     }
     const desired = new Map();
     const desiredKeys = new Set();
     const desiredAddresses = new Set();
+    const pendingRevocationIdentities = new Set();
+    for (const identity of pendingRevocations) {
+      if (!uuidPattern.test(identity ?? "")) {
+        throw new Error("Gateway backend returned an invalid pending revocation identity.");
+      }
+      pendingRevocationIdentities.add(identity);
+    }
     for (const rawPeer of backendPeers) {
       const peer = validateManagedPeer(rawPeer);
       if (desired.has(peer.routerIdentity) || desiredKeys.has(peer.publicKey) || desiredAddresses.has(peer.tunnelAddress)) {
@@ -528,6 +545,7 @@ export function createRouterGatewayAgent({
 
     const savedPeers = await peerStateStore.list();
     for (const savedPeer of savedPeers) {
+      if (pendingRevocationIdentities.has(savedPeer.routerIdentity)) continue;
       const desiredPeer = desired.get(savedPeer.routerIdentity);
       if (
         desiredPeer &&
@@ -568,7 +586,8 @@ export function createRouterGatewayAgent({
       result.interfaceName !== interfaceName ||
       result.gatewayPublicKey !== gatewayPublicKey ||
       !Array.isArray(result.jobs) ||
-      !Array.isArray(result.managedPeers)
+      !Array.isArray(result.managedPeers) ||
+      (result.pendingRevocations !== undefined && !Array.isArray(result.pendingRevocations))
     ) {
       throw new Error("Gateway backend returned invalid provisioning state.");
     }
@@ -579,7 +598,11 @@ export function createRouterGatewayAgent({
       if (completed) provisionedJobs.push(completed);
     }
 
-    await reconcileManagedPeers(result.managedPeers, provisionedJobs);
+    await reconcileManagedPeers(
+      result.managedPeers,
+      provisionedJobs,
+      result.pendingRevocations ?? [],
+    );
     const snapshot = await wireGuard.readSnapshot();
     await send("/api/router-gateway/agent/status", snapshot);
     return { jobsProcessed: result.jobs.length, peerReports: snapshot.peers.length };

@@ -33,6 +33,7 @@ export interface AdminRouterMapping {
 export interface AdminRouter {
   id: string;
   displayName: string;
+  location: string;
   vendor: "mikrotik" | "ruijie" | "unknown";
   status?: "active" | "inactive";
   managementMode: "private-network" | "cloud";
@@ -65,6 +66,20 @@ export interface AdminRouter {
   updatedAt?: string;
 }
 
+export interface AdminGatewayRevocation {
+  status: "pending" | "not_required";
+  jobId?: string;
+}
+
+export interface AdminRouterMutationResult {
+  router: AdminRouter;
+  gatewayRevocation?: AdminGatewayRevocation;
+}
+
+export interface AdminRouterDisableResult extends AdminRouterMutationResult {
+  gatewayRevocation: AdminGatewayRevocation;
+}
+
 export type AdminRouterInput = Omit<
   AdminRouter,
   | "id"
@@ -83,6 +98,12 @@ export interface AdminRouterEnrollment {
   createdAt: string | null;
   expiresAt: string | null;
   registeredAt: string | null;
+}
+
+export interface AdminRouterInstallationScript {
+  script: string;
+  expiresAt: string;
+  gatewayId: string;
 }
 
 export interface AdminGatewayReadiness {
@@ -327,19 +348,17 @@ export async function createAdminRouter(router: AdminRouterInput): Promise<Admin
 export async function updateAdminRouter(
   id: string,
   router: Partial<AdminRouterInput>,
-): Promise<AdminRouter> {
-  const result = await adminRequest<{ router: AdminRouter }>(`/routers/${encodeURIComponent(id)}`, {
+): Promise<AdminRouterMutationResult> {
+  return adminRequest<AdminRouterMutationResult>(`/routers/${encodeURIComponent(id)}`, {
     method: "PATCH",
     body: JSON.stringify(router),
   });
-  return result.router;
 }
 
-export async function disableAdminRouter(id: string): Promise<AdminRouter> {
-  const result = await adminRequest<{ router: AdminRouter }>(`/routers/${encodeURIComponent(id)}`, {
+export async function disableAdminRouter(id: string): Promise<AdminRouterDisableResult> {
+  return adminRequest<AdminRouterDisableResult>(`/routers/${encodeURIComponent(id)}`, {
     method: "DELETE",
   });
-  return result.router;
 }
 
 export async function getAdminGatewayReadiness(): Promise<AdminGatewayReadiness> {
@@ -406,6 +425,15 @@ export async function createAdminRouterEnrollment(
 ): Promise<{ enrollment: AdminRouterEnrollment & { token: string } }> {
   return adminRequest<{ enrollment: AdminRouterEnrollment & { token: string } }>(
     `/routers/${encodeURIComponent(id)}/enrollment`,
+    { method: "POST" },
+  );
+}
+
+export async function createAdminRouterInstallationScript(
+  id: string,
+): Promise<AdminRouterInstallationScript> {
+  return adminRequest<AdminRouterInstallationScript>(
+    `/routers/${encodeURIComponent(id)}/installation-script`,
     { method: "POST" },
   );
 }

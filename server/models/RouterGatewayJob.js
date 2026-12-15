@@ -38,6 +38,7 @@ const routerGatewayJobSchema = new mongoose.Schema(
     active: { type: Boolean, default: true, required: true },
     attempts: { type: Number, min: 0, default: 0 },
     leaseExpiresAt: { type: Date, default: null },
+    nextAttemptAt: { type: Date, default: null },
     errorCode: {
       type: String,
       enum: [

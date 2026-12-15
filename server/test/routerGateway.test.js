@@ -135,8 +135,8 @@ function createGatewayFixture({ now = () => new Date("2026-12-12T14:00:00.000Z")
   };
   const service = createRouterGatewayService({
     gatewayId,
-    tunnelCidr: "10.88.0.0/24",
-    gatewayTunnelAddress: "10.88.0.1",
+    tunnelCidr: "10.89.0.0/24",
+    gatewayTunnelAddress: "10.89.0.1",
     repository,
     routerRepository: {
       async findById(id) {
@@ -188,13 +188,13 @@ test("gateway registration assigns unique router identities and rejects duplicat
   const first = await service.registerRouter({
     routerId: firstRouterId,
     wireGuardPublicKey: firstPublicKey,
-    tunnelAddress: "10.88.0.2",
+    tunnelAddress: "10.89.0.2",
     actor: { id: ownerId },
   });
   const second = await service.registerRouter({
     routerId: secondRouterId,
     wireGuardPublicKey: secondPublicKey,
-    tunnelAddress: "10.88.0.3",
+    tunnelAddress: "10.89.0.3",
     actor: { id: ownerId },
   });
 
@@ -205,7 +205,7 @@ test("gateway registration assigns unique router identities and rejects duplicat
     service.registerRouter({
       routerId: "607f1f77bcf86cd799439033",
       wireGuardPublicKey: firstPublicKey,
-      tunnelAddress: "10.88.0.4",
+      tunnelAddress: "10.89.0.4",
       actor: { id: ownerId },
     }),
     (error) => error.status === 409,
@@ -222,8 +222,8 @@ test("gateway configuration is validated only when the integration is enabled", 
       routerGatewaySharedSecret: gatewaySecret,
       routerGatewayPublicKey: firstPublicKey,
       routerGatewayInterface: "wg0",
-      routerGatewayTunnelCidr: "10.88.0.0/24",
-      routerGatewayTunnelAddress: "10.88.0.0",
+      routerGatewayTunnelCidr: "10.89.0.0/24",
+      routerGatewayTunnelAddress: "10.89.0.0",
     }),
     /valid IPv4 gateway subnet/,
   );
@@ -270,7 +270,7 @@ test("legacy gateway heartbeat cannot claim a WireGuard connection", async () =>
   const { registration } = await service.registerRouter({
     routerId: firstRouterId,
     wireGuardPublicKey: firstPublicKey,
-    tunnelAddress: "10.88.0.2",
+    tunnelAddress: "10.89.0.2",
     actor: { id: ownerId },
   });
   const app = createApp({
@@ -299,7 +299,7 @@ test("revoked peers remain recorded but can no longer report as authorized", asy
   const { registration } = await service.registerRouter({
     routerId: firstRouterId,
     wireGuardPublicKey: firstPublicKey,
-    tunnelAddress: "10.88.0.2",
+    tunnelAddress: "10.89.0.2",
     actor: { id: ownerId },
   });
   const revoked = await service.revokeRouter({
@@ -328,7 +328,7 @@ test("admin gateway APIs are role-protected and never return the router public k
         routerId,
         gatewayId,
         routerIdentity: "00000000-0000-4000-8000-000000000001",
-        tunnelAddress: "10.88.0.2",
+        tunnelAddress: "10.89.0.2",
         status: "pending",
         active: true,
         provisioningStatus: "not_requested",

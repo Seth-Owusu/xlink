@@ -49,6 +49,7 @@ import {
   createAdminPackage,
   createAdminRouter,
   createAdminRouterEnrollment,
+  createAdminRouterInstallationScript,
   disableAdminRouter,
   disableAdminPackage,
   getAdminDashboard,
@@ -94,6 +95,7 @@ import {
   revokeAdminRouterEnrollment,
 } from "./adminApi";
 import type {
+  AdminGatewayRevocation,
   AdminGatewayReadiness,
   AdminGatewayRegistration,
   AdminGatewayOperationsAudit,
@@ -102,6 +104,7 @@ import type {
   AdminPackage,
   AdminRouter,
   AdminRouterEnrollment,
+  AdminRouterInstallationScript,
   AdminRouterInput,
   AdminRouterMapping,
 } from "./adminApi";
@@ -3341,6 +3344,10 @@ function AdminRouters({ admin }: { admin: AdminIdentity }) {
   const [enrollmentRouter, setEnrollmentRouter] = useState<AdminRouter | null>(null);
   const [enrollment, setEnrollment] = useState<AdminRouterEnrollment | null>(null);
   const [enrollmentToken, setEnrollmentToken] = useState<string | null>(null);
+  const [installationScript, setInstallationScript] = useState<AdminRouterInstallationScript | null>(null);
+  const [installationDialogOpen, setInstallationDialogOpen] = useState(false);
+  const [installationSaving, setInstallationSaving] = useState(false);
+  const [installationCopied, setInstallationCopied] = useState(false);
   const [enrollmentLoading, setEnrollmentLoading] = useState(false);
   const [enrollmentSaving, setEnrollmentSaving] = useState(false);
   const [enrollmentError, setEnrollmentError] = useState<string | null>(null);
@@ -3381,10 +3388,45 @@ function AdminRouters({ admin }: { admin: AdminIdentity }) {
     try {
       const registrations = await getAdminGatewayRegistrations();
       setGatewayRegistrations(Object.fromEntries(registrations.map((item) => [item.routerId, item])));
+      if (enrollmentRouter) {
+        setGatewayRegistration(
+          registrations.find((item) => item.routerId === enrollmentRouter.id) ?? null,
+        );
+      }
     } catch (cause) {
       setConnectionStatusMessage(cause instanceof Error ? cause.message : "Unable to retrieve gateway status.");
     }
-  }, []);
+  }, [enrollmentRouter]);
+
+  useEffect(() => {
+    if (!enrollmentRouter) return;
+    let active = true;
+    const refreshEnrollmentStatus = async () => {
+      try {
+        const status = await getAdminRouterEnrollment(enrollmentRouter.id);
+        if (!active) return;
+        setEnrollment(status);
+        setRouters((current) => current.map((router) =>
+          router.id === enrollmentRouter.id
+            ? {
+                ...router,
+                registrationStatus: status.status === "expired" ? "pending" : status.status,
+              }
+            : router
+        ));
+      } catch (cause) {
+        if (active) {
+          setEnrollmentError(cause instanceof Error ? cause.message : "Unable to refresh router enrollment status.");
+        }
+      }
+    };
+    void refreshEnrollmentStatus();
+    const intervalId = window.setInterval(() => void refreshEnrollmentStatus(), 15000);
+    return () => {
+      active = false;
+      window.clearInterval(intervalId);
+    };
+  }, [enrollmentRouter?.id]);
 
   useEffect(() => {
     let active = true;
@@ -3461,6 +3503,9 @@ function AdminRouters({ admin }: { admin: AdminIdentity }) {
     setEnrollmentRouter(router);
     setEnrollment(null);
     setEnrollmentToken(null);
+    setInstallationScript(null);
+    setInstallationDialogOpen(false);
+    setInstallationCopied(false);
     setEnrollmentError(null);
     setGatewayRegistration(null);
     setGatewayPublicKey("");
@@ -3486,6 +3531,9 @@ function AdminRouters({ admin }: { admin: AdminIdentity }) {
     setEnrollmentRouter(null);
     setEnrollment(null);
     setEnrollmentToken(null);
+    setInstallationScript(null);
+    setInstallationDialogOpen(false);
+    setInstallationCopied(false);
     setEnrollmentError(null);
     setGatewayRegistration(null);
     setGatewayPublicKey("");
@@ -3513,11 +3561,68 @@ function AdminRouters({ admin }: { admin: AdminIdentity }) {
     }
   }
 
+  async function handleGenerateInstallationScript(regenerate = false, routerOverride?: AdminRouter) {
+    const targetRouter = routerOverride ?? enrollmentRouter;
+    if (!targetRouter) return;
+    if (
+      regenerate &&
+      !window.confirm("Regenerate this script? The previous installation authorization will stop working.")
+    ) return;
+    setInstallationSaving(true);
+    setEnrollmentError(null);
+    setInstallationCopied(false);
+    try {
+      const generated = await createAdminRouterInstallationScript(targetRouter.id);
+      setInstallationScript(generated);
+      setInstallationDialogOpen(true);
+      const registered = routerOverride
+        ? routerOverride.registrationStatus === "registered"
+        : enrollment?.status === "registered";
+      setEnrollmentRouter(targetRouter);
+      setGatewayRegistration(gatewayRegistrations[targetRouter.id] ?? null);
+      setEnrollment((current) => current?.routerId === targetRouter.id
+        ? {
+            ...current,
+            status: registered ? "registered" : "pending",
+            expiresAt: generated.expiresAt,
+          }
+        : {
+            routerId: targetRouter.id,
+            status: registered ? "registered" : "pending",
+            createdAt: new Date().toISOString(),
+            expiresAt: generated.expiresAt,
+            registeredAt: targetRouter.registeredAt ?? null,
+          });
+      setRouters((current) => current.map((router) =>
+        router.id === targetRouter.id
+          ? { ...router, registrationStatus: registered ? "registered" : "pending" }
+          : router
+      ));
+    } catch (cause) {
+      setEnrollmentError(cause instanceof Error ? cause.message : "Unable to generate the RouterOS installation script.");
+    } finally {
+      setInstallationSaving(false);
+    }
+  }
+
+  async function handleCopyInstallationScript() {
+    if (!installationScript) return;
+    try {
+      await copyTextToClipboard(installationScript.script);
+      setInstallationCopied(true);
+    } catch (cause) {
+      setEnrollmentError(cause instanceof Error ? cause.message : "Unable to copy the installation script.");
+    }
+  }
+
   async function handleRevokeEnrollment() {
     if (!enrollmentRouter || !window.confirm("Revoke this pending enrollment request? Its token will stop working.")) return;
     setEnrollmentSaving(true);
     setEnrollmentError(null);
     setEnrollmentToken(null);
+    setInstallationScript(null);
+    setInstallationDialogOpen(false);
+    setInstallationCopied(false);
     try {
       const status = await revokeAdminRouterEnrollment(enrollmentRouter.id);
       setEnrollment(status);
@@ -3584,8 +3689,14 @@ function AdminRouters({ admin }: { admin: AdminIdentity }) {
   async function handleSave(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const form = new FormData(event.currentTarget);
+    const submitter = event.nativeEvent instanceof SubmitEvent
+      ? event.nativeEvent.submitter
+      : null;
+    const generateCommandAfterSave = submitter instanceof HTMLButtonElement &&
+      submitter.value === "generate-installation-command";
     const routerData: AdminRouterInput = {
       displayName: String(form.get("displayName") ?? "").trim(),
+      location: String(form.get("location") ?? "").trim(),
       vendor: String(form.get("vendor")) === "ruijie" ? "ruijie" : "mikrotik",
       managementMode: String(form.get("managementMode")) === "cloud" ? "cloud" : "private-network",
       managementAddress: String(form.get("managementAddress") ?? "").trim(),
@@ -3623,13 +3734,28 @@ function AdminRouters({ admin }: { admin: AdminIdentity }) {
     setError(null);
     setMessage(null);
     try {
-      if (editing) await updateAdminRouter(editing.id, routerData);
-      else await createAdminRouter(routerData);
-      setMessage(editing ? "Router profile updated." : "Router profile created.");
+      let gatewayRevocation: AdminGatewayRevocation | undefined;
+      let createdRouter: AdminRouter | null = null;
+      if (editing) {
+        gatewayRevocation = (await updateAdminRouter(editing.id, routerData)).gatewayRevocation;
+      } else {
+        createdRouter = await createAdminRouter(routerData);
+      }
+      setMessage(
+        gatewayRevocation?.status === "pending"
+          ? `${editing ? "Router profile updated." : "Router profile created."} Gateway peer revocation is pending; the peer may remain authorized until the gateway agent removes it.`
+          : editing
+            ? "Router profile updated."
+            : "Router profile created.",
+      );
       setEditing(null);
       setFormOpen(false);
       setSetupStep(1);
       await loadRouters();
+      if (generateCommandAfterSave && createdRouter) {
+        await openEnrollment(createdRouter);
+        await handleGenerateInstallationScript(false, createdRouter);
+      }
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Unable to save router profile.");
     } finally {
@@ -3642,8 +3768,12 @@ function AdminRouters({ admin }: { admin: AdminIdentity }) {
     setError(null);
     setMessage(null);
     try {
-      await disableAdminRouter(router.id);
-      setMessage(`${router.displayName} profile disabled.`);
+      const result = await disableAdminRouter(router.id);
+      setMessage(
+        result.gatewayRevocation.status === "pending"
+          ? `${router.displayName} profile disabled. Gateway peer revocation is pending; the peer may remain authorized until the gateway agent removes it.`
+          : `${router.displayName} profile disabled.`,
+      );
       await loadRouters();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Unable to disable router profile.");
@@ -3664,7 +3794,7 @@ function AdminRouters({ admin }: { admin: AdminIdentity }) {
       {message && <p className="admin-feedback" role="status">{message}</p>}
       <section className="admin-integration-note router-gateway-status" role="status" aria-label="Router gateway readiness">
         <Network size={20} />
-        <p><strong>Gateway {gatewayReadiness.status}.</strong> {gatewayReadiness.reason} WireGuard provisioning is management-only; XLINK does not generate RouterOS installation scripts in this phase.</p>
+        <p><strong>Gateway {gatewayReadiness.status}.</strong> {gatewayReadiness.reason} Installation commands are available for enabled MikroTik profiles when the gateway is ready. The downloaded configuration checks RouterOS 7.x and WireGuard support before making router changes.</p>
       </section>
       {enrollmentRouter && (
         <section className="admin-panel router-enrollment-panel" aria-label={`Enrollment for ${enrollmentRouter.displayName}`}>
@@ -3736,7 +3866,7 @@ function AdminRouters({ admin }: { admin: AdminIdentity }) {
                           className="admin-secondary-button"
                           disabled={gatewaySaving}
                           onClick={() => void handleRevokeGateway()}
-                        >{gatewaySaving ? "Queueing…" : gatewayRegistration.provisioningStatus === "revocation_failed" ? "Retry peer revocation" : "Revoke peer"}</button>
+                        >{gatewaySaving ? "Queueing…" : gatewayRegistration.provisioningStatus === "revocation_failed" ? "Retry peer revocation" : "Revoke Registration"}</button>
                       )}
                     </div>
                   )}
@@ -3755,9 +3885,35 @@ function AdminRouters({ admin }: { admin: AdminIdentity }) {
                   <small>It is held only in this page's memory and is not saved in browser storage.</small>
                 </div>
               )}
-              <div className="router-install-command" aria-disabled="true">
-                <strong>Installation command</strong>
-                <p>{gatewayReadiness.reason} The Stage 3 enrollment token alone is not a RouterOS installation command. Nothing is generated or copied.</p>
+              <div className="router-install-command">
+                <strong>One-command MikroTik installation</strong>
+                <p>Generate one command for WinBox Terminal. It checks the existing internet route, downloads this router's personalized configuration over verified HTTPS, and installs only XLINK-owned WireGuard resources. It does not replace or reset the existing configuration.</p>
+                <p><strong>Router:</strong> {enrollmentRouter.displayName} · <strong>Location:</strong> {enrollmentRouter.location || "Not specified"}</p>
+                <p><strong>Router management connector:</strong> {connectionStatuses[enrollmentRouter.id] === "online" ? "Online." : connectionStatuses[enrollmentRouter.id] === "offline" ? "Offline." : "Not verified."} This is separate from WireGuard status.</p>
+                {canManage && (
+                  <button
+                    type="button"
+                    className="admin-primary-button"
+                    disabled={
+                      installationSaving ||
+                      !enrollmentRouter.enabled ||
+                      enrollmentRouter.vendor !== "mikrotik" ||
+                      (enrollment.status === "registered" && gatewayRegistration?.active === false) ||
+                      gatewayReadiness.status !== "available"
+                    }
+                    onClick={() => void handleGenerateInstallationScript(
+                      enrollment.status === "pending" || enrollment.status === "registered",
+                    )}
+                  >
+                    {installationSaving
+                      ? "Generating…"
+                      : installationScript || enrollment.status === "pending"
+                        ? "Generate / Regenerate Installation Command"
+                        : "Generate Installation Command"}
+                  </button>
+                )}
+                {gatewayReadiness.status !== "available" && <small>{gatewayReadiness.reason}</small>}
+                {enrollment.status === "registered" && gatewayRegistration?.active === false && <small>This WireGuard registration is revoked. Re-enrollment requires a new router key; the previous installation authorization cannot restore it.</small>}
               </div>
               {canManage && enrollment.status !== "registered" && (
                 <div className="router-wizard-actions">
@@ -3776,6 +3932,56 @@ function AdminRouters({ admin }: { admin: AdminIdentity }) {
             </>
           )}
         </section>
+      )}
+      {installationDialogOpen && installationScript && enrollmentRouter && (
+        <div
+          className="admin-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="router-installation-title"
+          onClick={() => setInstallationDialogOpen(false)}
+        >
+          <section className="admin-modal router-installation-dialog" onClick={(event) => event.stopPropagation()}>
+            <div className="admin-modal-heading">
+              <h3 id="router-installation-title">Install {enrollmentRouter.displayName}</h3>
+              <button
+                type="button"
+                className="admin-modal-close"
+                aria-label="Close installation dialog"
+                onClick={() => setInstallationDialogOpen(false)}
+              ><X size={18} /></button>
+            </div>
+            <dl className="router-installation-details">
+              <div><dt>Router</dt><dd>{enrollmentRouter.displayName}</dd></div>
+              <div><dt>Location</dt><dd>{enrollmentRouter.location || "Not specified"}</dd></div>
+              <div><dt>RouterOS</dt><dd>{enrollmentRouter.firmwareVersion}</dd></div>
+              <div><dt>Profile</dt><dd>{enrollmentRouter.enabled ? "Enabled" : "Disabled"}</dd></div>
+              <div><dt>Installation authorization expires</dt><dd>{new Date(installationScript.expiresAt).toLocaleString()}</dd></div>
+              <div><dt>Installation status</dt><dd>{enrollment?.status === "registered" ? "Enrollment completed" : "Waiting for router enrollment"}</dd></div>
+              <div><dt>WireGuard connection</dt><dd>{gatewayRegistration?.status === "connected" ? "Handshake verified" : gatewayRegistration?.provisioningStatus === "queued" || gatewayRegistration?.provisioningStatus === "provisioning" ? "Peer provisioning" : "Not verified"}</dd></div>
+              <div><dt>Last handshake</dt><dd>{gatewayRegistration?.lastHandshakeAt ? new Date(gatewayRegistration.lastHandshakeAt).toLocaleString() : "None verified"}</dd></div>
+              <div><dt>Router management connector</dt><dd>{connectionStatuses[enrollmentRouter.id] === "online" ? "Online" : connectionStatuses[enrollmentRouter.id] === "offline" ? "Offline" : "Not verified"}</dd></div>
+            </dl>
+            <ol className="router-installation-instructions">
+              <li>Connect to this router through a trusted local management connection and confirm its clock is correct.</li>
+              <li>Open WinBox Terminal, paste the single command below, and press Enter before the authorization expires.</li>
+              <li>The command waits up to 30 seconds for an active default route, downloads and imports the personalized XLINK configuration, and reports any failure.</li>
+              <li>Return here to see enrollment, a gateway-verified WireGuard handshake, and router management connectivity separately.</li>
+            </ol>
+            <label className="router-installation-script-label" htmlFor="router-installation-script">Complete installation command</label>
+            <textarea id="router-installation-script" className="router-installation-script" value={installationScript.script} readOnly spellCheck={false} aria-label="Complete RouterOS installation command" />
+            <div className="router-wizard-actions">
+              <button type="button" className="admin-primary-button" onClick={() => void handleCopyInstallationScript()}>
+                {installationCopied ? <Check size={16} /> : <Copy size={16} />}
+                {installationCopied ? "Copied" : "Copy Command"}
+              </button>
+              <button type="button" className="admin-secondary-button" disabled={installationSaving} onClick={() => void handleGenerateInstallationScript(true)}>
+                {installationSaving ? "Regenerating…" : "Regenerate Command"}
+              </button>
+            </div>
+            <p className="router-installation-warning">This command contains short-lived authorization for this router only. Share it only with the intended router operator. Regenerating invalidates the previous command.</p>
+          </section>
+        </div>
       )}
       {formOpen && (
         <form className="admin-panel admin-package-form" onSubmit={handleSave}>
@@ -3817,18 +4023,13 @@ function AdminRouters({ admin }: { admin: AdminIdentity }) {
               <p className="router-setup-step-label">Step 2 of 2 · Set up router details</p>
               <div className="admin-package-form-grid">
                 <label>Router name<input name="displayName" defaultValue={editing?.displayName ?? ""} required maxLength={100} /></label>
+                <label>Location / site<input name="location" defaultValue={editing?.location ?? ""} maxLength={120} placeholder="e.g. North Campus" /></label>
                 <label>Vendor<select name="vendor" value={routerVendor} onChange={(event) => setRouterVendor(event.target.value === "ruijie" ? "ruijie" : "mikrotik")}><option value="mikrotik">MikroTik</option><option value="ruijie">Ruijie</option></select></label>
                 <label>Management mode<select name="managementMode" defaultValue={editing?.managementMode ?? "private-network"}><option value="private-network">Private network</option><option value="cloud">Cloud-managed</option></select></label>
                 <label>Management host or URL<input name="managementAddress" type="text" defaultValue={editing?.managementAddress ?? ""} placeholder="192.168.88.1 or https://cloud.example" required maxLength={255} autoComplete="off" /></label>
                 <label>Device model<input name="deviceModel" defaultValue={editing?.deviceModel ?? ""} maxLength={100} /></label>
                 {routerVendor === "mikrotik" ? (
-                  <label>RouterOS version<select name="firmwareVersion" defaultValue={editing?.firmwareVersion ?? ""}>
-                    <option value="">Unknown / unsupported</option>
-                    <option value="7.25.2">7.25.2 · initial tested target</option>
-                    {editing?.firmwareVersion && editing.firmwareVersion !== "7.25.2" && (
-                      <option value={editing.firmwareVersion}>{editing.firmwareVersion} · existing, unsupported</option>
-                    )}
-                  </select><small>Only 7.25.2 is the tested target. Other RouterOS versions are unsupported.</small></label>
+                  <label>Saved RouterOS version (reference only)<input name="firmwareVersion" defaultValue={editing?.firmwareVersion ?? ""} maxLength={80} placeholder="Optional; detected by installer" /><small>Installer compatibility is determined on-device at runtime, not from this saved value.</small></label>
                 ) : (
                   <label>Firmware version<input name="firmwareVersion" defaultValue={editing?.firmwareVersion ?? ""} maxLength={80} /></label>
                 )}
@@ -3841,7 +4042,7 @@ function AdminRouters({ admin }: { admin: AdminIdentity }) {
               </div>
               <section className="admin-integration-note router-command-notice" role="status">
                 <Network size={20} />
-                <p><strong>Gateway unavailable.</strong> Router profiles and enrollment requests do not configure a router. No executable RouterOS command is generated or copied.</p>
+                <p>Save an enabled MikroTik profile first, or choose Save and Generate Installation Command. Runtime checks on the router decide whether its RouterOS version and WireGuard features are compatible.</p>
               </section>
               <div className="router-setup-summary">
                 <p><strong>Intended Wi-Fi subnet:</strong> 192.168.90.0/24</p>
@@ -3851,6 +4052,16 @@ function AdminRouters({ admin }: { admin: AdminIdentity }) {
               <div className="router-wizard-actions">
                 <button className="admin-secondary-button" type="button" onClick={() => setSetupStep(1)}>Back</button>
                 <button className="admin-primary-button" type="submit" disabled={saving}>{saving ? "Saving…" : "Save setup profile"}</button>
+                {!editing && routerVendor === "mikrotik" && (
+                  <button
+                    className="admin-primary-button"
+                    type="submit"
+                    name="submitAction"
+                    value="generate-installation-command"
+                    disabled={saving || gatewayReadiness.status !== "available"}
+                    title={gatewayReadiness.status !== "available" ? gatewayReadiness.reason : undefined}
+                  >{saving ? "Saving…" : "Save and Generate Installation Command"}</button>
+                )}
               </div>
           </div>
           <div className="router-package-mappings" hidden={setupStep !== 2}>
@@ -3938,7 +4149,7 @@ function AdminRouters({ admin }: { admin: AdminIdentity }) {
                     : "neutral";
                 return (
                 <tr key={router.id}>
-                  <td><strong>{router.displayName}</strong><small>{router.managementAddress}</small></td>
+                  <td><strong>{router.displayName}</strong><small>{router.location || router.managementAddress}</small></td>
                   <td>{router.vendor === "ruijie" ? "Ruijie" : router.vendor === "mikrotik" ? "MikroTik" : "Unspecified"}<small>{router.deviceModel || "Model not specified"}</small></td>
                   <td>{router.managementMode === "cloud" ? "Cloud" : "Private network"}<small>{router.firmwareVersion || "Version not specified"}</small></td>
                   <td>{router.hotspotSettings.ssid || "SSID not configured"}<small>{router.hotspotSettings.packageMappings.length} package mappings</small></td>
@@ -3952,6 +4163,17 @@ function AdminRouters({ admin }: { admin: AdminIdentity }) {
                   <td><div className="admin-table-actions">
                     <Link className="admin-table-link" to={`/admin/routers/${router.id}/${routerSections[0].slug}`}>Features</Link>
                     {canManage && <button type="button" onClick={() => void openEnrollment(router)}>Enrollment</button>}
+                    {canManage && router.vendor === "mikrotik" && (
+                      <button
+                        type="button"
+                        disabled={!router.enabled || gatewayReadiness.status !== "available"}
+                        title="Generate Installation Command"
+                        onClick={() => void handleGenerateInstallationScript(
+                          router.registrationStatus !== "unregistered",
+                          router,
+                        )}
+                      >Generate command</button>
+                    )}
                     {canManage && <button type="button" onClick={() => openEditForm(router)}>Edit</button>}
                     {canManage && router.enabled && <button type="button" className="admin-table-action-button--danger" onClick={() => void handleDisable(router)}>Disable</button>}
                   </div></td>

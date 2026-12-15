@@ -130,6 +130,8 @@ try {
         gatewayTunnelAddress: config.routerGatewayTunnelAddress,
         gatewayPublicKey: config.routerGatewayPublicKey,
         interfaceName: config.routerGatewayInterface,
+        endpointAddress: config.routerGatewayEndpointAddress,
+        endpointPort: config.routerGatewayEndpointPort,
         handshakeTtlSeconds: config.routerGatewayHandshakeTtlSeconds,
         repository: createMongoRouterGatewayRuntimeRepository({
           registrationModel: RouterGatewayRegistration,
@@ -235,6 +237,7 @@ try {
     sessionStore,
     secureCookies: config.nodeEnv === "production",
     routerEnrollmentTokenTtlMs: config.routerEnrollmentTokenTtlMinutes * 60 * 1000,
+    routerInstallationApiUrl: config.publicApiUrl,
     ...(storage ?? {}),
     databaseType,
     localRepository: storage?.localRepository,

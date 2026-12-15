@@ -1,4 +1,5 @@
 import "dotenv/config";
+import { isIP } from "node:net";
 import os from "node:os";
 import { assertGatewayTunnelNetwork } from "./gatewayNetwork.js";
 
@@ -108,6 +109,21 @@ if (
 ) {
   throw new Error("ROUTER_GATEWAY_HANDSHAKE_TTL_SECONDS must be a whole number between 15 and 3600.");
 }
+const routerGatewayEndpointAddress = process.env.ROUTER_GATEWAY_ENDPOINT_ADDRESS?.trim() || null;
+const routerGatewayEndpointPortValue = process.env.ROUTER_GATEWAY_ENDPOINT_PORT;
+const routerGatewayEndpointPort = routerGatewayEndpointPortValue
+  ? Number(routerGatewayEndpointPortValue)
+  : null;
+if (
+  (routerGatewayEndpointAddress === null) !== (routerGatewayEndpointPort === null) ||
+  (routerGatewayEndpointAddress !== null && isIP(routerGatewayEndpointAddress) !== 4) ||
+  (routerGatewayEndpointPort !== null &&
+    (!Number.isSafeInteger(routerGatewayEndpointPort) ||
+      routerGatewayEndpointPort < 1 ||
+      routerGatewayEndpointPort > 65535))
+) {
+  throw new Error("ROUTER_GATEWAY_ENDPOINT_ADDRESS and ROUTER_GATEWAY_ENDPOINT_PORT must be configured together with a valid IPv4 address and UDP port.");
+}
 
 export const config = {
   port,
@@ -135,7 +151,10 @@ export const config = {
   routerGatewayTunnelCidr: process.env.ROUTER_GATEWAY_TUNNEL_CIDR,
   routerGatewayTunnelAddress: process.env.ROUTER_GATEWAY_TUNNEL_ADDRESS,
   routerGatewayPublicKey: process.env.ROUTER_GATEWAY_PUBLIC_KEY,
+  routerGatewayEndpointAddress,
+  routerGatewayEndpointPort,
   routerGatewayInterface: process.env.ROUTER_GATEWAY_INTERFACE ?? "wg0",
+  publicApiUrl: process.env.PUBLIC_API_URL,
   routerGatewayHandshakeTtlSeconds,
   allowedOrigins: buildAllowedOrigins(),
   nodeEnv: process.env.NODE_ENV ?? "development",

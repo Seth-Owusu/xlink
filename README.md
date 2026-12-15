@@ -136,11 +136,17 @@ settings to its restricted service environment, not the backend's `.env`.
 The shared secret must be at least 32 characters and must never be placed in a
 browser setting or `VITE_*` variable.
 
-The agent can add/remove peers and report real interface status; it does not
-configure the router, generate a RouterOS installation script, provision a
-hotspot, or proxy RouterOS REST/SSH/WinBox requests. Remote management access
-is therefore not yet available. Customer internet traffic must continue over
-each router's WAN and must not be routed through the VPS.
+The agent can add/remove peers and report real interface status. XLINK Admin
+also offers an optional two-stage, one-command MikroTik connect-only installer:
+the command downloads a router-specific `.rsc` over certificate-validated
+HTTPS, and the configuration adds only XLINK-owned WireGuard resources without
+replacing the router setup. RouterOS compatibility and behavior still require
+physical lab verification. The installer does not provision a hotspot or proxy
+RouterOS REST/SSH/WinBox requests, so remote management access is not available.
+Customer internet traffic must continue over each router's WAN and must not be
+routed through the VPS. See
+[`docs/remote-router-connectivity.md`](./docs/remote-router-connectivity.md)
+for the installation flow and validation limits.
 
 Required VPS/router isolation policy (not configured by XLINK):
 

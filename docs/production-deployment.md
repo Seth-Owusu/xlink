@@ -29,8 +29,8 @@ source, then publishes only the generated `dist/` directory.
 
 ## Runtime and build commands
 
-The project is pinned to Node.js 22.x in `package.json`; use this runtime on all
-Node hosts.
+The package requires Node.js `>=20.19.0`; use a maintained Node.js 22.x runtime
+on all Node hosts.
 
 ### API web service
 
@@ -101,6 +101,7 @@ Do not copy it unchanged into a live service.
 | `PORT` | Host-provided | Listening port assigned by the hosting platform; application default is `5000` if absent. |
 | `MONGODB_URI` | **Yes** | Persistent database and session store. Use the provider's TLS-required connection URI; the application does not independently force MongoDB TLS. Do not set `tls=false`. |
 | `FRONTEND_ORIGINS` | **Yes** | Comma-separated exact HTTPS origins, e.g. `https://<frontend-domain>`; no paths. The API rejects missing or non-HTTPS production origins. |
+| `PUBLIC_API_URL` | For RouterOS installation scripts | Exact public HTTPS API origin, without a path. Used to embed the API endpoint in short-lived bootstrap scripts; do not derive it from an untrusted request host. |
 | `SESSION_SECRET` | **Yes** | Session signing secret, at least 32 characters. Keep stable across restarts and store only in the secret manager. |
 | `ROUTER_CONNECTOR_MODE` | **Yes** | Must be `remote` in production. Direct router access is rejected. |
 | `ROUTER_CONNECTOR_SITE_ID` | **Yes** | Stable identifier shared with the on-site connector. |
@@ -111,7 +112,9 @@ Do not copy it unchanged into a live service.
 | `ACCESS_CREDENTIAL_ENCRYPTION_KEY` | For checkout | At least 32 characters; encrypts credentials stored for successful purchases. Preserve it securely and keep it stable. Replacing it requires a planned migration/re-encryption of existing records. |
 | `MOOLRE_SMS_VAS_KEY` | For SMS/checkout | Moolre VAS credential. Do not log or put in frontend settings. |
 | `MOOLRE_SMS_SENDER_ID` | For SMS/checkout | Moolre-approved sender ID, 1–11 letters/numbers. Both Moolre variables must be present together; partial configuration stops API startup. With both absent, the sender is not configured and checkout is unavailable. |
-| `ROUTER_GATEWAY_ENABLED` | **Set `false`** | Keep the WireGuard gateway integration disabled. Gateway environment variables are not needed for this release. |
+| `ROUTER_GATEWAY_ENABLED` | **Set `false` until separately approved** | Keep the WireGuard gateway integration disabled until the VPS interface, agent, firewall, ownership state, and peer allocation have been verified. |
+| `ROUTER_GATEWAY_ENDPOINT_ADDRESS` | For RouterOS installation scripts | Verified public IPv4 address of the existing WireGuard gateway. Configure together with the UDP port; setting either without the other is invalid. |
+| `ROUTER_GATEWAY_ENDPOINT_PORT` | For RouterOS installation scripts | Verified public WireGuard UDP port, 1–65535. Configure together with the endpoint address. |
 | `ROUTER_ENROLLMENT_TOKEN_TTL_MINUTES` | Optional | Defaults to `15`; accepted range is 1–1440. |
 
 `MONGODB_URI`, `SESSION_SECRET`, connector shared secret, Paystack key, Moolre
@@ -128,6 +131,12 @@ also stops startup. Paystack, callback, encryption-key, and router-ID omissions
 do not all prevent the API process from starting, but checkout must remain
 unavailable until they are configured and verified. Invalid `PORT` also stops
 startup.
+
+The RouterOS script generator is disabled unless `ROUTER_GATEWAY_ENABLED=true`,
+the authenticated gateway agent is reporting available, `PUBLIC_API_URL` is
+configured, and both endpoint variables are verified. Generated enrollment
+authorization expires within 15 minutes. Do not enable the gateway or set live
+endpoint values until the VPS operator has independently verified them.
 
 ### Frontend build
 

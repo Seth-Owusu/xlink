@@ -48,6 +48,7 @@ test("gateway address migration against a disposable MongoDB test database", {
     const registrations = database.collection("routergatewayregistrations");
     await database.createCollection(registrations.collectionName);
     databaseCreated = true;
+    // Keep legacy assignments to verify this migration changes reservation metadata only.
     await registrations.insertMany([
       {
         routerId: "active-router",

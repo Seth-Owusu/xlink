@@ -193,17 +193,29 @@ export function createDevelopmentStorage({ email, passwordHash }) {
         router.updatedAt = new Date();
         return copy(router);
       },
-      async issueToken({ routerId, ownerId: routerOwnerId, tokenHash, createdAt, expiresAt }) {
+      async issueToken({
+        routerId,
+        ownerId: routerOwnerId,
+        actorId,
+        tokenHash,
+        createdAt,
+        expiresAt,
+        purpose,
+        gatewayId,
+        replacePending,
+        allowRegistered,
+      }) {
         const router = routerRecords.get(routerId);
         if (
           !router ||
           String(router.ownerId) !== String(routerOwnerId) ||
           !router.enabled ||
-          router.registrationStatus === "registered" ||
+          (router.registrationStatus === "registered" && !allowRegistered) ||
           (
             router.registrationStatus === "pending" &&
             router.enrollmentExpiresAt &&
-            new Date(router.enrollmentExpiresAt) > createdAt
+            new Date(router.enrollmentExpiresAt) > createdAt &&
+            !replacePending
           )
         ) {
           return null;
@@ -216,29 +228,42 @@ export function createDevelopmentStorage({ email, passwordHash }) {
           throw error;
         }
         Object.assign(router, {
-          registrationStatus: "pending",
+          registrationStatus: allowRegistered ? "registered" : "pending",
           enrollmentTokenHash: tokenHash,
           enrollmentCreatedAt: createdAt,
           enrollmentExpiresAt: expiresAt,
-          registeredAt: null,
+          enrollmentPurpose: purpose,
+          enrollmentCreatedBy: actorId,
+          enrollmentGatewayId: gatewayId ?? null,
         });
-        delete router.devicePublicKey;
+        if (!allowRegistered) {
+          router.registeredAt = null;
+          delete router.devicePublicKey;
+        }
         router.updatedAt = new Date();
         return copy(router);
       },
-      async revokeToken({ routerId, ownerId: routerOwnerId }) {
+      async revokeToken({ routerId, ownerId: routerOwnerId, allowRegistered = false }) {
         const router = routerRecords.get(routerId);
         if (
           !router ||
           String(router.ownerId) !== String(routerOwnerId) ||
-          router.registrationStatus !== "pending" ||
-          !router.enrollmentTokenHash
+          !["pending", "unregistered", ...(allowRegistered ? ["registered"] : [])]
+            .includes(router.registrationStatus) ||
+          (!router.enrollmentTokenHash && !router.installationAuthorizationHash)
         ) {
           return null;
         }
-        router.registrationStatus = "unregistered";
+        if (!allowRegistered) router.registrationStatus = "unregistered";
         delete router.enrollmentTokenHash;
         delete router.enrollmentExpiresAt;
+        delete router.enrollmentPurpose;
+        delete router.enrollmentCreatedBy;
+        delete router.enrollmentGatewayId;
+        delete router.installationAuthorizationHash;
+        delete router.installationAuthorizationExpiresAt;
+        delete router.installationAuthorizationCreatedBy;
+        delete router.installationAuthorizationGatewayId;
         router.updatedAt = new Date();
         return copy(router);
       },
@@ -247,6 +272,64 @@ export function createDevelopmentStorage({ email, passwordHash }) {
           record.enrollmentTokenHash === tokenHash
         );
         return router ? copy(router) : null;
+      },
+      async issueInstallationAuthorization({
+        routerId,
+        ownerId: routerOwnerId,
+        tokenHash,
+        expiresAt,
+        actorId,
+        gatewayId,
+        registrationStatus,
+      }) {
+        const router = routerRecords.get(routerId);
+        if (
+          !router ||
+          String(router.ownerId) !== String(routerOwnerId) ||
+          !router.enabled ||
+          router.vendor !== "mikrotik" ||
+          router.registrationStatus !== registrationStatus
+        ) return null;
+        if (registrationStatus === "pending") router.registrationStatus = "unregistered";
+        delete router.enrollmentTokenHash;
+        delete router.enrollmentExpiresAt;
+        if (registrationStatus !== "registered") {
+          delete router.enrollmentPurpose;
+          delete router.enrollmentCreatedBy;
+          delete router.enrollmentGatewayId;
+        }
+        Object.assign(router, {
+          installationAuthorizationHash: tokenHash,
+          installationAuthorizationExpiresAt: expiresAt,
+          installationAuthorizationCreatedBy: actorId,
+          installationAuthorizationGatewayId: gatewayId,
+          updatedAt: new Date(),
+        });
+        return copy(router);
+      },
+      async findByInstallationAuthorizationHash(tokenHash) {
+        const router = [...routerRecords.values()].find((record) =>
+          record.installationAuthorizationHash === tokenHash
+        );
+        return router ? copy(router) : null;
+      },
+      async revokeInstallationAuthorization({
+        routerId,
+        ownerId: routerOwnerId,
+        tokenHash,
+      }) {
+        const router = routerRecords.get(routerId);
+        if (
+          !router ||
+          String(router.ownerId) !== String(routerOwnerId) ||
+          router.installationAuthorizationHash !== tokenHash
+        ) return null;
+        delete router.installationAuthorizationHash;
+        delete router.installationAuthorizationExpiresAt;
+        delete router.installationAuthorizationCreatedBy;
+        delete router.installationAuthorizationGatewayId;
+        router.updatedAt = new Date();
+        return copy(router);
       },
       async redeem({ tokenHash, devicePublicKey, registeredAt }) {
         const router = [...routerRecords.values()].find((record) =>
@@ -286,10 +369,19 @@ export function createDevelopmentStorage({ email, passwordHash }) {
       },
       async revokePendingForDisabledRouter(routerId) {
         const router = routerRecords.get(routerId);
+        if (router) {
+          delete router.installationAuthorizationHash;
+          delete router.installationAuthorizationExpiresAt;
+          delete router.installationAuthorizationCreatedBy;
+          delete router.installationAuthorizationGatewayId;
+        }
         if (router?.registrationStatus === "pending") {
           router.registrationStatus = "unregistered";
           delete router.enrollmentTokenHash;
           delete router.enrollmentExpiresAt;
+          delete router.enrollmentPurpose;
+          delete router.enrollmentCreatedBy;
+          delete router.enrollmentGatewayId;
           router.updatedAt = new Date();
         }
       },

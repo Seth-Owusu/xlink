@@ -6,6 +6,7 @@ import { AdminUser } from "./models/AdminUser.js";
 import { AuditLog } from "./models/AuditLog.js";
 import { Package } from "./models/Package.js";
 import { Router } from "./models/Router.js";
+import { RouterGatewayRegistration } from "./models/RouterGatewayRegistration.js";
 import { HttpError } from "./errors.js";
 
 const rolesAllowedToManagePackages = new Set(["owner", "administrator"]);
@@ -163,6 +164,7 @@ function serializePackage(plan) {
 
 const allowedRouterFields = new Set([
   "displayName",
+  "location",
   "vendor",
   "managementMode",
   "managementAddress",
@@ -197,6 +199,14 @@ function sanitizeRouterBody(body, { creating = false, existing = {} } = {}) {
     throw new HttpError(400, "Router name must contain 1 to 100 characters.");
   }
   if ("displayName" in body || creating) result.displayName = displayName.trim();
+
+  if (body.location !== undefined || creating) {
+    const location = body.location ?? "";
+    if (typeof location !== "string" || location.trim().length > 120) {
+      throw new HttpError(400, "Router location must be 120 characters or fewer.");
+    }
+    result.location = location.trim();
+  }
 
   const vendor = body.vendor ?? existing.vendor;
   if (!["mikrotik", "ruijie"].includes(vendor)) {
@@ -385,6 +395,7 @@ function serializeRouter(router) {
   return {
     id: String(router._id ?? router.id),
     displayName: router.displayName,
+    location: router.location ?? "",
     vendor: router.vendor ?? "unknown",
     managementMode: router.managementMode ?? "private-network",
     managementAddress: router.managementAddress ?? "",
@@ -454,12 +465,67 @@ export function createAdminRouter({
   },
   routerEnrollmentService,
   routerGatewayService,
+  routerGatewayRegistrationRepository = {
+    findOutstandingByRouterId(routerId) {
+      return RouterGatewayRegistration.findOne({
+        routerId,
+        $or: [
+          { active: true },
+          { provisioningStatus: { $in: ["revocation_pending", "revocation_failed"] } },
+        ],
+      }).select("_id").lean();
+    },
+  },
   auditRepository = {
     create: (entry) => AuditLog.create(entry),
   },
   comparePassword = (password, hash) => bcrypt.compare(password, hash),
 } = {}) {
   const router = express.Router();
+
+  async function queueGatewayRevocationBeforeDisable(routerId) {
+    if (typeof routerGatewayService?.revokeForDisabledRouter === "function") {
+      try {
+        const job = await routerGatewayService.revokeForDisabledRouter(routerId);
+        return job
+          ? { status: "pending", jobId: job.jobId }
+          : { status: "not_required" };
+      } catch (error) {
+        const unavailable = new HttpError(
+          503,
+          "Gateway peer revocation could not be queued; the router was not disabled.",
+        );
+        unavailable.cause = error;
+        throw unavailable;
+      }
+    }
+
+    if (typeof routerGatewayRegistrationRepository?.findOutstandingByRouterId !== "function") {
+      throw new HttpError(
+        503,
+        "Gateway revocation status is unavailable; the router was not disabled.",
+      );
+    }
+
+    let outstandingRegistration;
+    try {
+      outstandingRegistration = await routerGatewayRegistrationRepository.findOutstandingByRouterId(routerId);
+    } catch (error) {
+      const unavailable = new HttpError(
+        503,
+        "Gateway revocation status could not be verified; the router was not disabled.",
+      );
+      unavailable.cause = error;
+      throw unavailable;
+    }
+    if (outstandingRegistration) {
+      throw new HttpError(
+        503,
+        "An active or pending gateway peer requires revocation, but the gateway service is unavailable; the router was not disabled.",
+      );
+    }
+    return { status: "not_required" };
+  }
 
   router.post("/auth/login", loginLimiter, async (request, response, next) => {
     try {
@@ -682,6 +748,34 @@ export function createAdminRouter({
   );
 
   router.post(
+    "/routers/:id/installation-script",
+    requireAdmin(userRepository),
+    requireRole(rolesAllowedToManagePackages, "You do not have permission to generate router installation scripts."),
+    async (request, response, next) => {
+      try {
+        if (
+          request.body !== undefined &&
+          (
+            typeof request.body !== "object" ||
+            request.body === null ||
+            Array.isArray(request.body) ||
+            Object.keys(request.body).length > 0
+          )
+        ) {
+          throw new HttpError(400, "Router installation script generation does not accept a request body.");
+        }
+        response.status(201).json(await routerEnrollmentService.createInstallationScript({
+          routerId: request.params.id,
+          actor: request.admin,
+          ipAddress: request.ip,
+        }));
+      } catch (error) {
+        next(error);
+      }
+    },
+  );
+
+  router.post(
     "/routers/:id/enrollment",
     requireAdmin(userRepository),
     requireRole(rolesAllowedToManagePackages, "You do not have permission to manage router enrollment."),
@@ -763,14 +857,17 @@ export function createAdminRouter({
         if (!existing) throw new HttpError(404, "Router not found.");
         const input = sanitizeRouterBody(request.body, { existing });
         await validateRouterPackageMappings(input.hotspotSettings, packageRepository);
-        const routerRecord = await routerRepository.update(request.params.id, input);
-        if (!routerRecord) throw new HttpError(404, "Router not found.");
+        const needsGatewayRevocation =
+          input.enabled === false ||
+          (input.vendor && input.vendor !== "mikrotik");
+        const gatewayRevocation = needsGatewayRevocation
+          ? await queueGatewayRevocationBeforeDisable(request.params.id)
+          : null;
         if (input.enabled === false) {
           await routerEnrollmentService.revokePendingForDisabledRouter(request.params.id);
-          await routerGatewayService?.revokeForDisabledRouter(request.params.id);
-        } else if (input.vendor && input.vendor !== "mikrotik") {
-          await routerGatewayService?.revokeForDisabledRouter(request.params.id);
         }
+        const routerRecord = await routerRepository.update(request.params.id, input);
+        if (!routerRecord) throw new HttpError(404, "Router not found.");
         await auditRepository.create({
           actorId: request.admin.id,
           action: "router.update",
@@ -778,7 +875,10 @@ export function createAdminRouter({
           resourceId: String(routerRecord._id ?? routerRecord.id),
           ipAddress: request.ip,
         });
-        response.json({ router: serializeRouter(routerRecord) });
+        response.json({
+          router: serializeRouter(routerRecord),
+          ...(gatewayRevocation ? { gatewayRevocation } : {}),
+        });
       } catch (error) {
         next(error);
       }
@@ -794,10 +894,12 @@ export function createAdminRouter({
         if (!mongoose.isValidObjectId(request.params.id)) {
           throw new HttpError(400, "Invalid router identifier.");
         }
+        const existing = await routerRepository.findById(request.params.id);
+        if (!existing) throw new HttpError(404, "Router not found.");
+        const gatewayRevocation = await queueGatewayRevocationBeforeDisable(request.params.id);
+        await routerEnrollmentService.revokePendingForDisabledRouter(request.params.id);
         const routerRecord = await routerRepository.disable(request.params.id);
         if (!routerRecord) throw new HttpError(404, "Router not found.");
-        await routerEnrollmentService.revokePendingForDisabledRouter(request.params.id);
-        await routerGatewayService?.revokeForDisabledRouter(request.params.id);
         await auditRepository.create({
           actorId: request.admin.id,
           action: "router.disable",
@@ -805,7 +907,10 @@ export function createAdminRouter({
           resourceId: String(routerRecord._id ?? routerRecord.id),
           ipAddress: request.ip,
         });
-        response.json({ router: serializeRouter(routerRecord) });
+        response.json({
+          router: serializeRouter(routerRecord),
+          gatewayRevocation,
+        });
       } catch (error) {
         next(error);
       }
