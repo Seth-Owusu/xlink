@@ -393,6 +393,58 @@ test("enrollment token generation stores only its SHA-256 hash and returns the r
   assert.equal(JSON.stringify(auditEvents).includes(router.enrollmentTokenHash), false);
 });
 
+test("full-provisioning plan is included in the personalized config and changing it invalidates authorization", async () => {
+  const record = createRouterRecord();
+  record.setupProfile = structuredClone(fullProvisioningProfile);
+  const { service, repository } = createService({
+    records: [record],
+    routerGatewayService: createInstallationGateway(),
+    installationApiUrl: "https://api.xlink.test",
+  });
+  const generated = await service.createInstallationScript({
+    routerId: firstRouterId,
+    actor: { id: ownerId, role: "owner" },
+  });
+  const authorization = generated.script.match(
+    /http-header-field="Authorization: Bearer ([A-Za-z0-9_-]{43})"/,
+  )?.[1];
+  assert.ok(authorization);
+  assert.ok(repository.routers.get(firstRouterId).installationAuthorizationProfileHash);
+
+  const configuration = await service.createInstallationConfiguration({
+    routerId: firstRouterId,
+    authorization,
+  });
+  assert.match(configuration, /Full provisioning: adding only marked/);
+  assert.match(configuration, /name="xlink-lan-dhcp"/);
+  assert.match(configuration, /10\.89\.0\.0\/24/);
+
+  const changedRecord = createRouterRecord();
+  changedRecord.setupProfile = structuredClone(fullProvisioningProfile);
+  const changedGateway = createInstallationGateway();
+  const changed = createService({
+    records: [changedRecord],
+    routerGatewayService: changedGateway,
+    installationApiUrl: "https://api.xlink.test",
+  });
+  const changedCommand = await changed.service.createInstallationScript({
+    routerId: firstRouterId,
+    actor: { id: ownerId, role: "owner" },
+  });
+  const changedAuthorization = changedCommand.script.match(
+    /http-header-field="Authorization: Bearer ([A-Za-z0-9_-]{43})"/,
+  )?.[1];
+  changed.repository.routers.get(firstRouterId).setupProfile.internetPort = "ether2";
+  await assert.rejects(
+    changed.service.createInstallationConfiguration({
+      routerId: firstRouterId,
+      authorization: changedAuthorization,
+    }),
+    (error) => error instanceof HttpError && error.status === 409,
+  );
+  assert.equal(changedGateway.calls.length, 0);
+});
+
 test("installation command uses a separate hashed download authorization and returns a personalized configuration", async () => {
   const gateway = createInstallationGateway();
   const { service, repository, auditEvents } = createService({
@@ -401,57 +453,6 @@ test("installation command uses a separate hashed download authorization and ret
     tokenTtlMs: 24 * 60 * 60 * 1000,
   });
 
-  test("full-provisioning plan is included in the personalized config and changing it invalidates authorization", async () => {
-    const record = createRouterRecord();
-    record.setupProfile = structuredClone(fullProvisioningProfile);
-    const { service, repository } = createService({
-      records: [record],
-      routerGatewayService: createInstallationGateway(),
-      installationApiUrl: "https://api.xlink.test",
-    });
-    const generated = await service.createInstallationScript({
-      routerId: firstRouterId,
-      actor: { id: ownerId, role: "owner" },
-    });
-    const authorization = generated.script.match(
-      /http-header-field="Authorization: Bearer ([A-Za-z0-9_-]{43})"/,
-    )?.[1];
-    assert.ok(authorization);
-    assert.ok(repository.routers.get(firstRouterId).installationAuthorizationProfileHash);
-
-    const configuration = await service.createInstallationConfiguration({
-      routerId: firstRouterId,
-      authorization,
-    });
-    assert.match(configuration, /Full provisioning: adding only marked/);
-    assert.match(configuration, /name="xlink-lan-dhcp"/);
-    assert.match(configuration, /10\.89\.0\.0\/24/);
-
-    const changedRecord = createRouterRecord();
-    changedRecord.setupProfile = structuredClone(fullProvisioningProfile);
-    const changedGateway = createInstallationGateway();
-    const changed = createService({
-      records: [changedRecord],
-      routerGatewayService: changedGateway,
-      installationApiUrl: "https://api.xlink.test",
-    });
-    const changedCommand = await changed.service.createInstallationScript({
-      routerId: firstRouterId,
-      actor: { id: ownerId, role: "owner" },
-    });
-    const changedAuthorization = changedCommand.script.match(
-      /http-header-field="Authorization: Bearer ([A-Za-z0-9_-]{43})"/,
-    )?.[1];
-    changed.repository.routers.get(firstRouterId).setupProfile.internetPort = "ether2";
-    await assert.rejects(
-      changed.service.createInstallationConfiguration({
-        routerId: firstRouterId,
-        authorization: changedAuthorization,
-      }),
-      (error) => error instanceof HttpError && error.status === 409,
-    );
-    assert.equal(changedGateway.calls.length, 0);
-  });
   const generated = await service.createInstallationScript({
     routerId: firstRouterId,
     actor: { id: ownerId, role: "owner" },
