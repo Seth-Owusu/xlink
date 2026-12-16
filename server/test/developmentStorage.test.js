@@ -150,6 +150,17 @@ test("admin router profiles are validated, persisted, audited, and disabled with
   assert.equal(created.body.router.hotspotSettings.packageMappings[0].profileName, "daily");
   assert.equal("credentialReference" in created.body.router, false);
 
+  const duplicateName = await admin
+    .post("/api/admin/routers")
+    .set("Origin", "http://localhost:5173")
+    .send({
+      displayName: "  OFFICE HOTSPOT ",
+      vendor: "mikrotik",
+      managementMode: "private-network",
+    });
+  assert.equal(duplicateName.status, 409);
+  assert.match(duplicateName.body.error.message, /Refresh the router list/);
+
   const duplicateMapping = await admin
     .patch(`/api/admin/routers/${created.body.router.id}`)
     .set("Origin", "http://localhost:5173")

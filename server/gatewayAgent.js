@@ -6,6 +6,17 @@ import { promisify } from "node:util";
 import { isIP } from "node:net";
 import { pathToFileURL } from "node:url";
 import { signRouterGatewayRequest } from "./routerGateway.js";
+import {
+  routerGatewayProtocolCapabilities,
+  routerGatewayProtocolVersion,
+} from "./routerGatewayProtocol.js";
+import {
+  decryptRouterManagementJobCredentials,
+  executeRouterManagementRead,
+  isPrivateRouterTunnelAddress,
+  routerManagementErrorCodes,
+  routerManagementOperations,
+} from "./routerManagement.js";
 
 const execFile = promisify(execFileCallback);
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -405,6 +416,33 @@ function validateJob(job, operation) {
   return job;
 }
 
+function validateManagementRequest(job, gatewayId) {
+  if (
+    !isRecord(job) ||
+    Object.keys(job).some((key) => ![
+      "requestId",
+      "routerId",
+      "routerIdentity",
+      "gatewayId",
+      "tunnelAddress",
+      "operation",
+      "encryptedCredentials",
+    ].includes(key)) ||
+    !uuidPattern.test(job.requestId ?? "") ||
+    !/^[a-f\d]{24}$/i.test(job.routerId ?? "") ||
+    !uuidPattern.test(job.routerIdentity ?? "") ||
+    job.gatewayId !== gatewayId ||
+    !isPrivateRouterTunnelAddress(job.tunnelAddress) ||
+    !routerManagementOperations.includes(job.operation) ||
+    !isRecord(job.encryptedCredentials)
+  ) {
+    const error = new Error("Gateway backend returned an invalid RouterOS management request.");
+    error.code = "router_peer_unverified";
+    throw error;
+  }
+  return job;
+}
+
 export function createRouterGatewayAgent({
   backendUrl,
   gatewayId,
@@ -414,6 +452,7 @@ export function createRouterGatewayAgent({
   fetchImpl = globalThis.fetch,
   execFileImpl = execFile,
   peerStateStore = createJsonPeerStateStore(),
+  managementRequestImpl,
   sleepImpl = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   logger = console,
 } = {}) {
@@ -454,6 +493,7 @@ export function createRouterGatewayAgent({
       method: "POST",
       path,
       body,
+      protocolVersion: routerGatewayProtocolVersion,
     });
     const response = await fetchImpl(new URL(path, baseUrl), {
       method: "POST",
@@ -493,6 +533,62 @@ export function createRouterGatewayAgent({
     }
     await send(`/api/router-gateway/agent/jobs/${encodeURIComponent(job.jobId)}/result`, result);
     return completedJob;
+  }
+
+  async function processManagementRequest(rawJob) {
+    let requestId = rawJob?.requestId;
+    let operation = rawJob?.operation;
+    let result;
+    try {
+      const job = validateManagementRequest(rawJob, gatewayId);
+      requestId = job.requestId;
+      operation = job.operation;
+      const savedPeer = (await peerStateStore.list()).find((peer) =>
+        peer.routerIdentity === job.routerIdentity
+      );
+      if (
+        !savedPeer ||
+        savedPeer.tunnelAddress !== job.tunnelAddress ||
+        savedPeer.allowedIps.length !== 1 ||
+        savedPeer.allowedIps[0] !== `${job.tunnelAddress}/32`
+      ) {
+        const error = new Error("The requested router does not match XLINK's local peer ownership state.");
+        error.code = "router_peer_unverified";
+        throw error;
+      }
+      const credentials = decryptRouterManagementJobCredentials(
+        job.encryptedCredentials,
+        sharedSecret,
+        {
+          routerId: job.routerId,
+          gatewayId,
+          requestId: job.requestId,
+          routerIdentity: job.routerIdentity,
+          operation: job.operation,
+        },
+      );
+      const value = await executeRouterManagementRead({
+        operation: job.operation,
+        tunnelAddress: job.tunnelAddress,
+        credentials,
+        ...(managementRequestImpl ? { requestImpl: managementRequestImpl } : {}),
+      });
+      result = { success: true, result: value };
+    } catch (error) {
+      const errorCode = routerManagementErrorCodes.includes(error?.code) ||
+          error?.code === "router_peer_unverified"
+        ? error.code
+        : "router_api_unavailable";
+      result = { success: false, errorCode };
+    }
+    if (!uuidPattern.test(requestId ?? "")) {
+      throw new Error("Gateway backend returned an invalid RouterOS management request ID.");
+    }
+    await send(
+      `/api/router-gateway/agent/management-requests/${encodeURIComponent(requestId)}/result`,
+      result,
+    );
+    return operation;
   }
 
   async function reconcileManagedPeers(backendPeers, provisionedJobs, pendingRevocations) {
@@ -580,6 +676,7 @@ export function createRouterGatewayAgent({
   async function pollOnce() {
     await wireGuard.verifyInterface();
     const result = await send("/api/router-gateway/agent/poll", {});
+    const protocolV2 = result?.protocolVersion === routerGatewayProtocolVersion;
     if (
       !isRecord(result) ||
       result.gatewayId !== gatewayId ||
@@ -587,6 +684,20 @@ export function createRouterGatewayAgent({
       result.gatewayPublicKey !== gatewayPublicKey ||
       !Array.isArray(result.jobs) ||
       !Array.isArray(result.managedPeers) ||
+      (result.protocolVersion !== undefined && !protocolV2) ||
+      (protocolV2 && (
+        !Array.isArray(result.capabilities) ||
+        result.capabilities.length !== routerGatewayProtocolCapabilities.length ||
+        !routerGatewayProtocolCapabilities.every((capability) =>
+          result.capabilities.includes(capability)
+        ) ||
+        !Array.isArray(result.pendingRevocations) ||
+        !Array.isArray(result.managementRequests) ||
+        result.managementRequests.length > 2
+      )) ||
+      (!protocolV2 && result.capabilities !== undefined) ||
+      (result.managementRequests !== undefined &&
+        (!Array.isArray(result.managementRequests) || result.managementRequests.length > 2)) ||
       (result.pendingRevocations !== undefined && !Array.isArray(result.pendingRevocations))
     ) {
       throw new Error("Gateway backend returned invalid provisioning state.");
@@ -597,6 +708,9 @@ export function createRouterGatewayAgent({
       const completed = await processJob(job);
       if (completed) provisionedJobs.push(completed);
     }
+    for (const job of result.managementRequests ?? []) {
+      await processManagementRequest(job);
+    }
 
     await reconcileManagedPeers(
       result.managedPeers,
@@ -605,7 +719,7 @@ export function createRouterGatewayAgent({
     );
     const snapshot = await wireGuard.readSnapshot();
     await send("/api/router-gateway/agent/status", snapshot);
-    return { jobsProcessed: result.jobs.length, peerReports: snapshot.peers.length };
+    return { jobsProcessed: result.jobs.length + (result.managementRequests?.length ?? 0), peerReports: snapshot.peers.length };
   }
 
   async function run() {

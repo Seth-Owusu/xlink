@@ -110,8 +110,11 @@ heartbeat claim is insufficient. The legacy heartbeat endpoint returns 410.
 The Router Profiles admin flow generates one short-lived command for an enabled
 MikroTik profile. Its router-specific download authorization is sent in an
 HTTPS `Authorization` header and stored only as a hash; the actual enrollment
-token is not placed in the download URL. Regeneration invalidates the previous
-download authorization. The command checks for an active default route and
+token is not placed in the download URL. The download authorization is
+atomically consumed by the first valid configuration request, is bound to the
+router profile, and expires after 15 minutes. Regeneration invalidates the
+previous authorization. If a download response is interrupted, generate a
+fresh command rather than replaying the old one. The command checks for an active default route and
 reachability of the XLINK API without assuming a WAN interface or changing WAN
 configuration. It retries a certificate-validated HTTPS Fetch to
 `/api/health` up to 30 times, without requiring ICMP, then downloads the
@@ -136,6 +139,79 @@ firewall/forwarding rules. The existing on-site connector remains separate.
 Use a single gateway agent instance per gateway. Deploy the backend and gateway
 agent together for revocation retry changes: older agents do not preserve
 ownership state for pending or failed revocations.
+
+### Admin onboarding: plan, then connect
+
+The Routers page combines profile planning and installation into two steps:
+
+1. **Plan your router** saves the location, router state, desired services,
+   capacity, optional login-page/office-network details, and the known WAN port
+   name as profile metadata.
+2. **Connect your router** creates the profile's short-lived installation
+   command and polls enrollment, actual WireGuard handshake, and management
+   connectivity independently. Regenerating a command invalidates its previous
+   download authorization.
+
+Connect-only is the default for blank and already-working routers. It requires
+a working active default route and changes no WAN or service settings;
+already-working routers receive only XLINK-owned WireGuard resources. Existing
+WAN/LAN, bridges, DHCP, routes, firewall, NAT, HotSpot, PPPoE, RADIUS, SNMP,
+and non-XLINK WireGuard configuration are not changed.
+
+An explicitly selected **full blank-router baseline** is also available. It
+requires a saved blank-router profile, a separate in-form confirmation, a
+physical Ethernet/SFP DHCP WAN that already has exactly one bound DHCP client
+and an active default route, plus explicit LAN port/subnet selections. The
+bootstrap never changes WAN configuration. The downloaded configuration
+verifies that the active route uses the selected WAN and preflights the planned
+subnet, bridge ports, DHCP, firewall/NAT, HotSpot, PPPoE, and RADIUS resources
+before it applies LAN and service configuration. It adds only marked XLINK
+resources: `xlink-lan`, a LAN address, DHCP pool/server/network, DNS
+forwarding, narrowly scoped firewall/NAT rules, and optionally a basic
+RouterOS HotSpot server. It never resets or deletes configuration. A conflict
+causes an abort for manual review. A partial import may remain after an error
+or interruption; retry sequentially with a newly generated command after
+inspecting marked resources. RouterOS imports are not transactional.
+
+This v1 baseline does not provide static or PPPoE WAN setup, PPPoE service,
+branded portal assets, voucher-user creation, sharing controls, or an office
+network. Optional HotSpot creates only the RouterOS server/profile; the
+administrator must separately create and manage client users. The dashboard
+reports enrollment, WireGuard handshake, and RouterOS management separately;
+it does not claim that every optional LAN service was verified. Run this mode
+only on a genuinely blank disposable lab router until tested across the
+supported RouterOS/model matrix. Never use it on an existing SityLink/customer
+configuration.
+
+Router display names are not a unique identifier, but normalized names are
+unique to prevent accidental duplicate profiles. The API checks existing
+records and MongoDB enforces a partial unique index on the normalized name, so
+concurrent creates and renames cannot both claim the same name. Index errors
+are returned as an actionable HTTP 409 rather than raw MongoDB diagnostics.
+The normalized index is partial, so records without `normalizedDisplayName`
+are not covered by MongoDB's unique constraint until the migration backfills
+them. The `migrate:router-name-index` script defaults to a read-only dry run
+and reports duplicate normalized names and records needing backfill. Apply
+refuses all normalized duplicates and invalid blank names; it never renames,
+deletes, or merges router records. It backfills using NFKC normalization,
+trimming, and lowercase, verifies every stored value, creates and verifies
+the normalized unique index, and only then drops any legacy unique
+`displayName` index. A failure before replacement-index verification leaves
+the legacy index in place. The migration is safe to rerun after partial
+progress.
+
+Application startup awaits `Router.createIndexes()` before listening. Startup
+creates declared indexes but does not backfill documents or drop legacy
+indexes; an index-build error prevents that process from starting. Therefore,
+startup cannot silently remove the legacy uniqueness protection. Apply the
+migration separately with an exact database/environment match and explicit
+maintenance-window confirmation. Stop every API instance and any other router
+writer for the entire backfill/index transition: older writers omit the
+normalized field and would be excluded from the partial unique index. Resolve
+reported duplicates manually, then rerun the dry-run and verify no duplicates
+or records needing backfill before applying. Production additionally requires
+the explicit production-migration flag and matching approval setting; never
+run this migration as part of application startup or onboarding.
 
 Disabling a router profile, deleting it, or changing it away from MikroTik
 queues gateway peer revocation before the profile state is changed. The API
@@ -300,6 +376,8 @@ Set the API's protected environment only after checking the live gateway:
 | API variable | Use |
 | --- | --- |
 | `ROUTER_GATEWAY_ENABLED` | `true` to enable registration and agent APIs |
+| `ROUTER_MANAGEMENT_ENABLED` | Explicit opt-in for RouterOS read-only management; defaults to `false` and requires gateway integration |
+| `ROUTER_MANAGEMENT_CREDENTIAL_KEY` | Backend-only encryption key (at least 32 characters), required only when management is enabled |
 | `ROUTER_GATEWAY_ID` | Stable gateway identifier |
 | `ROUTER_GATEWAY_SHARED_SECRET` | Random secret of at least 32 characters; shared only with the agent |
 | `ROUTER_GATEWAY_TUNNEL_CIDR` | `10.89.0.0/24` after the VPS is configured for the target subnet |
@@ -333,6 +411,11 @@ will be left untouched. If state is lost or corrupt, stop the agent and
 investigate/recover the state safely rather than reconstructing ownership from
 the live peer list. Run exactly one gateway agent against this interface and
 state directory; concurrent writers are not supported.
+
+The backend and agent negotiate management protocol v2 and its fixed
+read-only capabilities; requests without protocol metadata are handled as
+legacy v1. Keep the existing gateway integration enabled while rolling out
+the compatible backend and agent versions.
 
 ### Staged nftables forwarding guard
 
@@ -735,7 +818,7 @@ credentials to Render:
 | `ROUTER_CONNECTOR_MODE` | Set to `remote` (production refuses `direct`) |
 | `ROUTER_CONNECTOR_SITE_ID` | Stable identifier for this hotspot, e.g. `ghana-main` |
 | `ROUTER_CONNECTOR_SHARED_SECRET` | Random secret of at least 32 characters, shared only with this site's agent |
-| `MONGODB_URI` | Existing persistent Atlas connection; command, replay and 90-day audit records use MongoDB |
+| `MONGODB_URI` | Existing persistent Atlas connection; command, replay and 365-day audit records use MongoDB |
 
 Generate the shared secret in a trusted password manager or secret manager
 (for example, generate it locally with `openssl rand -base64 48`). Enter the same value in the
@@ -906,10 +989,11 @@ checkout.
   operations because RouterOS does not offer per-REST-resource permissions.
   Isolate the RouterOS HTTPS service to the fixed agent LAN address and keep
   management off WAN.
-- The optional WireGuard gateway now manages peers and verifies handshakes,
-  but it does not yet proxy RouterOS management requests. VPS forwarding,
-  firewall isolation and router-side management restrictions remain manual
-  prerequisites; do not assume Render can host the WireGuard interface.
+- The optional WireGuard gateway manages peers, verifies handshakes, and can
+  proxy a fixed allowlist of read-only RouterOS REST requests. It does not
+  expose router management ports publicly or accept caller-supplied network
+  destinations. The router must still enable HTTPS REST on its WireGuard
+  address and restrict that service to the gateway.
 - The connector depends on the on-site host, router LAN, Starlink and Render
   being available. It cannot provide telemetry during an internet outage.
   Queue commands are not executed while the agent is offline, and timed-out
@@ -925,3 +1009,88 @@ checkout.
 - [WireGuard quick start and NAT keepalive](https://www.wireguard.com/quickstart/)
 - [MikroTik REST API and HTTPS guidance](https://help.mikrotik.com/docs/spaces/ROS/pages/47579162/REST+API)
 - [MikroTik user policies](https://help.mikrotik.com/docs/spaces/ROS/pages/8978504/User)
+
+## Gateway-mediated read-only RouterOS management
+
+The admin management view supports read-only identity/resource/interface,
+active HotSpot user, active PPPoE session and uptime requests. It does not
+support configuration changes, reboot, reset or arbitrary RouterOS commands.
+The browser sends only a router ID and an allowlisted operation; it never
+receives credentials or supplies a destination address.
+
+```mermaid
+sequenceDiagram
+    participant Admin as Admin browser
+    participant API as XLINK backend
+    participant Agent as Authenticated gateway agent
+    participant Router as Enrolled MikroTik
+    Admin->>API: Read request (router ID, allowlisted operation)
+    API->>API: Verify admin, enabled profile, active peer, fresh heartbeat and handshake
+    API->>API: Resolve tunnel address from server-owned registration
+    API->>Agent: HMAC-authenticated poll response (bounded request, encrypted credentials)
+    Agent->>Agent: Match identity/address to locally owned WireGuard peer
+    Agent->>Router: HTTPS RouterOS REST GET on tunnel IP:443
+    Router-->>Agent: JSON response over TLS-validated channel
+    Agent->>API: HMAC-authenticated, bounded, sanitized result
+    API->>API: Validate result shape, update state and audit request/outcome
+    API-->>Admin: Read-only result and separate status/error
+```
+
+### Credential provisioning
+
+Router credentials are provisioned only on a trusted server shell. From the
+backend project root, an authorized administrator runs:
+
+```powershell
+node server/setRouterManagementCredentials.js --router-id <router-object-id> --actor-id <admin-object-id>
+```
+
+The command requires the router to be enabled and already provisioned through
+the gateway, checks the administrator role, asks the operator to confirm the
+router ID, collects the password using a hidden prompt, and reads a trusted
+CA certificate file. It stores only AES-256-GCM ciphertext and audit metadata.
+Credential and audit writes use one MongoDB transaction; the database must
+support transactions. The browser never accepts, displays or retrieves
+credentials.
+
+Set `ROUTER_MANAGEMENT_CREDENTIAL_KEY` to a random secret of at least 32
+characters on the backend before provisioning credentials. This key is
+backend-only and must be different from `ROUTER_GATEWAY_SHARED_SECRET`. The
+gateway secret is used only to encrypt per-request credentials for the
+authenticated agent channel. If the management key is rotated or lost, stored
+credentials cannot be recovered; re-provision them interactively. Do not send
+the management key to the gateway agent.
+
+Read-only management is disabled unless `ROUTER_MANAGEMENT_ENABLED=true` is
+explicitly configured. The backend creates the named 365-day audit TTL index
+at startup. Enabling this index also makes existing audit records older than
+365 days eligible for MongoDB TTL deletion; review the retention impact before
+deployment. Index creation is awaited during startup and a creation failure
+prevents the API from starting rather than silently running without retention.
+
+### Router prerequisites and limitations
+
+- The selected router must be enrolled, enabled, provisioned, and have a
+  recent authenticated gateway report plus a fresh WireGuard handshake.
+- RouterOS REST must be enabled over HTTPS and reachable at the assigned
+  tunnel address on fixed TCP port 443. No HTTP fallback is implemented.
+- Provide the trusted CA certificate that validates the HTTPS server
+  certificate, including its IP subject alternative name for the assigned
+  WireGuard address. Certificate verification is mandatory.
+- Create a dedicated RouterOS account with read-only policy and restrict the
+  HTTPS service to the gateway tunnel. RouterOS API service enablement and
+  firewall rules are not changed by XLINK.
+- API requests have an eight-second transport timeout, fixed paths and
+  methods, response-size limits, bounded session rows, no redirects and no
+  caller-selectable host, port, path or command.
+- A fresh WireGuard handshake is necessary but does not prove that the RouterOS
+  API is reachable. The dashboard reports gateway, enrollment/handshake and
+  API reachability independently.
+- API reachability is considered current for five minutes after a successful
+  read-only check. Older successful checks remain visible as historical
+  timestamps but do not mark the router remotely manageable.
+
+Automated tests use mocks. No physical RouterOS endpoint has been contacted
+for this management implementation. TLS certificate behavior, RouterOS REST
+permissions and API response details still require controlled hardware
+verification before enabling it for customers.

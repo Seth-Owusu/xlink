@@ -215,14 +215,56 @@ test("gateway registration assigns unique router identities and rejects duplicat
 
 test("gateway configuration is validated only when the integration is enabled", () => {
   assert.doesNotThrow(() => assertRouterGatewayConfig({ routerGatewayEnabled: false }));
+  const validConfig = {
+    routerGatewayEnabled: true,
+    routerGatewayId: gatewayId,
+    routerGatewaySharedSecret: gatewaySecret,
+    routerGatewayPublicKey: firstPublicKey,
+    routerGatewayInterface: "wg0",
+    routerGatewayTunnelCidr: "10.89.0.0/24",
+    routerGatewayTunnelAddress: "10.89.0.1",
+  };
+  assert.doesNotThrow(() => assertRouterGatewayConfig(validConfig));
+  assert.doesNotThrow(() => assertRouterGatewayConfig({
+    ...validConfig,
+    routerManagementEnabled: true,
+    routerManagementCredentialKey: "router-management-key-test-only-32-characters",
+  }));
   assert.throws(
     () => assertRouterGatewayConfig({
-      routerGatewayEnabled: true,
-      routerGatewayId: gatewayId,
-      routerGatewaySharedSecret: gatewaySecret,
-      routerGatewayPublicKey: firstPublicKey,
-      routerGatewayInterface: "wg0",
-      routerGatewayTunnelCidr: "10.89.0.0/24",
+      ...validConfig,
+      routerManagementEnabled: true,
+      routerManagementCredentialKey: gatewaySecret,
+    }),
+    /must be separate from ROUTER_GATEWAY_SHARED_SECRET/,
+  );
+  assert.throws(
+    () => assertRouterGatewayConfig({
+      ...validConfig,
+      routerManagementEnabled: true,
+      routerManagementCredentialKey: undefined,
+    }),
+    /ROUTER_MANAGEMENT_CREDENTIAL_KEY/,
+  );
+  assert.throws(
+    () => assertRouterGatewayConfig({
+      ...validConfig,
+      routerGatewayEnabled: false,
+      routerManagementEnabled: true,
+      routerManagementCredentialKey: "router-management-key-test-only-32-characters",
+    }),
+    /ROUTER_GATEWAY_ENABLED/,
+  );
+  assert.throws(
+    () => assertRouterGatewayConfig({
+      ...validConfig,
+      routerManagementCredentialKey: "too-short",
+    }),
+    /ROUTER_MANAGEMENT_CREDENTIAL_KEY/,
+  );
+  assert.throws(
+    () => assertRouterGatewayConfig({
+      ...validConfig,
       routerGatewayTunnelAddress: "10.89.0.0",
     }),
     /valid IPv4 gateway subnet/,

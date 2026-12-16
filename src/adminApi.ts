@@ -47,6 +47,8 @@ export interface AdminRouter {
   };
   setupProfile: {
     routerState: "blank" | "working";
+    installationMode: "connect-only" | "full-provisioning";
+    fullProvisioningConfirmed: boolean;
     wifiVouchers: boolean;
     pppoeLines: boolean;
     brandedPortal: boolean;
@@ -55,6 +57,8 @@ export interface AdminRouter {
     loginPageAddress: string;
     officeNetwork: boolean;
     internetPort: string;
+    lanInterfaces: string[];
+    lanCidr: string;
   };
   enabled: boolean;
   connectionStatus: "unknown" | "online" | "offline";
@@ -62,6 +66,21 @@ export interface AdminRouter {
   registeredAt?: string | null;
   gatewayHandshakeAt?: string | null;
   routerAuthenticatedAt?: string | null;
+  managementApiStatus:
+    | "unknown"
+    | "not_configured"
+    | "gateway_offline"
+    | "router_offline"
+    | "api_unavailable"
+    | "authentication_failed"
+    | "tls_error"
+    | "timeout"
+    | "response_too_large"
+    | "invalid_response"
+    | "reachable";
+  managementApiLastCheckedAt?: string | null;
+  managementApiLastSuccessAt?: string | null;
+  managementApiErrorCode?: string | null;
   createdAt?: string;
   updatedAt?: string;
 }
@@ -88,6 +107,10 @@ export type AdminRouterInput = Omit<
   | "registeredAt"
   | "gatewayHandshakeAt"
   | "routerAuthenticatedAt"
+  | "managementApiStatus"
+  | "managementApiLastCheckedAt"
+  | "managementApiLastSuccessAt"
+  | "managementApiErrorCode"
   | "createdAt"
   | "updatedAt"
 >;
@@ -104,6 +127,50 @@ export interface AdminRouterInstallationScript {
   script: string;
   expiresAt: string;
   gatewayId: string;
+}
+
+export type AdminRouterManagementOperation =
+  | "overview"
+  | "interfaces"
+  | "active_hotspot_users"
+  | "active_pppoe_sessions"
+  | "uptime";
+
+export interface AdminRouterManagementStatus {
+  gateway: {
+    status: "available" | "unavailable";
+    reason: string;
+    lastAgentHeartbeatAt?: string | null;
+  };
+  enrollment: string;
+  wireGuard: {
+    status: string;
+    lastHandshakeAt: string | null;
+  };
+  routerApi: {
+    status: AdminRouter["managementApiStatus"];
+    reachable: boolean;
+    lastCheckedAt: string | null;
+    lastSuccessfulAt: string | null;
+    errorCode: string | null;
+  };
+  remoteManagement: {
+    manageable: boolean;
+    credentialsConfigured: boolean;
+    enabled: boolean;
+    routerEnabled: boolean;
+  };
+}
+
+export interface AdminRouterManagementReadResult {
+  requestId?: string;
+  operation: AdminRouterManagementOperation;
+  status: AdminRouter["managementApiStatus"];
+  errorCode?: string;
+  message: string;
+  result?: Record<string, unknown>;
+  lastCheckedAt?: string;
+  lastSuccessfulAt?: string | null;
 }
 
 export interface AdminGatewayReadiness {
@@ -380,6 +447,27 @@ export async function getAdminRouterGatewayRegistration(
     `/routers/${encodeURIComponent(id)}/gateway-registration`,
   );
   return result.registration;
+}
+
+export async function getAdminRouterManagementStatus(
+  id: string,
+): Promise<AdminRouterManagementStatus> {
+  return adminRequest<AdminRouterManagementStatus>(
+    `/routers/${encodeURIComponent(id)}/management-status`,
+  );
+}
+
+export async function readAdminRouterManagement(
+  id: string,
+  operation: AdminRouterManagementOperation,
+): Promise<AdminRouterManagementReadResult> {
+  return adminRequest<AdminRouterManagementReadResult>(
+    `/routers/${encodeURIComponent(id)}/management-read`,
+    {
+      method: "POST",
+      body: JSON.stringify({ operation }),
+    },
+  );
 }
 
 export async function registerAdminRouterGateway(

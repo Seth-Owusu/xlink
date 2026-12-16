@@ -137,16 +137,27 @@ The shared secret must be at least 32 characters and must never be placed in a
 browser setting or `VITE_*` variable.
 
 The agent can add/remove peers and report real interface status. XLINK Admin
-also offers an optional two-stage, one-command MikroTik connect-only installer:
-the command downloads a router-specific `.rsc` over certificate-validated
-HTTPS, and the configuration adds only XLINK-owned WireGuard resources without
-replacing the router setup. RouterOS compatibility and behavior still require
-physical lab verification. The installer does not provision a hotspot or proxy
-RouterOS REST/SSH/WinBox requests, so remote management access is not available.
-Customer internet traffic must continue over each router's WAN and must not be
-routed through the VPS. See
+also offers an optional two-stage, one-command MikroTik installer. Connect-only
+is the default and preserves the router setup while adding only XLINK-owned
+WireGuard resources. A separately confirmed, blank-router-only baseline
+requires an already configured DHCP WAN with an active default route and can
+add a LAN bridge/address, DHCP server, DNS forwarding, firewall, NAT, and
+optionally a basic HotSpot server; it never changes the WAN, resets or removes
+existing configuration, and aborts when it detects conflicting services. That baseline
+does not create HotSpot voucher users or branded portal assets, and does not
+support static/PPPoE WAN or PPPoE service. RouterOS compatibility and behavior
+still require physical lab verification. The installer does not proxy
+arbitrary RouterOS commands. A separate opt-in read-only management path
+supports a fixed set of HTTPS RouterOS REST reads through the gateway. It
+requires `ROUTER_MANAGEMENT_ENABLED=true` and
+`ROUTER_MANAGEMENT_CREDENTIAL_KEY` on the backend, a server-side
+interactive credential provisioning step, and RouterOS HTTPS REST configured
+with a certificate trusted for the router tunnel IP. Do not send that
+credential-storage key to the gateway agent. Remote management has not been
+verified on physical RouterOS hardware. Customer internet traffic must
+continue over each router's WAN and must not be routed through the VPS. See
 [`docs/remote-router-connectivity.md`](./docs/remote-router-connectivity.md)
-for the installation flow and validation limits.
+for installer and management flow, security boundaries, and validation limits.
 
 Required VPS/router isolation policy (not configured by XLINK):
 

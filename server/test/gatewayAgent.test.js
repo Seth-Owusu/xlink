@@ -3,8 +3,14 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import tls from "node:tls";
 import { createJsonPeerStateStore, createRouterGatewayAgent, createWireGuardController } from "../gatewayAgent.js";
 import { signRouterGatewayRequest } from "../routerGateway.js";
+import {
+  routerGatewayProtocolCapabilities,
+  routerGatewayProtocolVersion,
+} from "../routerGatewayProtocol.js";
+import { encryptRouterManagementJobCredentials } from "../routerManagement.js";
 
 const gatewayId = "edge-gateway-1";
 const gatewaySecret = "gateway-test-secret-with-at-least-32-characters";
@@ -13,6 +19,9 @@ const routerPublicKey = Buffer.alloc(32, 1).toString("base64");
 const routerIdentity = "00000000-0000-4000-8000-000000000001";
 const jobId = "00000000-0000-4000-8000-000000000002";
 const peerAddress = "10.89.0.2";
+const managementRequestId = "00000000-0000-4000-8000-000000000003";
+const managementRouterId = "607f1f77bcf86cd799439011";
+const managementCaCertificate = tls.rootCertificates[0];
 
 function fakeWireGuard({ peers = new Map(), commandLog = [] } = {}) {
   const latestHandshake = new Map();
@@ -276,6 +285,10 @@ test("agent reconciliation repairs allowed-IP drift for the registered peer", as
               gatewayId,
               interfaceName: "wg0",
               gatewayPublicKey,
+              protocolVersion: routerGatewayProtocolVersion,
+              capabilities: routerGatewayProtocolCapabilities,
+              pendingRevocations: [],
+              managementRequests: [],
               jobs: [],
               managedPeers: [{
                 routerIdentity,
@@ -300,6 +313,186 @@ test("agent reconciliation repairs allowed-IP drift for the registered peer", as
   await agent.pollOnce();
   assert.deepEqual(fake.peers.get(routerPublicKey), [`${peerAddress}/32`]);
   assert.equal(statusReports.length, 1);
+});
+
+test("agent executes only a peer-owned management read and returns sanitized results", async () => {
+  const fake = fakeWireGuard({
+    peers: new Map([[routerPublicKey, [`${peerAddress}/32`]]]),
+  });
+  const managementCredentials = {
+    username: "xlink-readonly",
+    password: "dummy-router-password",
+    caCertificate: managementCaCertificate,
+  };
+  const managementContext = {
+    routerId: managementRouterId,
+    gatewayId,
+    requestId: managementRequestId,
+    routerIdentity,
+    operation: "interfaces",
+  };
+  const encryptedCredentials = encryptRouterManagementJobCredentials(
+    managementCredentials,
+    gatewaySecret,
+    managementContext,
+  );
+  const resultReports = [];
+  const connectorCalls = [];
+  const agent = createRouterGatewayAgent({
+    backendUrl: "https://api.example.test",
+    gatewayId,
+    sharedSecret: gatewaySecret,
+    interfaceName: "wg0",
+    gatewayPublicKey,
+    execFileImpl: fake.execFileImpl,
+    peerStateStore: makeMemoryPeerStateStore([makeManagedPeer()]),
+    managementRequestImpl: async (request) => {
+      connectorCalls.push(request);
+      return [{
+        name: "ether1",
+        type: "ether",
+        running: true,
+        disabled: false,
+        password: "must-not-escape",
+      }];
+    },
+    fetchImpl: async (url, options) => {
+      const path = new URL(url).pathname;
+      if (path.endsWith("/agent/poll")) {
+        return {
+          ok: true,
+          status: 200,
+          async text() {
+            return JSON.stringify({
+              gatewayId,
+              interfaceName: "wg0",
+              gatewayPublicKey,
+              protocolVersion: routerGatewayProtocolVersion,
+              capabilities: routerGatewayProtocolCapabilities,
+              pendingRevocations: [],
+              jobs: [],
+              managedPeers: [makeManagedPeer()],
+              managementRequests: [{
+                requestId: managementRequestId,
+                routerId: managementRouterId,
+                routerIdentity,
+                gatewayId,
+                tunnelAddress: peerAddress,
+                operation: "interfaces",
+                encryptedCredentials,
+              }],
+            });
+          },
+        };
+      }
+      if (path.endsWith(`/agent/management-requests/${managementRequestId}/result`)) {
+        resultReports.push(JSON.parse(options.body));
+        return { ok: true, status: 200, async text() { return ""; } };
+      }
+      if (path.endsWith("/agent/status")) {
+        return { ok: true, status: 200, async text() { return ""; } };
+      }
+      throw new Error("Unexpected gateway request.");
+    },
+    logger: { warn() {} },
+  });
+
+  await agent.pollOnce();
+
+  assert.equal(connectorCalls.length, 1);
+  assert.equal(connectorCalls[0].address, peerAddress);
+  assert.equal(connectorCalls[0].path, "/rest/interface");
+  assert.equal(resultReports.length, 1);
+  assert.deepEqual(resultReports[0], {
+    success: true,
+    result: {
+      interfaces: [{
+        name: "ether1",
+        type: "ether",
+        running: true,
+        disabled: false,
+      }],
+    },
+  });
+  assert.equal(JSON.stringify(resultReports[0]).includes("must-not-escape"), false);
+  assert.equal(JSON.stringify(resultReports[0]).includes(managementCredentials.password), false);
+});
+
+test("agent rejects a management destination that differs from saved XLINK peer ownership", async () => {
+  const fake = fakeWireGuard({
+    peers: new Map([[routerPublicKey, [`${peerAddress}/32`]]]),
+  });
+  const operation = "interfaces";
+  const encryptedCredentials = encryptRouterManagementJobCredentials({
+    username: "xlink-readonly",
+    password: "dummy-router-password",
+    caCertificate: managementCaCertificate,
+  }, gatewaySecret, {
+    routerId: managementRouterId,
+    gatewayId,
+    requestId: managementRequestId,
+    routerIdentity,
+    operation,
+  });
+  const resultReports = [];
+  let connectorCalls = 0;
+  const agent = createRouterGatewayAgent({
+    backendUrl: "https://api.example.test",
+    gatewayId,
+    sharedSecret: gatewaySecret,
+    interfaceName: "wg0",
+    gatewayPublicKey,
+    execFileImpl: fake.execFileImpl,
+    peerStateStore: makeMemoryPeerStateStore([makeManagedPeer()]),
+    managementRequestImpl: async () => {
+      connectorCalls += 1;
+      return [];
+    },
+    fetchImpl: async (url, options) => {
+      const path = new URL(url).pathname;
+      if (path.endsWith("/agent/poll")) {
+        return {
+          ok: true,
+          status: 200,
+          async text() {
+            return JSON.stringify({
+              gatewayId,
+              interfaceName: "wg0",
+              gatewayPublicKey,
+              jobs: [],
+              managedPeers: [makeManagedPeer()],
+              managementRequests: [{
+                requestId: managementRequestId,
+                routerId: managementRouterId,
+                routerIdentity,
+                gatewayId,
+                tunnelAddress: "10.89.0.99",
+                operation,
+                encryptedCredentials,
+              }],
+            });
+          },
+        };
+      }
+      if (path.endsWith(`/agent/management-requests/${managementRequestId}/result`)) {
+        resultReports.push(JSON.parse(options.body));
+        return { ok: true, status: 200, async text() { return ""; } };
+      }
+      if (path.endsWith("/agent/status")) {
+        return { ok: true, status: 200, async text() { return ""; } };
+      }
+      throw new Error("Unexpected gateway request.");
+    },
+    logger: { warn() {} },
+  });
+
+  await agent.pollOnce();
+
+  assert.equal(connectorCalls, 0);
+  assert.deepEqual(resultReports, [{
+    success: false,
+    errorCode: "router_peer_unverified",
+  }]);
 });
 
 test("agent preserves peer ownership state while backend revocation is pending or failed", async () => {

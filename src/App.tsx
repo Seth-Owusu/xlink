@@ -48,7 +48,6 @@ import {
 import {
   createAdminPackage,
   createAdminRouter,
-  createAdminRouterEnrollment,
   createAdminRouterInstallationScript,
   disableAdminRouter,
   disableAdminPackage,
@@ -84,15 +83,13 @@ import {
   getAdminGatewayRegistrations,
   getAdminRouterEnrollment,
   getAdminRouterGatewayRegistration,
-  provisionAdminRouterGateway,
-  registerAdminRouterGateway,
-  revokeAdminRouterGateway,
+  getAdminRouterManagementStatus,
+  readAdminRouterManagement,
   getCurrentAdmin,
   loginAdmin,
   logoutAdmin,
   updateAdminRouter,
   updateAdminPackage,
-  revokeAdminRouterEnrollment,
 } from "./adminApi";
 import type {
   AdminGatewayRevocation,
@@ -105,10 +102,17 @@ import type {
   AdminRouter,
   AdminRouterEnrollment,
   AdminRouterInstallationScript,
+  AdminRouterManagementOperation,
+  AdminRouterManagementReadResult,
+  AdminRouterManagementStatus,
   AdminRouterInput,
   AdminRouterMapping,
 } from "./adminApi";
 import { defaultImages, safeImageUrl } from "./config";
+import {
+  getRouterOnboardingSteps,
+  startRouterOnboardingPolling,
+} from "./routerOnboardingStatus.js";
 import {
   createLocalPurchase,
   createLocalPromotion,
@@ -3339,22 +3343,29 @@ function AdminRouters({ admin }: { admin: AdminIdentity }) {
   const [routerVendor, setRouterVendor] = useState<"mikrotik" | "ruijie">("mikrotik");
   const [packageMappings, setPackageMappings] = useState<AdminRouterMapping[]>([]);
   const [formOpen, setFormOpen] = useState(false);
-  const [setupStep, setSetupStep] = useState<1 | 2>(1);
   const [setupRouterState, setSetupRouterState] = useState<"blank" | "working">("blank");
+  const [installationMode, setInstallationMode] = useState<"connect-only" | "full-provisioning">("connect-only");
+  const [fullProvisioningConfirmed, setFullProvisioningConfirmed] = useState(false);
+  const [customWanPort, setCustomWanPort] = useState("");
   const [enrollmentRouter, setEnrollmentRouter] = useState<AdminRouter | null>(null);
   const [enrollment, setEnrollment] = useState<AdminRouterEnrollment | null>(null);
-  const [enrollmentToken, setEnrollmentToken] = useState<string | null>(null);
   const [installationScript, setInstallationScript] = useState<AdminRouterInstallationScript | null>(null);
-  const [installationDialogOpen, setInstallationDialogOpen] = useState(false);
+  const [connectionStepOpen, setConnectionStepOpen] = useState(false);
   const [installationSaving, setInstallationSaving] = useState(false);
   const [installationCopied, setInstallationCopied] = useState(false);
   const [enrollmentLoading, setEnrollmentLoading] = useState(false);
-  const [enrollmentSaving, setEnrollmentSaving] = useState(false);
   const [enrollmentError, setEnrollmentError] = useState<string | null>(null);
+  const [installationError, setInstallationError] = useState<string | null>(null);
+  const [statusPollingError, setStatusPollingError] = useState<string | null>(null);
+  const [reportedRouterError, setReportedRouterError] = useState("");
+  const [checkingNow, setCheckingNow] = useState(false);
+  const [duplicateMatches, setDuplicateMatches] = useState<AdminRouter[]>([]);
   const [gatewayRegistration, setGatewayRegistration] = useState<AdminGatewayRegistration | null>(null);
   const [gatewayRegistrations, setGatewayRegistrations] = useState<Record<string, AdminGatewayRegistration>>({});
-  const [gatewayPublicKey, setGatewayPublicKey] = useState("");
-  const [gatewaySaving, setGatewaySaving] = useState(false);
+  const [managementStatus, setManagementStatus] = useState<AdminRouterManagementStatus | null>(null);
+  const [managementOperation, setManagementOperation] = useState<AdminRouterManagementOperation>("overview");
+  const [managementReadResult, setManagementReadResult] = useState<AdminRouterManagementReadResult | null>(null);
+  const [managementBusy, setManagementBusy] = useState(false);
   const [gatewayReadiness, setGatewayReadiness] = useState<AdminGatewayReadiness>({
     status: "unavailable",
     reason: "Gateway readiness has not been verified.",
@@ -3384,6 +3395,78 @@ function AdminRouters({ admin }: { admin: AdminIdentity }) {
     }
   }, []);
 
+  const refreshOnboardingStatus = useCallback(async (
+    routerId: string,
+    isActive: () => boolean = () => true,
+  ) => {
+    const [enrollmentResult, registrationResult, networkResult, managementResult] = await Promise.allSettled([
+      getAdminRouterEnrollment(routerId),
+      getAdminRouterGatewayRegistration(routerId),
+      getAdminNetwork(),
+      getAdminRouterManagementStatus(routerId),
+    ]);
+    if (!isActive()) return;
+
+    const errors: string[] = [];
+    if (enrollmentResult.status === "fulfilled") {
+      const status = enrollmentResult.value;
+      setEnrollment(status);
+      setRouters((current) => current.map((router) =>
+        router.id === routerId
+          ? {
+              ...router,
+              registrationStatus: status.status === "registered"
+                ? "registered"
+                : status.status === "pending" ? "pending" : "unregistered",
+            }
+          : router
+      ));
+    } else {
+      errors.push(
+        enrollmentResult.reason instanceof Error
+          ? enrollmentResult.reason.message
+          : "Unable to refresh router enrollment status.",
+      );
+    }
+
+    if (registrationResult.status === "fulfilled") {
+      const registration = registrationResult.value;
+      setGatewayRegistration(registration);
+      if (registration) {
+        setGatewayRegistrations((current) => ({ ...current, [routerId]: registration }));
+      }
+    } else {
+      errors.push(
+        registrationResult.reason instanceof Error
+          ? registrationResult.reason.message
+          : "Unable to refresh WireGuard handshake status.",
+      );
+    }
+
+    if (networkResult.status === "fulfilled") {
+      setConnectionStatuses(Object.fromEntries(
+        networkResult.value.routers.map((router) => [router.id, router.status]),
+      ));
+      setConnectionStatusMessage(networkResult.value.unavailableReason || null);
+    } else {
+      setConnectionStatusMessage(
+        networkResult.reason instanceof Error
+          ? networkResult.reason.message
+          : "Unable to verify management connectivity.",
+      );
+    }
+    if (managementResult.status === "fulfilled") {
+      setManagementStatus(managementResult.value);
+    } else {
+      errors.push(
+        managementResult.reason instanceof Error
+          ? managementResult.reason.message
+          : "Unable to refresh RouterOS API status.",
+      );
+    }
+    setStatusPollingError(errors.length > 0 ? errors.join(" ") : null);
+  }, []);
+
   const refreshGatewayRegistrations = useCallback(async () => {
     try {
       const registrations = await getAdminGatewayRegistrations();
@@ -3399,34 +3482,19 @@ function AdminRouters({ admin }: { admin: AdminIdentity }) {
   }, [enrollmentRouter]);
 
   useEffect(() => {
-    if (!enrollmentRouter) return;
+    if (!connectionStepOpen || !enrollmentRouter) return;
     let active = true;
-    const refreshEnrollmentStatus = async () => {
-      try {
-        const status = await getAdminRouterEnrollment(enrollmentRouter.id);
-        if (!active) return;
-        setEnrollment(status);
-        setRouters((current) => current.map((router) =>
-          router.id === enrollmentRouter.id
-            ? {
-                ...router,
-                registrationStatus: status.status === "expired" ? "pending" : status.status,
-              }
-            : router
-        ));
-      } catch (cause) {
-        if (active) {
-          setEnrollmentError(cause instanceof Error ? cause.message : "Unable to refresh router enrollment status.");
-        }
-      }
+    const refresh = async () => {
+      await refreshOnboardingStatus(enrollmentRouter.id, () => active);
+      if (active) setEnrollmentLoading(false);
     };
-    void refreshEnrollmentStatus();
-    const intervalId = window.setInterval(() => void refreshEnrollmentStatus(), 15000);
+    setEnrollmentLoading(true);
+    const stopPolling = startRouterOnboardingPolling(refresh);
     return () => {
       active = false;
-      window.clearInterval(intervalId);
+      stopPolling();
     };
-  }, [enrollmentRouter?.id]);
+  }, [connectionStepOpen, enrollmentRouter, refreshOnboardingStatus]);
 
   useEffect(() => {
     let active = true;
@@ -3483,9 +3551,14 @@ function AdminRouters({ admin }: { admin: AdminIdentity }) {
     setEditing(null);
     setRouterVendor("mikrotik");
     setPackageMappings([]);
-    setSetupStep(1);
     setSetupRouterState("blank");
+    setInstallationMode("connect-only");
+    setFullProvisioningConfirmed(false);
+    setCustomWanPort("");
     setFormOpen(true);
+    setConnectionStepOpen(false);
+    setEnrollmentRouter(null);
+    setDuplicateMatches([]);
     setMessage(null);
   }
 
@@ -3493,72 +3566,48 @@ function AdminRouters({ admin }: { admin: AdminIdentity }) {
     setEditing(router);
     setRouterVendor(router.vendor === "ruijie" ? "ruijie" : "mikrotik");
     setPackageMappings(router.hotspotSettings.packageMappings.map((mapping) => ({ ...mapping })));
-    setSetupStep(1);
     setSetupRouterState(router.setupProfile.routerState);
+    setInstallationMode(router.setupProfile.installationMode ?? "connect-only");
+    setFullProvisioningConfirmed(false);
+    setCustomWanPort("");
     setFormOpen(true);
+    setConnectionStepOpen(false);
+    setEnrollmentRouter(null);
+    setDuplicateMatches([]);
     setMessage(null);
   }
 
-  async function openEnrollment(router: AdminRouter) {
+  async function openConnectionStep(router: AdminRouter, generateCommand = true) {
+    setFormOpen(false);
     setEnrollmentRouter(router);
     setEnrollment(null);
-    setEnrollmentToken(null);
     setInstallationScript(null);
-    setInstallationDialogOpen(false);
+    setConnectionStepOpen(true);
     setInstallationCopied(false);
     setEnrollmentError(null);
+    setInstallationError(null);
+    setStatusPollingError(null);
+    setReportedRouterError("");
     setGatewayRegistration(null);
-    setGatewayPublicKey("");
+    setManagementStatus(null);
+    setManagementReadResult(null);
     setEnrollmentLoading(true);
-    try {
-      const [status, registration] = await Promise.all([
-        getAdminRouterEnrollment(router.id),
-        getAdminRouterGatewayRegistration(router.id),
-      ]);
-      setEnrollment(status);
-      setGatewayRegistration(registration);
-      if (registration) {
-        setGatewayRegistrations((current) => ({ ...current, [router.id]: registration }));
-      }
-    } catch (cause) {
-      setEnrollmentError(cause instanceof Error ? cause.message : "Unable to load router enrollment status.");
-    } finally {
-      setEnrollmentLoading(false);
-    }
+    if (generateCommand) await handleGenerateInstallationScript(false, router);
   }
 
   function closeEnrollment() {
+    setConnectionStepOpen(false);
     setEnrollmentRouter(null);
     setEnrollment(null);
-    setEnrollmentToken(null);
     setInstallationScript(null);
-    setInstallationDialogOpen(false);
     setInstallationCopied(false);
     setEnrollmentError(null);
+    setInstallationError(null);
+    setStatusPollingError(null);
+    setReportedRouterError("");
     setGatewayRegistration(null);
-    setGatewayPublicKey("");
-  }
-
-  async function handleCreateEnrollment() {
-    if (!enrollmentRouter) return;
-    setEnrollmentSaving(true);
-    setEnrollmentError(null);
-    setEnrollmentToken(null);
-    try {
-      const result = await createAdminRouterEnrollment(enrollmentRouter.id);
-      const { token, ...status } = result.enrollment;
-      setEnrollment(status);
-      setEnrollmentToken(token);
-      setRouters((current) => current.map((router) =>
-        router.id === enrollmentRouter.id
-          ? { ...router, registrationStatus: "pending" }
-          : router
-      ));
-    } catch (cause) {
-      setEnrollmentError(cause instanceof Error ? cause.message : "Unable to create router enrollment.");
-    } finally {
-      setEnrollmentSaving(false);
-    }
+    setManagementStatus(null);
+    setManagementReadResult(null);
   }
 
   async function handleGenerateInstallationScript(regenerate = false, routerOverride?: AdminRouter) {
@@ -3570,36 +3619,21 @@ function AdminRouters({ admin }: { admin: AdminIdentity }) {
     ) return;
     setInstallationSaving(true);
     setEnrollmentError(null);
+    setInstallationError(null);
     setInstallationCopied(false);
     try {
       const generated = await createAdminRouterInstallationScript(targetRouter.id);
       setInstallationScript(generated);
-      setInstallationDialogOpen(true);
-      const registered = routerOverride
-        ? routerOverride.registrationStatus === "registered"
-        : enrollment?.status === "registered";
       setEnrollmentRouter(targetRouter);
       setGatewayRegistration(gatewayRegistrations[targetRouter.id] ?? null);
-      setEnrollment((current) => current?.routerId === targetRouter.id
-        ? {
-            ...current,
-            status: registered ? "registered" : "pending",
-            expiresAt: generated.expiresAt,
-          }
-        : {
-            routerId: targetRouter.id,
-            status: registered ? "registered" : "pending",
-            createdAt: new Date().toISOString(),
-            expiresAt: generated.expiresAt,
-            registeredAt: targetRouter.registeredAt ?? null,
-          });
       setRouters((current) => current.map((router) =>
         router.id === targetRouter.id
-          ? { ...router, registrationStatus: registered ? "registered" : "pending" }
+          ? { ...router, registrationStatus: targetRouter.registrationStatus }
           : router
       ));
     } catch (cause) {
-      setEnrollmentError(cause instanceof Error ? cause.message : "Unable to generate the RouterOS installation script.");
+      const errorMessage = cause instanceof Error ? cause.message : "Unable to generate the RouterOS installation command.";
+      setEnrollmentError(errorMessage);
     } finally {
       setInstallationSaving(false);
     }
@@ -3615,85 +3649,71 @@ function AdminRouters({ admin }: { admin: AdminIdentity }) {
     }
   }
 
-  async function handleRevokeEnrollment() {
-    if (!enrollmentRouter || !window.confirm("Revoke this pending enrollment request? Its token will stop working.")) return;
-    setEnrollmentSaving(true);
-    setEnrollmentError(null);
-    setEnrollmentToken(null);
-    setInstallationScript(null);
-    setInstallationDialogOpen(false);
-    setInstallationCopied(false);
+  async function handleCheckNow() {
+    if (!enrollmentRouter) return;
+    setCheckingNow(true);
+    setManagementBusy(true);
+    setManagementReadResult(null);
     try {
-      const status = await revokeAdminRouterEnrollment(enrollmentRouter.id);
-      setEnrollment(status);
+      const result = await readAdminRouterManagement(enrollmentRouter.id, "overview");
+      setManagementReadResult(result);
       setRouters((current) => current.map((router) =>
         router.id === enrollmentRouter.id
-          ? { ...router, registrationStatus: "unregistered", registeredAt: null }
+          ? {
+              ...router,
+              managementApiStatus: result.status,
+              managementApiLastCheckedAt: result.lastCheckedAt ?? null,
+              managementApiLastSuccessAt: result.lastSuccessfulAt ?? router.managementApiLastSuccessAt ?? null,
+              managementApiErrorCode: result.errorCode ?? null,
+            }
           : router
       ));
+      await refreshOnboardingStatus(enrollmentRouter.id);
     } catch (cause) {
-      setEnrollmentError(cause instanceof Error ? cause.message : "Unable to revoke router enrollment.");
+      setStatusPollingError(cause instanceof Error ? cause.message : "Unable to test the RouterOS API.");
     } finally {
-      setEnrollmentSaving(false);
+      setCheckingNow(false);
+      setManagementBusy(false);
     }
   }
 
-  function updateGatewayRegistration(registration: AdminGatewayRegistration) {
-    setGatewayRegistration(registration);
-    setGatewayRegistrations((current) => ({ ...current, [registration.routerId]: registration }));
-  }
-
-  async function handleRegisterGateway() {
-    if (!enrollmentRouter || !gatewayPublicKey.trim()) return;
-    setGatewaySaving(true);
-    setEnrollmentError(null);
-    try {
-      const result = await registerAdminRouterGateway(enrollmentRouter.id, gatewayPublicKey.trim());
-      updateGatewayRegistration(result.registration);
-      setGatewayPublicKey("");
-    } catch (cause) {
-      setEnrollmentError(cause instanceof Error ? cause.message : "Unable to register this router with the gateway.");
-    } finally {
-      setGatewaySaving(false);
-    }
-  }
-
-  async function handleProvisionGateway() {
+  async function handleManagementRead() {
     if (!enrollmentRouter) return;
-    setGatewaySaving(true);
-    setEnrollmentError(null);
+    setManagementBusy(true);
+    setManagementReadResult(null);
     try {
-      const result = await provisionAdminRouterGateway(enrollmentRouter.id);
-      updateGatewayRegistration(result.registration);
+      const result = await readAdminRouterManagement(enrollmentRouter.id, managementOperation);
+      setManagementReadResult(result);
+      setRouters((current) => current.map((router) =>
+        router.id === enrollmentRouter.id
+          ? {
+              ...router,
+              managementApiStatus: result.status,
+              managementApiLastCheckedAt: result.lastCheckedAt ?? null,
+              managementApiLastSuccessAt: result.lastSuccessfulAt ?? router.managementApiLastSuccessAt ?? null,
+              managementApiErrorCode: result.errorCode ?? null,
+            }
+          : router
+      ));
+      await refreshOnboardingStatus(enrollmentRouter.id);
     } catch (cause) {
-      setEnrollmentError(cause instanceof Error ? cause.message : "Unable to queue gateway peer provisioning.");
+      setStatusPollingError(cause instanceof Error ? cause.message : "Unable to run the RouterOS read-only request.");
     } finally {
-      setGatewaySaving(false);
+      setManagementBusy(false);
     }
   }
-
-  async function handleRevokeGateway() {
-    if (!enrollmentRouter || !window.confirm("Revoke this router's WireGuard peer? XLINK will queue removal from the gateway.")) return;
-    setGatewaySaving(true);
-    setEnrollmentError(null);
-    try {
-      const result = await revokeAdminRouterGateway(enrollmentRouter.id);
-      updateGatewayRegistration(result.registration);
-    } catch (cause) {
-      setEnrollmentError(cause instanceof Error ? cause.message : "Unable to queue gateway peer revocation.");
-    } finally {
-      setGatewaySaving(false);
-    }
-  }
-
   async function handleSave(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const form = new FormData(event.currentTarget);
-    const submitter = event.nativeEvent instanceof SubmitEvent
-      ? event.nativeEvent.submitter
-      : null;
-    const generateCommandAfterSave = submitter instanceof HTMLButtonElement &&
-      submitter.value === "generate-installation-command";
+    const selectedWanPort = String(form.get("internetPortPreset") ?? "ether1");
+    const customPort = String(form.get("internetPortCustom") ?? "").trim();
+    const selectedInstallationMode = setupRouterState === "blank" &&
+      String(form.get("installationMode")) === "full-provisioning"
+      ? "full-provisioning"
+      : "connect-only";
+    const lanInterfaces = selectedInstallationMode === "full-provisioning"
+      ? String(form.get("lanInterfaces") ?? "").split(",").map((name) => name.trim()).filter(Boolean)
+      : [];
     const routerData: AdminRouterInput = {
       displayName: String(form.get("displayName") ?? "").trim(),
       location: String(form.get("location") ?? "").trim(),
@@ -3709,19 +3729,38 @@ function AdminRouters({ admin }: { admin: AdminIdentity }) {
       },
       setupProfile: {
         routerState: String(form.get("routerState")) === "working" ? "working" : "blank",
+        installationMode: selectedInstallationMode,
+        fullProvisioningConfirmed:
+          selectedInstallationMode === "full-provisioning" &&
+          form.get("fullProvisioningConfirmed") === "on",
         wifiVouchers: form.get("wifiVouchers") === "on",
-        pppoeLines: form.get("pppoeLines") === "on",
-        brandedPortal: form.get("brandedPortal") === "on",
-        blockHotspotSharing: form.get("blockHotspotSharing") === "on",
+        pppoeLines: selectedInstallationMode === "full-provisioning" ? false : form.get("pppoeLines") === "on",
+        brandedPortal: selectedInstallationMode === "full-provisioning" ? false : form.get("brandedPortal") === "on",
+        blockHotspotSharing: selectedInstallationMode === "full-provisioning" ? false : form.get("blockHotspotSharing") === "on",
         capacity: ["S", "M", "L", "XL"].includes(String(form.get("capacity")))
           ? String(form.get("capacity")) as "S" | "M" | "L" | "XL"
           : "S",
         loginPageAddress: String(form.get("loginPageAddress") ?? "").trim(),
-        officeNetwork: form.get("officeNetwork") === "on",
-        internetPort: String(form.get("internetPort") ?? "ether1"),
+        officeNetwork: selectedInstallationMode === "full-provisioning" ? false : form.get("officeNetwork") === "on",
+        internetPort: customPort || selectedWanPort,
+        lanInterfaces,
+        lanCidr: selectedInstallationMode === "full-provisioning"
+          ? String(form.get("lanCidr") ?? "").trim()
+          : editing?.setupProfile.lanCidr ?? "192.168.88.1/24",
       },
       enabled: form.get("enabled") === "on",
     };
+    const normalizedName = routerData.displayName.normalize("NFKC").toLowerCase();
+    const matches = routers.filter((router) =>
+      router.id !== editing?.id &&
+      router.displayName.normalize("NFKC").trim().toLowerCase() === normalizedName
+    );
+    if (matches.length > 0) {
+      setDuplicateMatches(matches);
+      setError("A router profile with this name already exists. Select the saved profile below to continue instead of creating another.");
+      return;
+    }
+    setDuplicateMatches([]);
     if (
       packageMappings.some((mapping) => !mapping.packageId || !mapping.profileName.trim()) ||
       new Set(packageMappings.map((mapping) => mapping.packageId)).size !== packageMappings.length
@@ -3735,29 +3774,53 @@ function AdminRouters({ admin }: { admin: AdminIdentity }) {
     setMessage(null);
     try {
       let gatewayRevocation: AdminGatewayRevocation | undefined;
-      let createdRouter: AdminRouter | null = null;
+      let savedRouter: AdminRouter;
       if (editing) {
-        gatewayRevocation = (await updateAdminRouter(editing.id, routerData)).gatewayRevocation;
+        const updated = await updateAdminRouter(editing.id, routerData);
+        gatewayRevocation = updated.gatewayRevocation;
+        savedRouter = updated.router;
       } else {
-        createdRouter = await createAdminRouter(routerData);
+        savedRouter = await createAdminRouter(routerData);
       }
+      const wasEditing = Boolean(editing);
       setMessage(
         gatewayRevocation?.status === "pending"
-          ? `${editing ? "Router profile updated." : "Router profile created."} Gateway peer revocation is pending; the peer may remain authorized until the gateway agent removes it.`
-          : editing
+          ? `${wasEditing ? "Router profile updated." : "Router profile created."} Gateway peer revocation is pending; the peer may remain authorized until the gateway agent removes it.`
+          : wasEditing
             ? "Router profile updated."
             : "Router profile created.",
       );
       setEditing(null);
       setFormOpen(false);
-      setSetupStep(1);
+      setConnectionStepOpen(false);
       await loadRouters();
-      if (generateCommandAfterSave && createdRouter) {
-        await openEnrollment(createdRouter);
-        await handleGenerateInstallationScript(false, createdRouter);
+      if (savedRouter.vendor === "mikrotik" && savedRouter.enabled) {
+        await openConnectionStep(savedRouter);
       }
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Unable to save router profile.");
+      const errorMessage = cause instanceof Error ? cause.message : "Unable to save router profile.";
+      if (errorMessage.startsWith("A router profile with this name already exists.")) {
+        try {
+          const latestRouters = await getAdminRouters();
+          const normalizedName = routerData.displayName.normalize("NFKC").trim().toLowerCase();
+          const matches = latestRouters.filter((router) =>
+            router.id !== editing?.id &&
+            router.displayName.normalize("NFKC").trim().toLowerCase() === normalizedName
+          );
+          setRouters(latestRouters);
+          setDuplicateMatches(matches);
+          setError(matches.length > 0
+            ? "Another request saved this router name first. Choose the saved profile below to continue."
+            : "This router name was claimed by another request. No duplicate was created; choose another name or refresh saved profiles.");
+        } catch (refreshCause) {
+          const refreshMessage = refreshCause instanceof Error
+            ? refreshCause.message
+            : "Unable to reload router profiles.";
+          setError(`${errorMessage} Could not refresh saved profiles: ${refreshMessage}`);
+        }
+      } else {
+        setError(errorMessage);
+      }
     } finally {
       setSaving(false);
     }
@@ -3780,10 +3843,17 @@ function AdminRouters({ admin }: { admin: AdminIdentity }) {
     }
   }
 
+  const onboardingStatus = getRouterOnboardingSteps({
+    enrollmentStatus: enrollment?.status,
+    gatewayStatus: gatewayRegistration?.status,
+    managementStatus: managementStatus?.remoteManagement.manageable ? "online" : "offline",
+    installationError,
+  });
+
   return (
     <div className="admin-routers-page">
       <div className="admin-page-heading">
-        <div><h2>Router profiles</h2><p>Save MikroTik and Ruijie connection and hotspot settings.</p></div>
+        <div><h2>Router profiles</h2><p>Plan MikroTik onboarding, then choose the safe connect-only path or a separately confirmed DHCP-based baseline for a blank router.</p></div>
         {canManage && <button type="button" className="admin-primary-button" onClick={openCreateForm}><Plus size={17} /> Add router</button>}
       </div>
       <section className="admin-integration-note" role="status">
@@ -3796,303 +3866,361 @@ function AdminRouters({ admin }: { admin: AdminIdentity }) {
         <Network size={20} />
         <p><strong>Gateway {gatewayReadiness.status}.</strong> {gatewayReadiness.reason} Installation commands are available for enabled MikroTik profiles when the gateway is ready. The downloaded configuration checks RouterOS 7.x and WireGuard support before making router changes.</p>
       </section>
-      {enrollmentRouter && (
-        <section className="admin-panel router-enrollment-panel" aria-label={`Enrollment for ${enrollmentRouter.displayName}`}>
-          <div className="admin-panel-heading">
-            <h2>Router enrollment · {enrollmentRouter.displayName}</h2>
-            <button type="button" className="admin-secondary-button" onClick={closeEnrollment}>Close</button>
+      {connectionStepOpen && enrollmentRouter && (
+        <section className="admin-panel router-onboarding-panel" aria-label={`Connect ${enrollmentRouter.displayName}`}>
+          <div className="router-onboarding-heading">
+            <div>
+              <p className="router-onboarding-eyebrow">STEP 2 OF 2</p>
+              <h2>Connect your router</h2>
+              <p>{enrollmentRouter.displayName} · {enrollmentRouter.location || "Location not set"}</p>
+            </div>
+            <div className="router-wizard-actions">
+              <button type="button" className="admin-secondary-button" onClick={() => openEditForm(enrollmentRouter)}>Edit plan</button>
+              <button type="button" className="admin-secondary-button" onClick={closeEnrollment}>Close</button>
+            </div>
           </div>
+
           {enrollmentError && <p className="admin-feedback admin-feedback--error" role="alert">{enrollmentError}</p>}
-          {enrollmentLoading ? (
-            <p className="admin-table-empty" role="status">Loading enrollment status…</p>
-          ) : enrollment && (
-            <>
-              <p><strong>Registration:</strong> {
-                enrollment.status === "registered" ? "Registered" :
-                  enrollment.status === "pending" ? "Enrollment pending" :
-                    enrollment.status === "expired" ? "Enrollment expired" : "Not enrolled"
-              }</p>
-              <p><strong>WireGuard status:</strong> {gatewayRegistration?.status === "connected" ? "Connected — verified by a recent WireGuard handshake." : gatewayRegistration?.status === "revoked" ? "Revoked." : "Not verified."}</p>
-              {gatewayRegistration && (
-                <section className="admin-integration-note" aria-label="WireGuard peer status">
-                  <div>
-                    <p><strong>Peer provisioning:</strong> {gatewayRegistration.provisioningStatus.replace(/_/g, " ")}</p>
-                    <p><strong>Tunnel IP:</strong> <code>{gatewayRegistration.tunnelAddress}</code></p>
-                    <p><strong>Public key fingerprint:</strong> <code>{gatewayRegistration.publicKeyFingerprint ?? "Unavailable"}</code></p>
-                    <p><strong>Allowed IPs:</strong> {gatewayRegistration.allowedIps.length ? gatewayRegistration.allowedIps.join(", ") : "No verified peer route"}</p>
-                    <p><strong>Last handshake:</strong> {gatewayRegistration.lastHandshakeAt ? new Date(gatewayRegistration.lastHandshakeAt).toLocaleString() : "None verified"}</p>
-                    <p><strong>Last agent heartbeat:</strong> {gatewayRegistration.lastAgentHeartbeatAt ? new Date(gatewayRegistration.lastAgentHeartbeatAt).toLocaleString() : "None received"}</p>
-                    {gatewayRegistration.statusReason && <p><strong>Status detail:</strong> {gatewayRegistration.statusReason.replace(/_/g, " ")}</p>}
-                  </div>
-                </section>
-              )}
-              {canManage && enrollment.status === "registered" && (
-                <section className="admin-panel" aria-label="WireGuard peer controls">
-                  {!gatewayRegistration || gatewayRegistration.provisioningStatus === "revoked" ? (
-                    <>
-                      <label>Router-generated WireGuard public key
-                        <input
-                          value={gatewayPublicKey}
-                          onChange={(event) => setGatewayPublicKey(event.target.value)}
-                          maxLength={44}
-                          autoComplete="off"
-                          spellCheck={false}
-                          placeholder="Paste the router public key (never a private key)"
-                        />
-                      </label>
-                      <p>Generate the key pair on the router. XLINK accepts only the public key; the private key must remain on the router.</p>
-                      <button
-                        type="button"
-                        className="admin-primary-button"
-                        disabled={gatewaySaving || !gatewayPublicKey.trim()}
-                        onClick={() => void handleRegisterGateway()}
-                      >{gatewaySaving ? "Registering…" : "Register WireGuard peer"}</button>
-                    </>
-                  ) : (
-                    <div className="router-wizard-actions">
-                      {gatewayRegistration.active &&
-                        !["queued", "provisioning", "provisioned", "revocation_pending"].includes(gatewayRegistration.provisioningStatus) && (
-                          <button
-                            type="button"
-                            className="admin-primary-button"
-                            disabled={gatewaySaving}
-                            onClick={() => void handleProvisionGateway()}
-                          >{gatewaySaving ? "Queueing…" : gatewayRegistration.provisioningStatus === "failed" ? "Retry peer provisioning" : "Provision peer"}</button>
-                        )}
-                      {(gatewayRegistration.active || gatewayRegistration.provisioningStatus === "revocation_failed") &&
-                        gatewayRegistration.provisioningStatus !== "revocation_pending" && (
-                        <button
-                          type="button"
-                          className="admin-secondary-button"
-                          disabled={gatewaySaving}
-                          onClick={() => void handleRevokeGateway()}
-                        >{gatewaySaving ? "Queueing…" : gatewayRegistration.provisioningStatus === "revocation_failed" ? "Retry peer revocation" : "Revoke Registration"}</button>
-                      )}
-                    </div>
-                  )}
-                  {gatewayReadiness.status !== "available" && (
-                    <p role="status">Jobs may remain queued until the authenticated gateway agent is online.</p>
-                  )}
-                </section>
-              )}
-              {enrollment.status === "pending" && (
-                <p><strong>Token expires:</strong> {enrollment.expiresAt ? new Date(enrollment.expiresAt).toLocaleString() : "Expiry unavailable"}</p>
-              )}
-              {enrollmentToken && (
-                <div className="router-enrollment-token" role="status">
-                  <strong>Enrollment token · shown only once</strong>
-                  <code>{enrollmentToken}</code>
-                  <small>It is held only in this page's memory and is not saved in browser storage.</small>
-                </div>
-              )}
-              <div className="router-install-command">
-                <strong>One-command MikroTik installation</strong>
-                <p>Generate one command for WinBox Terminal. It checks the existing internet route, downloads this router's personalized configuration over verified HTTPS, and installs only XLINK-owned WireGuard resources. It does not replace or reset the existing configuration.</p>
-                <p><strong>Router:</strong> {enrollmentRouter.displayName} · <strong>Location:</strong> {enrollmentRouter.location || "Not specified"}</p>
-                <p><strong>Router management connector:</strong> {connectionStatuses[enrollmentRouter.id] === "online" ? "Online." : connectionStatuses[enrollmentRouter.id] === "offline" ? "Offline." : "Not verified."} This is separate from WireGuard status.</p>
-                {canManage && (
-                  <button
-                    type="button"
-                    className="admin-primary-button"
-                    disabled={
-                      installationSaving ||
-                      !enrollmentRouter.enabled ||
-                      enrollmentRouter.vendor !== "mikrotik" ||
-                      (enrollment.status === "registered" && gatewayRegistration?.active === false) ||
-                      gatewayReadiness.status !== "available"
-                    }
-                    onClick={() => void handleGenerateInstallationScript(
-                      enrollment.status === "pending" || enrollment.status === "registered",
-                    )}
-                  >
-                    {installationSaving
-                      ? "Generating…"
-                      : installationScript || enrollment.status === "pending"
-                        ? "Generate / Regenerate Installation Command"
-                        : "Generate Installation Command"}
-                  </button>
-                )}
-                {gatewayReadiness.status !== "available" && <small>{gatewayReadiness.reason}</small>}
-                {enrollment.status === "registered" && gatewayRegistration?.active === false && <small>This WireGuard registration is revoked. Re-enrollment requires a new router key; the previous installation authorization cannot restore it.</small>}
+          {statusPollingError && <p className="admin-feedback admin-feedback--error" role="alert">{statusPollingError}</p>}
+
+          <section className="router-onboarding-status" aria-label="Router connection status">
+            <div className="router-onboarding-status-heading">
+              <div>
+                <h3>Connection status</h3>
+                <p>Enrollment, WireGuard handshake, and management connectivity are checked independently.</p>
               </div>
-              {canManage && enrollment.status !== "registered" && (
-                <div className="router-wizard-actions">
-                  {enrollment.status === "pending" && (
-                    <button type="button" className="admin-secondary-button" disabled={enrollmentSaving} onClick={() => void handleRevokeEnrollment()}>
-                      {enrollmentSaving ? "Revoking…" : "Revoke request"}
-                    </button>
-                  )}
-                  {enrollment.status !== "pending" && (
-                    <button type="button" className="admin-primary-button" disabled={enrollmentSaving} onClick={() => void handleCreateEnrollment()}>
-                      {enrollmentSaving ? "Creating…" : "Create enrollment request"}
-                    </button>
-                  )}
-                </div>
+              <button type="button" className="admin-secondary-button" disabled={checkingNow} onClick={() => void handleCheckNow()}>
+                {checkingNow ? "Checking…" : "Check now"}
+              </button>
+            </div>
+            {enrollmentLoading && !enrollment ? (
+              <p className="admin-table-empty" role="status">Checking router status…</p>
+            ) : (
+              <ol className="router-onboarding-status-list">
+                {onboardingStatus.steps.map((step) => (
+                  <li key={step.id} className={`router-onboarding-step router-onboarding-step--${step.state}`}>
+                    <span className="router-onboarding-step-marker" aria-hidden="true">
+                      {step.state === "complete" ? <Check size={15} /> : null}
+                    </span>
+                    <span>{step.label}</span>
+                    <strong>{step.state === "complete" ? "Verified" : step.state === "active" ? "Waiting" : "Not verified"}</strong>
+                  </li>
+                ))}
+              </ol>
+            )}
+            <dl className="router-onboarding-status-details">
+              <div><dt>Gateway</dt><dd>{managementStatus?.gateway.status === "available" ? "Available" : "Unavailable"}</dd></div>
+              <div><dt>Enrollment</dt><dd>{enrollment?.status === "registered" ? "Received" : enrollment?.status === "pending" ? "Pending" : enrollment?.status === "expired" ? "Expired" : "Waiting for router"}</dd></div>
+              <div><dt>WireGuard handshake</dt><dd>{gatewayRegistration?.status === "connected" ? `Established${gatewayRegistration.lastHandshakeAt ? ` · ${new Date(gatewayRegistration.lastHandshakeAt).toLocaleString()}` : ""}` : gatewayRegistration?.provisioningStatus === "failed" ? "Peer provisioning failed" : "Not established"}</dd></div>
+              <div><dt>RouterOS API</dt><dd>{managementStatus?.routerApi.status.replace(/_/g, " ") ?? "Not checked"}</dd></div>
+              <div><dt>Router remotely manageable</dt><dd>{managementStatus?.remoteManagement.manageable ? "Verified read-only access" : "Not verified"}</dd></div>
+              <div><dt>Last successful API check</dt><dd>{managementStatus?.routerApi.lastSuccessfulAt ? new Date(managementStatus.routerApi.lastSuccessfulAt).toLocaleString() : "Never"}</dd></div>
+            </dl>
+            {gatewayRegistration?.statusReason && <p className="router-installation-warning">Gateway detail: {gatewayRegistration.statusReason.replace(/_/g, " ")}</p>}
+            {managementStatus?.routerApi.errorCode && <p className="router-installation-warning">RouterOS API detail: {managementStatus.routerApi.errorCode.replace(/_/g, " ")}</p>}
+          </section>
+
+          <section className="router-install-command router-management-panel" aria-label="Read-only router management">
+            <div>
+              <strong>Read-only RouterOS management</strong>
+              <p>API access uses the enrolled router’s assigned WireGuard address and verified HTTPS only. Credentials are provisioned server-side and are never returned to this page.</p>
+              {managementStatus?.remoteManagement.enabled === false && (
+                <p className="router-preservation-note">Gateway-mediated management is disabled by server configuration. An operator must enable it after lab validation.</p>
               )}
-            </>
-          )}
-        </section>
-      )}
-      {installationDialogOpen && installationScript && enrollmentRouter && (
-        <div
-          className="admin-modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="router-installation-title"
-          onClick={() => setInstallationDialogOpen(false)}
-        >
-          <section className="admin-modal router-installation-dialog" onClick={(event) => event.stopPropagation()}>
-            <div className="admin-modal-heading">
-              <h3 id="router-installation-title">Install {enrollmentRouter.displayName}</h3>
+              {managementStatus?.remoteManagement.enabled && !managementStatus.remoteManagement.credentialsConfigured && (
+                <p className="router-preservation-note">Credentials are not configured. An authorized operator must provision a read-only RouterOS account and trusted CA using the server-side credential command.</p>
+              )}
+            </div>
+            <div className="router-management-controls">
+              <label>
+                Read-only operation
+                <select
+                  value={managementOperation}
+                  onChange={(event) => setManagementOperation(event.target.value as AdminRouterManagementOperation)}
+                >
+                  <option value="overview">Identity, system resources and interfaces</option>
+                  <option value="interfaces">Interface status</option>
+                  <option value="active_hotspot_users">Active HotSpot users</option>
+                  <option value="active_pppoe_sessions">Active PPPoE sessions</option>
+                  <option value="uptime">Router uptime</option>
+                </select>
+              </label>
               <button
                 type="button"
-                className="admin-modal-close"
-                aria-label="Close installation dialog"
-                onClick={() => setInstallationDialogOpen(false)}
-              ><X size={18} /></button>
-            </div>
-            <dl className="router-installation-details">
-              <div><dt>Router</dt><dd>{enrollmentRouter.displayName}</dd></div>
-              <div><dt>Location</dt><dd>{enrollmentRouter.location || "Not specified"}</dd></div>
-              <div><dt>RouterOS</dt><dd>{enrollmentRouter.firmwareVersion}</dd></div>
-              <div><dt>Profile</dt><dd>{enrollmentRouter.enabled ? "Enabled" : "Disabled"}</dd></div>
-              <div><dt>Installation authorization expires</dt><dd>{new Date(installationScript.expiresAt).toLocaleString()}</dd></div>
-              <div><dt>Installation status</dt><dd>{enrollment?.status === "registered" ? "Enrollment completed" : "Waiting for router enrollment"}</dd></div>
-              <div><dt>WireGuard connection</dt><dd>{gatewayRegistration?.status === "connected" ? "Handshake verified" : gatewayRegistration?.provisioningStatus === "queued" || gatewayRegistration?.provisioningStatus === "provisioning" ? "Peer provisioning" : "Not verified"}</dd></div>
-              <div><dt>Last handshake</dt><dd>{gatewayRegistration?.lastHandshakeAt ? new Date(gatewayRegistration.lastHandshakeAt).toLocaleString() : "None verified"}</dd></div>
-              <div><dt>Router management connector</dt><dd>{connectionStatuses[enrollmentRouter.id] === "online" ? "Online" : connectionStatuses[enrollmentRouter.id] === "offline" ? "Offline" : "Not verified"}</dd></div>
-            </dl>
-            <ol className="router-installation-instructions">
-              <li>Connect to this router through a trusted local management connection and confirm its clock is correct.</li>
-              <li>Open WinBox Terminal, paste the single command below, and press Enter before the authorization expires.</li>
-              <li>The command waits up to 30 seconds for an active default route, downloads and imports the personalized XLINK configuration, and reports any failure.</li>
-              <li>Return here to see enrollment, a gateway-verified WireGuard handshake, and router management connectivity separately.</li>
-            </ol>
-            <label className="router-installation-script-label" htmlFor="router-installation-script">Complete installation command</label>
-            <textarea id="router-installation-script" className="router-installation-script" value={installationScript.script} readOnly spellCheck={false} aria-label="Complete RouterOS installation command" />
-            <div className="router-wizard-actions">
-              <button type="button" className="admin-primary-button" onClick={() => void handleCopyInstallationScript()}>
-                {installationCopied ? <Check size={16} /> : <Copy size={16} />}
-                {installationCopied ? "Copied" : "Copy Command"}
-              </button>
-              <button type="button" className="admin-secondary-button" disabled={installationSaving} onClick={() => void handleGenerateInstallationScript(true)}>
-                {installationSaving ? "Regenerating…" : "Regenerate Command"}
+                className="admin-primary-button"
+                disabled={!canManage || managementBusy || !managementStatus?.remoteManagement.enabled || !managementStatus.remoteManagement.credentialsConfigured}
+                onClick={() => void handleManagementRead()}
+              >
+                {managementBusy ? "Checking…" : "Run read-only request"}
               </button>
             </div>
-            <p className="router-installation-warning">This command contains short-lived authorization for this router only. Share it only with the intended router operator. Regenerating invalidates the previous command.</p>
+            {managementReadResult && (
+              <div className={managementReadResult.status === "reachable" ? "admin-feedback" : "admin-feedback admin-feedback--error"} role={managementReadResult.status === "reachable" ? "status" : "alert"}>
+                <p>{managementReadResult.message}</p>
+                {managementReadResult.result && (
+                  <pre className="router-management-result">{JSON.stringify(managementReadResult.result, null, 2)}</pre>
+                )}
+              </div>
+            )}
           </section>
-        </div>
+
+          {installationError && (
+            <section className="router-installation-failure" role="alert">
+              <h3>Installation failed</h3>
+              <p>{installationError}</p>
+              <p>Check that the router has a working HTTPS connection and an active default route. Generate a fresh command before retrying; a failed import keeps its temporary file for inspection, and a fresh command uses a new file name. Retries affect only XLINK-owned resources and do not reset or replace the router configuration.</p>
+              <button type="button" className="admin-secondary-button" disabled={installationSaving} onClick={() => void handleGenerateInstallationScript()}>
+                {installationSaving ? "Retrying…" : "Retry command generation"}
+              </button>
+            </section>
+          )}
+
+          <section className="router-install-command">
+            <div>
+              <strong>One-command RouterOS installation</strong>
+              <p>Save the command, open WinBox → New Terminal, paste it, and press Enter. The bootstrap checks HTTPS, downloads this router’s personalized configuration, and imports it.</p>
+              <p><strong>Command validity:</strong> {installationScript ? `Until ${new Date(installationScript.expiresAt).toLocaleString()}` : "Not generated yet."}</p>
+            </div>
+            {enrollmentRouter.setupProfile.routerState === "working" ? (
+              <p className="router-preservation-note">Connect-only installation: XLINK preserves existing WAN, LAN, DHCP, bridge, routes, HotSpot, PPPoE, firewall, NAT, RADIUS, SNMP, and WireGuard settings. Only XLINK-owned resources are added.</p>
+            ) : enrollmentRouter.setupProfile.installationMode === "full-provisioning" ? (
+              <p className="router-preservation-note router-provisioning-warning">Full provisioning was explicitly selected. It requires an active default route over the selected, already configured DHCP WAN; the command never changes WAN settings. It adds only marked LAN/DHCP/DNS/firewall/NAT resources, with optional basic HotSpot. Conflicts abort, and configuration is never reset or deleted. Voucher users and branded portal files are not created.</p>
+            ) : (
+              <p className="router-preservation-note">Connect-only mode requires the blank router to already have a working active default route. It installs XLINK WireGuard connectivity only and leaves WAN, LAN, DHCP, HotSpot, PPPoE, firewall, and NAT settings unchanged.</p>
+            )}
+            <ol className="router-installation-instructions">
+              <li>Connect to the router in WinBox and open <strong>New Terminal</strong>.</li>
+              <li>Paste the complete command below and press Enter before it expires.</li>
+              <li>Wait for the RouterOS success or failure message, then return here to check each connection state.</li>
+            </ol>
+            {installationScript ? (
+              <>
+                <label className="router-installation-script-label" htmlFor="router-installation-script">Complete installation command</label>
+                <textarea id="router-installation-script" className="router-installation-script" value={installationScript.script} readOnly spellCheck={false} aria-label="Complete RouterOS installation command" />
+                <div className="router-wizard-actions">
+                  <button type="button" className="admin-primary-button" onClick={() => void handleCopyInstallationScript()}>
+                    {installationCopied ? <Check size={16} /> : <Copy size={16} />}
+                    {installationCopied ? "Copied" : "Copy Command"}
+                  </button>
+                  <button type="button" className="admin-secondary-button" disabled={installationSaving} onClick={() => void handleGenerateInstallationScript(true)}>
+                    {installationSaving ? "Regenerating…" : "Regenerate Command"}
+                  </button>
+                </div>
+                <p className="router-installation-warning">The command contains short-lived authorization bound to this router. No enrollment token or private key is displayed. Regenerating invalidates the previous command.</p>
+              </>
+            ) : (
+              <button
+                type="button"
+                className="admin-primary-button"
+                disabled={installationSaving || !enrollmentRouter.enabled || enrollmentRouter.vendor !== "mikrotik"}
+                onClick={() => void handleGenerateInstallationScript()}
+              >{installationSaving ? "Generating…" : "Generate installation command"}</button>
+            )}
+            {gatewayReadiness.status !== "available" && <p className="admin-feedback admin-feedback--error" role="status">{gatewayReadiness.reason}</p>}
+          </section>
+
+          <details className="router-installation-help">
+            <summary>RouterOS showed an installation error</summary>
+            <p>XLINK cannot read WinBox Terminal output or verify that full LAN services completed. Enter the message here to mark the failure in this browser session and see retry guidance. This does not send the terminal text to XLINK.</p>
+            <label>RouterOS error message (optional)<textarea value={reportedRouterError} onChange={(event) => setReportedRouterError(event.target.value)} maxLength={500} /></label>
+            <button type="button" className="admin-secondary-button" onClick={() => setInstallationError(reportedRouterError.trim() || "RouterOS reported an installation error.")}>Show safe retry instructions</button>
+          </details>
+        </section>
       )}
       {formOpen && (
         <form className="admin-panel admin-package-form" onSubmit={handleSave}>
-          <div className="admin-panel-heading"><h2>{editing ? "Router setup" : "Add a router"} · Step {setupStep} of 2</h2></div>
-          <div className="router-setup-step" hidden={setupStep !== 1}>
-              <fieldset className="router-setup-fieldset">
-                <legend>1. Which router is this?</legend>
-                <label className="router-choice">
-                  <input type="radio" name="routerState" value="blank" checked={setupRouterState === "blank"} onChange={() => setSetupRouterState("blank")} />
-                  <span><strong>Blank router</strong><small>Straight from the box or reset. Setup options can include ports, addresses, hotspot, and PPPoE.</small></span>
-                </label>
-                <label className="router-choice">
-                  <input type="radio" name="routerState" value="working" checked={setupRouterState === "working"} onChange={() => setSetupRouterState("working")} />
-                  <span><strong>Router already working</strong><small>Preserve its existing setup. Live login integration requires a compatible router connector.</small></span>
-                </label>
-              </fieldset>
-              <fieldset className="router-setup-fieldset">
-                <legend>2. What should it offer?</legend>
-                <label className="router-choice"><input type="checkbox" name="wifiVouchers" defaultChecked={editing?.setupProfile.wifiVouchers ?? true} /><span><strong>Wi-Fi with vouchers</strong><small>Intended hotspot network: 192.168.90.0/24.</small></span></label>
-                <label className="router-choice"><input type="checkbox" name="pppoeLines" defaultChecked={editing?.setupProfile.pppoeLines ?? false} /><span><strong>PPPoE lines</strong><small>Intended customer network: 192.168.91.0/24.</small></span></label>
-                <label className="router-choice"><input type="checkbox" name="brandedPortal" defaultChecked={editing?.setupProfile.brandedPortal ?? true} /><span><strong>Your Xlink login page</strong><small>Branding, packages, vouchers, and payment options belong in the future portal settings.</small></span></label>
-                <label className={`router-choice${setupRouterState === "working" ? " router-choice--disabled" : ""}`}>
-                  <input type="checkbox" name="blockHotspotSharing" defaultChecked={editing?.setupProfile.blockHotspotSharing ?? false} disabled={setupRouterState === "working"} />
-                  <span><strong>Stop hotspot sharing</strong><small>Blank routers only. Prevent one paid device from sharing the connection.</small></span>
-                </label>
-              </fieldset>
-              <fieldset className="router-setup-fieldset">
-                <legend>3. How busy will it get?</legend>
-                <label>Peak connected devices<select name="capacity" defaultValue={editing?.setupProfile.capacity ?? "S"}>
-                  <option value="S">S · Small · Up to 200</option>
-                  <option value="M">M · Medium · 200–500</option>
-                  <option value="L">L · Large · 500–1,000</option>
-                  <option value="XL">XL · Campus · More than 1,000</option>
-                </select></label>
-              </fieldset>
-              <button className="admin-primary-button" type="button" onClick={() => setSetupStep(2)}>Continue to addresses <ArrowRight size={16} /></button>
-          </div>
-          <div className="router-setup-step" hidden={setupStep !== 2}>
-              <p className="router-setup-step-label">Step 2 of 2 · Set up router details</p>
-              <div className="admin-package-form-grid">
-                <label>Router name<input name="displayName" defaultValue={editing?.displayName ?? ""} required maxLength={100} /></label>
-                <label>Location / site<input name="location" defaultValue={editing?.location ?? ""} maxLength={120} placeholder="e.g. North Campus" /></label>
-                <label>Vendor<select name="vendor" value={routerVendor} onChange={(event) => setRouterVendor(event.target.value === "ruijie" ? "ruijie" : "mikrotik")}><option value="mikrotik">MikroTik</option><option value="ruijie">Ruijie</option></select></label>
-                <label>Management mode<select name="managementMode" defaultValue={editing?.managementMode ?? "private-network"}><option value="private-network">Private network</option><option value="cloud">Cloud-managed</option></select></label>
-                <label>Management host or URL<input name="managementAddress" type="text" defaultValue={editing?.managementAddress ?? ""} placeholder="192.168.88.1 or https://cloud.example" required maxLength={255} autoComplete="off" /></label>
-                <label>Device model<input name="deviceModel" defaultValue={editing?.deviceModel ?? ""} maxLength={100} /></label>
-                {routerVendor === "mikrotik" ? (
-                  <label>Saved RouterOS version (reference only)<input name="firmwareVersion" defaultValue={editing?.firmwareVersion ?? ""} maxLength={80} placeholder="Optional; detected by installer" /><small>Installer compatibility is determined on-device at runtime, not from this saved value.</small></label>
-                ) : (
-                  <label>Firmware version<input name="firmwareVersion" defaultValue={editing?.firmwareVersion ?? ""} maxLength={80} /></label>
-                )}
-                <label>Login page address (optional)<input name="loginPageAddress" defaultValue={editing?.setupProfile.loginPageAddress ?? ""} placeholder="login.example.com" maxLength={253} /></label>
-                <label>Internet port<select name="internetPort" defaultValue={editing?.setupProfile.internetPort ?? "ether1"}>{Array.from({ length: 16 }, (_value, index) => <option key={index + 1} value={`ether${index + 1}`}>ether{index + 1}</option>)}</select></label>
-                <label className={`admin-toggle-field${setupRouterState === "working" ? " router-choice--disabled" : ""}`}><input name="officeNetwork" type="checkbox" defaultChecked={editing?.setupProfile.officeNetwork ?? false} disabled={setupRouterState === "working"} /> Private office network on the last port (blank routers, 2+ ports only)</label>
-                <label>Hotspot SSID<input name="ssid" defaultValue={editing?.hotspotSettings.ssid ?? ""} maxLength={32} /></label>
-                <label>Hotspot / portal profile<input name="portalProfile" defaultValue={editing?.hotspotSettings.portalProfile ?? ""} maxLength={80} /></label>
-                <label className="admin-toggle-field"><input name="enabled" type="checkbox" defaultChecked={editing?.enabled ?? true} /> Profile enabled</label>
-              </div>
-              <section className="admin-integration-note router-command-notice" role="status">
-                <Network size={20} />
-                <p>Save an enabled MikroTik profile first, or choose Save and Generate Installation Command. Runtime checks on the router decide whether its RouterOS version and WireGuard features are compatible.</p>
-              </section>
-              <div className="router-setup-summary">
-                <p><strong>Intended Wi-Fi subnet:</strong> 192.168.90.0/24</p>
-                <p><strong>Intended PPPoE subnet:</strong> 192.168.91.0/24</p>
-                <p><strong>Internet port:</strong> selected above</p>
-              </div>
-              <div className="router-wizard-actions">
-                <button className="admin-secondary-button" type="button" onClick={() => setSetupStep(1)}>Back</button>
-                <button className="admin-primary-button" type="submit" disabled={saving}>{saving ? "Saving…" : "Save setup profile"}</button>
-                {!editing && routerVendor === "mikrotik" && (
-                  <button
-                    className="admin-primary-button"
-                    type="submit"
-                    name="submitAction"
-                    value="generate-installation-command"
-                    disabled={saving || gatewayReadiness.status !== "available"}
-                    title={gatewayReadiness.status !== "available" ? gatewayReadiness.reason : undefined}
-                  >{saving ? "Saving…" : "Save and Generate Installation Command"}</button>
-                )}
-              </div>
-          </div>
-          <div className="router-package-mappings" hidden={setupStep !== 2}>
-            <div className="admin-panel-heading">
-              <h3>Package profile mappings</h3>
-              <button
-                type="button"
-                className="admin-secondary-button"
-                onClick={() => setPackageMappings((current) => [...current, { packageId: "", profileName: "" }])}
-              ><Plus size={16} /> Add mapping</button>
+          <div className="router-onboarding-heading">
+            <div>
+              <p className="router-onboarding-eyebrow">STEP 1 OF 2</p>
+              <h2>{editing ? "Plan router setup" : "Plan your router"}</h2>
+              <p>Save the router profile once, then use its personalized command to connect or apply the separately selected blank-router baseline.</p>
             </div>
-            {packageMappings.map((mapping, index) => (
-              <div className="router-mapping-row" key={`${mapping.packageId}-${index}`}>
-                <label>Hotspot package<select
-                  value={mapping.packageId}
-                  onChange={(event) => setPackageMappings((current) => current.map((item, itemIndex) => itemIndex === index ? { ...item, packageId: event.target.value } : item))}
+          </div>
+          <div className="router-plan-grid">
+            <label>Router name<input name="displayName" defaultValue={editing?.displayName ?? ""} required maxLength={100} autoComplete="off" /></label>
+            <label>Location name<input name="location" defaultValue={editing?.location ?? ""} maxLength={120} placeholder="e.g. North Campus" /></label>
+          </div>
+          <fieldset className="router-setup-fieldset">
+            <legend>Router type</legend>
+            <label className="router-choice">
+              <input type="radio" name="routerState" value="blank" checked={setupRouterState === "blank"} onChange={() => { setSetupRouterState("blank"); setFullProvisioningConfirmed(false); }} />
+              <span><strong>Blank router</strong><small>Choose connect-only, or explicitly opt into the supported DHCP-based full-provisioning baseline below.</small></span>
+            </label>
+            <label className="router-choice">
+              <input type="radio" name="routerState" value="working" checked={setupRouterState === "working"} onChange={() => { setSetupRouterState("working"); setInstallationMode("connect-only"); setFullProvisioningConfirmed(false); }} />
+              <span><strong>Router already working</strong><small>XLINK adds only its own resources and leaves the existing network configuration in place.</small></span>
+            </label>
+          </fieldset>
+          {setupRouterState === "blank" && (
+            <fieldset className="router-setup-fieldset">
+              <legend>Installation mode</legend>
+              <label className="router-choice">
+                <input type="radio" name="installationMode" value="connect-only" checked={installationMode === "connect-only"} onChange={() => { setInstallationMode("connect-only"); setFullProvisioningConfirmed(false); }} />
+                <span><strong>Connect only (recommended)</strong><small>Requires an existing active default route. XLINK does not change WAN, LAN, DHCP, firewall, NAT, HotSpot, or PPPoE configuration.</small></span>
+              </label>
+              <label className="router-choice">
+                <input type="radio" name="installationMode" value="full-provisioning" checked={installationMode === "full-provisioning"} onChange={() => { setInstallationMode("full-provisioning"); setFullProvisioningConfirmed(false); }} />
+                <span><strong>Full blank-router baseline</strong><small>Requires an active route over an already configured DHCP WAN; adds a selected LAN bridge with DHCP, DNS, firewall and NAT. Conflicts cause a safe abort; nothing is reset or removed.</small></span>
+              </label>
+            </fieldset>
+          )}
+          {setupRouterState === "working" ? (
+            <section className="router-preservation-note" role="note">
+              Existing WAN, LAN, DHCP, bridges, routes, HotSpot, PPPoE, firewall, NAT, RADIUS, SNMP, and WireGuard configuration will not be reset or replaced.
+            </section>
+          ) : installationMode === "connect-only" ? (
+            <section className="router-preservation-note" role="note">
+              Connect-only mode requires an already working Internet connection and active default route. Configure WAN access manually before installation; this command will not create or change WAN settings.
+            </section>
+          ) : (
+            <section className="router-preservation-note router-provisioning-warning" role="note">
+              Full provisioning is a separate, explicitly confirmed operation for a genuinely blank router. It does not factory-reset the device or change WAN configuration. It requires an active default route through exactly one bound DHCP client on the selected physical Ethernet/SFP WAN, plus the LAN settings you specify. If connectivity or HTTPS validation fails, no network configuration is changed. Existing bridges, addresses, DHCP servers, firewall/NAT rules, or HotSpot settings can make preflight abort. Static/PPPoE WAN, PPPoE service, branded portals, voucher accounts, sharing controls, and a separate office network are not configured.
+            </section>
+          )}
+          {installationMode === "full-provisioning" ? (
+            <>
+              <label className="admin-toggle-field router-provisioning-confirmation">
+                <input
+                  name="fullProvisioningConfirmed"
+                  type="checkbox"
                   required
-                >
-                  <option value="">Select a package</option>
-                  {packages.map((plan) => <option key={plan.id} value={plan.id}>{plan.name}{plan.enabled ? "" : " (disabled)"}</option>)}
-                </select></label>
-                <label>Router profile name<input
-                  value={mapping.profileName}
-                  onChange={(event) => setPackageMappings((current) => current.map((item, itemIndex) => itemIndex === index ? { ...item, profileName: event.target.value } : item))}
-                  required
-                  maxLength={80}
-                /></label>
-                <button className="admin-secondary-button router-mapping-remove" type="button" aria-label="Remove package mapping" onClick={() => setPackageMappings((current) => current.filter((_item, itemIndex) => itemIndex !== index))}><X size={16} /></button>
+                  checked={fullProvisioningConfirmed}
+                  onChange={(event) => setFullProvisioningConfirmed(event.target.checked)}
+                />
+                I confirm this is a blank router and authorize the selected LAN settings to be added. The selected DHCP WAN must already have an active default route. Do not use this mode on an existing SityLink or customer configuration.
+              </label>
+              <div className="router-plan-grid">
+                <label>LAN Ethernet/SFP interfaces (comma-separated)
+                  <input name="lanInterfaces" defaultValue={editing?.setupProfile.lanInterfaces.join(", ") ?? ""} onChange={() => setFullProvisioningConfirmed(false)} placeholder="ether2, ether3, ether4" required />
+                  <small>Select only ports to place on the new XLINK LAN bridge. The selected WAN port cannot be included.</small>
+                </label>
+                <label>LAN gateway address/prefix
+                  <input name="lanCidr" defaultValue={editing?.setupProfile.lanCidr ?? "192.168.88.1/24"} onChange={() => setFullProvisioningConfirmed(false)} placeholder="192.168.88.1/24" required />
+                  <small>Use the first usable address in a /16 through /28 subnet. DHCP clients receive the remaining usable range.</small>
+                </label>
               </div>
-            ))}
-            {packageMappings.length === 0 && <p className="admin-table-empty">No package mappings added.</p>}
+            </>
+          ) : (
+            <fieldset className="router-setup-fieldset">
+              <legend>Services to plan (not installed by connect-only)</legend>
+              <label className="router-choice">
+                <input type="checkbox" name="wifiVouchers" defaultChecked={editing?.setupProfile.wifiVouchers ?? true} />
+                <span><strong>Wi-Fi hotspot with vouchers</strong><small>Saved as a service plan; this connect-only command does not configure a hotspot.</small></span>
+              </label>
+              <label className="router-choice">
+                <input type="checkbox" name="pppoeLines" defaultChecked={editing?.setupProfile.pppoeLines ?? false} />
+                <span><strong>PPPoE</strong><small>Saved as a service plan; connect-only does not configure PPPoE.</small></span>
+              </label>
+              <label className="router-choice">
+                <input type="checkbox" name="brandedPortal" defaultChecked={editing?.setupProfile.brandedPortal ?? true} />
+                <span><strong>XLINK captive portal</strong><small>Portal setup is not applied by connect-only installation.</small></span>
+              </label>
+              {setupRouterState === "blank" && (
+              <label className="router-choice">
+                <input type="checkbox" name="blockHotspotSharing" defaultChecked={editing?.setupProfile.blockHotspotSharing ?? false} />
+                <span><strong>Device-sharing restrictions</strong><small>Planning option for compatible hotspot configurations; not applied during connect-only installation.</small></span>
+              </label>
+              )}
+            </fieldset>
+          )}
+          {installationMode === "full-provisioning" && (
+            <fieldset className="router-setup-fieldset">
+              <legend>Services to apply</legend>
+              <label className="router-choice">
+                <input type="checkbox" name="wifiVouchers" defaultChecked={editing?.setupProfile.wifiVouchers ?? false} onChange={() => setFullProvisioningConfirmed(false)} />
+                <span><strong>Basic HotSpot on the LAN bridge</strong><small>Creates a RouterOS HotSpot server with the default login page. Voucher accounts and branded portal files are not created.</small></span>
+              </label>
+            </fieldset>
+          )}
+          <div className="router-plan-grid">
+            <label>Expected device capacity<select name="capacity" defaultValue={editing?.setupProfile.capacity ?? "S"}>
+              <option value="S">Small</option>
+              <option value="M">Medium</option>
+              <option value="L">Large</option>
+              <option value="XL">Campus</option>
+            </select></label>
+            <label>Login page address (optional)<input name="loginPageAddress" defaultValue={editing?.setupProfile.loginPageAddress ?? ""} placeholder="login.example.com" maxLength={253} /></label>
+            <label>Internet / WAN port<select name="internetPortPreset" defaultValue={editing?.setupProfile.internetPort ?? "ether1"} onChange={() => setFullProvisioningConfirmed(false)}>
+              {Array.from({ length: 16 }, (_value, index) => <option key={index + 1} value={`ether${index + 1}`}>ether{index + 1}</option>)}
+              {(installationMode === "full-provisioning"
+                ? ["sfp1", "sfp-sfpplus1"]
+                : ["lte1", "lte2", "sfp1", "sfp-sfpplus1", "wlan1", "wifi1"]
+              ).map((port) => <option key={port} value={port}>{port}</option>)}
+              {editing?.setupProfile.internetPort && ![
+                ...Array.from({ length: 16 }, (_value, index) => `ether${index + 1}`),
+                "lte1", "lte2", "sfp1", "sfp-sfpplus1", "wlan1", "wifi1",
+              ].includes(editing.setupProfile.internetPort) && <option value={editing.setupProfile.internetPort}>{editing.setupProfile.internetPort} · saved</option>}
+            </select><small>{installationMode === "full-provisioning"
+              ? "The selected port must already have exactly one bound DHCP client and an active default route. XLINK never changes the WAN."
+              : "Saved as setup guidance only; connect-only does not change this interface."}</small></label>
+            <label>{installationMode === "full-provisioning" ? "Other physical DHCP WAN (if not listed)" : "Other WAN interface (if not listed)"}<input name="internetPortCustom" value={customWanPort} onChange={(event) => { setCustomWanPort(event.target.value); setFullProvisioningConfirmed(false); }} maxLength={15} placeholder={installationMode === "full-provisioning" ? "ether17 or sfp-sfpplus2" : "RouterOS interface name"} /></label>
+            {setupRouterState === "blank" && installationMode === "connect-only" && (
+              <label className="admin-toggle-field"><input name="officeNetwork" type="checkbox" defaultChecked={editing?.setupProfile.officeNetwork ?? false} /> Optional office network (blank routers only)</label>
+            )}
+          </div>
+          <details className="router-plan-advanced" open={packageMappings.length > 0}>
+            <summary>Router and service details</summary>
+            <div className="router-plan-grid">
+              <label>Router vendor<select name="vendor" value={routerVendor} onChange={(event) => setRouterVendor(event.target.value === "ruijie" ? "ruijie" : "mikrotik")}><option value="mikrotik">MikroTik</option><option value="ruijie">Ruijie</option></select></label>
+              <label>Management mode<select name="managementMode" defaultValue={editing?.managementMode ?? "private-network"}><option value="private-network">Private network</option><option value="cloud">Cloud-managed</option></select></label>
+              <label>Management address (optional)<input name="managementAddress" defaultValue={editing?.managementAddress ?? ""} placeholder="192.168.88.1 or https://cloud.example" maxLength={255} autoComplete="off" /><small>Required only if XLINK can verify management connectivity through a configured connector.</small></label>
+              <label>Device model<input name="deviceModel" defaultValue={editing?.deviceModel ?? ""} maxLength={100} /></label>
+              <label>RouterOS version (reference only)<input name="firmwareVersion" defaultValue={editing?.firmwareVersion ?? ""} maxLength={80} placeholder="Detected on the router during install" /><small>Compatibility checks run on the router.</small></label>
+              <label>Hotspot SSID<input name="ssid" defaultValue={editing?.hotspotSettings.ssid ?? ""} maxLength={32} /></label>
+              <label>Hotspot profile<input name="portalProfile" defaultValue={editing?.hotspotSettings.portalProfile ?? ""} maxLength={80} /></label>
+              <label className="admin-toggle-field"><input name="enabled" type="checkbox" defaultChecked={editing?.enabled ?? true} /> Profile enabled</label>
+            </div>
+            <div className="router-package-mappings">
+              <div className="admin-panel-heading">
+                <h3>Package profile mappings</h3>
+                <button
+                  type="button"
+                  className="admin-secondary-button"
+                  onClick={() => setPackageMappings((current) => [...current, { packageId: "", profileName: "" }])}
+                ><Plus size={16} /> Add mapping</button>
+              </div>
+              {packageMappings.map((mapping, index) => (
+                <div className="router-mapping-row" key={`${mapping.packageId}-${index}`}>
+                  <label>Hotspot package<select
+                    value={mapping.packageId}
+                    onChange={(event) => setPackageMappings((current) => current.map((item, itemIndex) => itemIndex === index ? { ...item, packageId: event.target.value } : item))}
+                    required
+                  >
+                    <option value="">Select a package</option>
+                    {packages.map((plan) => <option key={plan.id} value={plan.id}>{plan.name}{plan.enabled ? "" : " (disabled)"}</option>)}
+                  </select></label>
+                  <label>Router profile name<input
+                    value={mapping.profileName}
+                    onChange={(event) => setPackageMappings((current) => current.map((item, itemIndex) => itemIndex === index ? { ...item, profileName: event.target.value } : item))}
+                    required
+                    maxLength={80}
+                  /></label>
+                  <button className="admin-secondary-button router-mapping-remove" type="button" aria-label="Remove package mapping" onClick={() => setPackageMappings((current) => current.filter((_item, itemIndex) => itemIndex !== index))}><X size={16} /></button>
+                </div>
+              ))}
+              {packageMappings.length === 0 && <p className="admin-table-empty">No package mappings added.</p>}
+            </div>
+          </details>
+          {duplicateMatches.length > 0 && (
+            <section className="router-duplicate-profiles" aria-label="Existing profiles with this name">
+              <h3>Choose an existing router profile</h3>
+              <p>Matching profiles were found. No new profile was created.</p>
+              {duplicateMatches.map((router) => (
+                <div className="router-duplicate-profile" key={router.id}>
+                  <span><strong>{router.displayName}</strong><small>{router.location || "No location"} · {router.deviceModel || "Model not specified"}</small></span>
+                  <div className="router-wizard-actions">
+                    <button type="button" className="admin-secondary-button" onClick={() => openEditForm(router)}>Edit profile</button>
+                    {router.vendor === "mikrotik" && <button type="button" className="admin-primary-button" onClick={() => void openConnectionStep(router)}>Connect existing</button>}
+                  </div>
+                </div>
+              ))}
+            </section>
+          )}
+          <div className="router-wizard-actions">
+            <button type="button" className="admin-secondary-button" onClick={() => { setFormOpen(false); setDuplicateMatches([]); }}>Cancel</button>
+            <button className="admin-primary-button" type="submit" disabled={saving}>
+              {saving ? "Saving…" : routerVendor === "mikrotik" ? "Save and connect router" : "Save profile"}
+            </button>
           </div>
         </form>
       )}
@@ -4103,13 +4231,17 @@ function AdminRouters({ admin }: { admin: AdminIdentity }) {
         ) : (
           <div className="admin-table-wrap">
             <table className="admin-table">
-              <thead><tr><th>Router</th><th>Vendor / model</th><th>Management</th><th>SSID / profile</th><th>Registration / site connector</th><th>Actions</th></tr></thead>
+              <thead><tr><th>Router</th><th>Vendor / model</th><th>Management</th><th>SSID / profile</th><th>Gateway / RouterOS API</th><th>Actions</th></tr></thead>
               <tbody>{routers.map((router) => {
                 const connectorStatus = connectionStatuses[router.id] ?? "unknown";
                 const registrationStatus = router.registrationStatus ?? "unregistered";
                 const gatewayRegistration = gatewayRegistrations[router.id];
                 const isGatewayConnected = gatewayRegistration?.active === true &&
                   gatewayRegistration.status === "connected";
+                const isRemotelyManageable = router.enabled &&
+                  gatewayReadiness.status === "available" &&
+                  isGatewayConnected &&
+                  router.managementApiStatus === "reachable";
                 const registrationLabel = isGatewayConnected
                   ? "WireGuard connected"
                   : gatewayRegistration?.provisioningStatus === "revocation_pending"
@@ -4157,22 +4289,20 @@ function AdminRouters({ admin }: { admin: AdminIdentity }) {
                     <div className="admin-router-status-stack">
                       <span className={`admin-status-pill admin-status-pill--${registrationPill}`}>{registrationLabel}</span>
                       {gatewayRegistration && <small>{gatewayRegistration.tunnelAddress} · {gatewayRegistration.lastHandshakeAt ? `handshake ${new Date(gatewayRegistration.lastHandshakeAt).toLocaleString()}` : "no handshake"}</small>}
+                      <span className={`admin-status-pill admin-status-pill--${router.managementApiStatus === "reachable" ? "active" : router.managementApiStatus === "unknown" || router.managementApiStatus === "not_configured" ? "warning" : "inactive"}`}>RouterOS API {router.managementApiStatus.replace(/_/g, " ")}</span>
+                      <span className={`admin-status-pill admin-status-pill--${isRemotelyManageable ? "active" : "neutral"}`}>{isRemotelyManageable ? "Read-only management verified" : "Not remotely manageable"}</span>
+                      <small>Last successful API check: {router.managementApiLastSuccessAt ? new Date(router.managementApiLastSuccessAt).toLocaleString() : "never"}</small>
                       <span className={`admin-status-pill admin-status-pill--${connectorPill}`}>{connectorLabel}</span>
                     </div>
                   </td>
                   <td><div className="admin-table-actions">
                     <Link className="admin-table-link" to={`/admin/routers/${router.id}/${routerSections[0].slug}`}>Features</Link>
-                    {canManage && <button type="button" onClick={() => void openEnrollment(router)}>Enrollment</button>}
                     {canManage && router.vendor === "mikrotik" && (
                       <button
                         type="button"
-                        disabled={!router.enabled || gatewayReadiness.status !== "available"}
-                        title="Generate Installation Command"
-                        onClick={() => void handleGenerateInstallationScript(
-                          router.registrationStatus !== "unregistered",
-                          router,
-                        )}
-                      >Generate command</button>
+                        disabled={!router.enabled}
+                        onClick={() => void openConnectionStep(router)}
+                      >Connect</button>
                     )}
                     {canManage && <button type="button" onClick={() => openEditForm(router)}>Edit</button>}
                     {canManage && router.enabled && <button type="button" className="admin-table-action-button--danger" onClick={() => void handleDisable(router)}>Disable</button>}

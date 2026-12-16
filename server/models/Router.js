@@ -25,6 +25,13 @@ const routerSetupProfileSchema = new mongoose.Schema(
       default: "blank",
       required: true,
     },
+    installationMode: {
+      type: String,
+      enum: ["connect-only", "full-provisioning"],
+      default: "connect-only",
+      required: true,
+    },
+    fullProvisioningConfirmed: { type: Boolean, default: false, required: true },
     wifiVouchers: { type: Boolean, default: true, required: true },
     pppoeLines: { type: Boolean, default: false, required: true },
     brandedPortal: { type: Boolean, default: true, required: true },
@@ -40,9 +47,26 @@ const routerSetupProfileSchema = new mongoose.Schema(
     internetPort: {
       type: String,
       trim: true,
-      match: /^ether[1-9]\d*$/,
+      match: /^[A-Za-z0-9_.-]{1,15}$/,
       default: "ether1",
       required: true,
+    },
+    lanInterfaces: {
+      type: [String],
+      default: [],
+      validate: {
+        validator: (interfaces) =>
+          interfaces.length <= 16 &&
+          interfaces.every((name) => name.length <= 15 && /^(?:ether\d+|sfp\d+|sfp-sfpplus\d+)$/i.test(name)) &&
+          new Set(interfaces.map((name) => name.toLowerCase())).size === interfaces.length,
+        message: "LAN interfaces must be unique RouterOS Ethernet or SFP interface names.",
+      },
+    },
+    lanCidr: {
+      type: String,
+      trim: true,
+      default: "192.168.88.1/24",
+      match: /^\d{1,3}(?:\.\d{1,3}){3}\/(?:1[6-9]|2[0-8])$/,
     },
   },
   { _id: false, strict: "throw" },
@@ -56,6 +80,10 @@ const routerSchema = new mongoose.Schema(
       trim: true,
       minlength: 1,
       maxlength: 100,
+    },
+    normalizedDisplayName: {
+      type: String,
+      select: false,
     },
     location: { type: String, trim: true, maxlength: 120, default: "" },
     ownerId: {
@@ -102,6 +130,11 @@ const routerSchema = new mongoose.Schema(
       enum: ["device", "routeros-installation"],
       default: "device",
     },
+    enrollmentProfileHash: {
+      type: String,
+      select: false,
+      match: /^[a-f\d]{64}$/,
+    },
     enrollmentCreatedBy: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "AdminUser",
@@ -121,6 +154,7 @@ const routerSchema = new mongoose.Schema(
       match: /^[a-f\d]{64}$/,
     },
     installationAuthorizationExpiresAt: { type: Date, default: null },
+    installationAuthorizationConsumedAt: { type: Date, default: null, select: false },
     installationAuthorizationCreatedBy: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "AdminUser",
@@ -132,9 +166,40 @@ const routerSchema = new mongoose.Schema(
       match: /^[A-Za-z0-9_-]{1,100}$/,
       default: null,
     },
+    installationAuthorizationProfileHash: {
+      type: String,
+      select: false,
+      match: /^[a-f\d]{64}$/,
+    },
     registeredAt: { type: Date, default: null },
     gatewayHandshakeAt: { type: Date, default: null },
     routerAuthenticatedAt: { type: Date, default: null },
+    managementApiStatus: {
+      type: String,
+      enum: [
+        "unknown",
+        "not_configured",
+        "gateway_offline",
+        "router_offline",
+        "api_unavailable",
+        "authentication_failed",
+        "tls_error",
+        "timeout",
+        "response_too_large",
+        "invalid_response",
+        "reachable",
+      ],
+      default: "unknown",
+      required: true,
+    },
+    managementApiLastCheckedAt: { type: Date, default: null },
+    managementApiLastSuccessAt: { type: Date, default: null },
+    managementApiErrorCode: {
+      type: String,
+      trim: true,
+      maxlength: 64,
+      default: null,
+    },
     devicePublicKey: {
       type: String,
       select: false,
@@ -154,7 +219,15 @@ const routerSchema = new mongoose.Schema(
   { timestamps: true, strict: "throw" },
 );
 
-routerSchema.index({ displayName: 1 }, { unique: true });
+routerSchema.index({ displayName: 1 }, { name: "displayName_lookup" });
+routerSchema.index(
+  { normalizedDisplayName: 1 },
+  {
+    name: "router_normalized_display_name_unique",
+    unique: true,
+    partialFilterExpression: { normalizedDisplayName: { $type: "string" } },
+  },
+);
 routerSchema.index({ enrollmentTokenHash: 1 }, { unique: true, sparse: true });
 routerSchema.index({ installationAuthorizationHash: 1 }, { unique: true, sparse: true });
 routerSchema.index({ devicePublicKey: 1 }, { unique: true, sparse: true });

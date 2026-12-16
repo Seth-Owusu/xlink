@@ -12,6 +12,7 @@ import { startAccountExpiryWorker } from "./expiryService.js";
 import { SiteSettings } from "./models/SiteSettings.js";
 import { createLiveNetworkMonitorService } from "./liveMonitorService.js";
 import { createMoolreSmsSender } from "./moolreSms.js";
+import { AuditLog } from "./models/AuditLog.js";
 import { ConnectorNonce } from "./models/ConnectorNonce.js";
 import { RouterCommand } from "./models/RouterCommand.js";
 import { RouterConnectorStatus } from "./models/RouterConnectorStatus.js";
@@ -19,6 +20,8 @@ import { RouterGatewayNonce } from "./models/RouterGatewayNonce.js";
 import { RouterGatewayRegistration } from "./models/RouterGatewayRegistration.js";
 import { RouterGatewayAgentStatus } from "./models/RouterGatewayAgentStatus.js";
 import { RouterGatewayJob } from "./models/RouterGatewayJob.js";
+import { RouterManagementCredential } from "./models/RouterManagementCredential.js";
+import { RouterManagementRequest } from "./models/RouterManagementRequest.js";
 import {
   createMongoConnectorNonceRepository,
   createMongoRouterCommandRepository,
@@ -126,6 +129,9 @@ try {
   const routerGatewayService = config.routerGatewayEnabled
     ? createRouterGatewayRuntimeService({
         gatewayId: config.routerGatewayId,
+        sharedSecret: config.routerGatewaySharedSecret,
+        managementEnabled: config.routerManagementEnabled,
+        managementCredentialKey: config.routerManagementCredentialKey,
         tunnelCidr: config.routerGatewayTunnelCidr,
         gatewayTunnelAddress: config.routerGatewayTunnelAddress,
         gatewayPublicKey: config.routerGatewayPublicKey,
@@ -137,6 +143,9 @@ try {
           registrationModel: RouterGatewayRegistration,
           jobModel: RouterGatewayJob,
           agentStatusModel: RouterGatewayAgentStatus,
+          managementCredentialModel: RouterManagementCredential,
+          managementRequestModel: RouterManagementRequest,
+          routerModel: Router,
         }),
         routerRepository: {
           findById: (id) => Router.findById(id).lean(),
@@ -153,6 +162,7 @@ try {
     : undefined;
   if (commandRepository) {
     await Promise.all([
+      AuditLog.createIndexes(),
       Router.createIndexes(),
       RouterCommand.createIndexes(),
       RouterConnectorStatus.createIndexes(),
@@ -163,11 +173,14 @@ try {
             RouterGatewayNonce.createIndexes(),
             RouterGatewayJob.createIndexes(),
             RouterGatewayAgentStatus.createIndexes(),
+            RouterManagementCredential.createIndexes(),
+            RouterManagementRequest.createIndexes(),
           ]
         : []),
     ]);
   } else if (config.mongoUri) {
     await Promise.all([
+      AuditLog.createIndexes(),
       Router.createIndexes(),
       ...(routerGatewayAgentRouter
         ? [
@@ -175,6 +188,8 @@ try {
             RouterGatewayNonce.createIndexes(),
             RouterGatewayJob.createIndexes(),
             RouterGatewayAgentStatus.createIndexes(),
+            RouterManagementCredential.createIndexes(),
+            RouterManagementRequest.createIndexes(),
           ]
         : []),
     ]);
@@ -256,6 +271,7 @@ try {
     routerConnectorRouter,
     routerGatewayAgentRouter,
     routerGatewayService,
+    routerManagementEnabled: config.routerManagementEnabled,
     devStorage: storage,
   });
   app.listen(config.port, config.nodeEnv === "production" ? "0.0.0.0" : "127.0.0.1", () => {

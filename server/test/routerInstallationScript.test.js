@@ -17,6 +17,19 @@ const gatewaySettings = {
   endpointAddress: "203.0.113.8",
   endpointPort: 51820,
 };
+const fullProvisioningProfile = {
+  routerState: "blank",
+  installationMode: "full-provisioning",
+  fullProvisioningConfirmed: true,
+  wifiVouchers: false,
+  pppoeLines: false,
+  brandedPortal: false,
+  blockHotspotSharing: false,
+  officeNetwork: false,
+  internetPort: "ether1",
+  lanInterfaces: ["ether2", "ether3"],
+  lanCidr: "192.168.88.1/24",
+};
 
 function createScript(overrides = {}) {
   return createRouterEnrollmentConfiguration({
@@ -189,6 +202,62 @@ test("installation is independent of WAN naming and does not alter existing Sity
   }
   assert.match(configuration, /find where comment=\$xlinkMarker/);
   assert.match(configuration, /xlink-wg exists without this profile's XLINK ownership marker/);
+});
+
+test("full-provisioning bootstrap never changes WAN before authorization", () => {
+  const command = createBootstrap({ setupProfile: fullProvisioningProfile });
+  const configuration = createScript({ setupProfile: fullProvisioningProfile });
+  const healthCheck = command.indexOf('/tool fetch url="https://api.xlink.test/api/health"');
+  const download = command.indexOf('http-header-field="Authorization: Bearer');
+
+  assert.ok(healthCheck >= 0 && download > healthCheck);
+  assert.doesNotMatch(command, /\/ip\/dhcp-client\/(?:add|set|remove)/);
+  assert.doesNotMatch(command, /\/interface\/(?:bridge|wireguard)\/add/);
+  assert.match(configuration, /exactly one bound DHCP client on the selected WAN/);
+  assert.match(configuration, /active default route uses/);
+  assert.doesNotMatch(createBootstrap(), /\/ip\/dhcp-client\/add/);
+});
+
+test("full-provisioning .rsc validates conflicts before applying marked DHCP LAN and firewall resources", () => {
+  const script = createScript({ setupProfile: fullProvisioningProfile });
+  const fullPreflight = script.indexOf("Full provisioning preflight");
+  const firstResourceChange = script.indexOf("/interface/wireguard/add");
+  const enrollment = script.indexOf("/tool fetch url=");
+  const fullApply = script.indexOf("Full provisioning: adding only marked");
+  const completion = script.indexOf("XLINK configuration installed for router");
+
+  assert.ok(fullPreflight >= 0 && fullPreflight < firstResourceChange);
+  assert.ok(firstResourceChange < enrollment && enrollment < fullApply && fullApply < completion);
+  assert.match(script, /xlinkProvisioningBridgeName "xlink-lan"/);
+  assert.match(script, /\/interface\/bridge\/add name=\$xlinkProvisioningBridgeName/);
+  assert.match(script, /name="xlink-lan-pool"/);
+  assert.match(script, /name="xlink-lan-dhcp"/);
+  assert.match(script, /\/ip\/dhcp-server\/network\/add/);
+  assert.match(script, /\/ip\/firewall\/filter\/add/);
+  assert.match(script, /\/ip\/firewall\/nat\/add chain=srcnat out-interface=\$xlinkProvisioningWanName action=masquerade/);
+  assert.match(script, /existing bridge is not XLINK-owned/);
+  assert.match(script, /existing firewall filter rules must be reviewed/);
+  assert.match(script, /existing XLINK firewall rules are out of order/);
+  assert.match(script, /marked XLINK firewall rule was changed or disabled/);
+  assert.match(script, /XLINK-owned DHCP pool has different ranges/);
+  assert.match(script, /XLINK-owned DHCP server was changed or disabled/);
+  assert.match(script, /XLINK LAN gateway address was changed, disabled, or moved/);
+  assert.match(script, /existing PPPoE or RADIUS configuration was detected/);
+  assert.match(script, /exactly one bound DHCP client on the selected WAN/);
+  assert.match(script, /active default route uses/);
+  assert.match(script, /existing address .* overlaps the planned LAN subnet/);
+  assert.doesNotMatch(script, /\/system\/reset|\/interface\/(?:bridge|wireguard)\/remove|\/ip\/(?:firewall|dhcp-server|address)\/remove/i);
+  assert.doesNotMatch(script, /private-key\s*=/i);
+});
+
+test("full-provisioning can add optional basic HotSpot but does not create voucher credentials", () => {
+  const script = createScript({
+    setupProfile: { ...fullProvisioningProfile, wifiVouchers: true },
+  });
+
+  assert.match(script, /\/ip\/hotspot\/add name="xlink-hotspot"/);
+  assert.match(script, /Create and manage voucher users separately; no user credentials were created/);
+  assert.doesNotMatch(script, /\/ip\/hotspot\/user\/add|password=/i);
 });
 
 test("compatibility matrix is model- and architecture-independent and gates on runtime features", () => {

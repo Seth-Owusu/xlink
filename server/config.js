@@ -99,6 +99,10 @@ const routerGatewayEnabledValue = process.env.ROUTER_GATEWAY_ENABLED ?? "false";
 if (!["true", "false"].includes(routerGatewayEnabledValue.toLowerCase())) {
   throw new Error("ROUTER_GATEWAY_ENABLED must be either true or false.");
 }
+const routerManagementEnabledValue = process.env.ROUTER_MANAGEMENT_ENABLED ?? "false";
+if (!["true", "false"].includes(routerManagementEnabledValue.toLowerCase())) {
+  throw new Error("ROUTER_MANAGEMENT_ENABLED must be either true or false.");
+}
 const routerGatewayHandshakeTtlSeconds = Number(
   process.env.ROUTER_GATEWAY_HANDSHAKE_TTL_SECONDS ?? 120,
 );
@@ -146,8 +150,10 @@ export const config = {
   routerConnectorRouterId: process.env.ROUTER_CONNECTOR_ROUTER_ID,
   routerEnrollmentTokenTtlMinutes,
   routerGatewayEnabled: routerGatewayEnabledValue.toLowerCase() === "true",
+  routerManagementEnabled: routerManagementEnabledValue.toLowerCase() === "true",
   routerGatewayId: process.env.ROUTER_GATEWAY_ID,
   routerGatewaySharedSecret: process.env.ROUTER_GATEWAY_SHARED_SECRET,
+  routerManagementCredentialKey: process.env.ROUTER_MANAGEMENT_CREDENTIAL_KEY,
   routerGatewayTunnelCidr: process.env.ROUTER_GATEWAY_TUNNEL_CIDR,
   routerGatewayTunnelAddress: process.env.ROUTER_GATEWAY_TUNNEL_ADDRESS,
   routerGatewayPublicKey: process.env.ROUTER_GATEWAY_PUBLIC_KEY,
@@ -170,6 +176,30 @@ export function assertLiveConfig(values = config) {
 }
 
 export function assertRouterGatewayConfig(values = config) {
+  if (values.routerManagementEnabled && !values.routerGatewayEnabled) {
+    throw new Error("ROUTER_MANAGEMENT_ENABLED requires ROUTER_GATEWAY_ENABLED=true.");
+  }
+  if (
+    values.routerManagementEnabled &&
+    (typeof values.routerManagementCredentialKey !== "string" ||
+      values.routerManagementCredentialKey.length < 32)
+  ) {
+    throw new Error("ROUTER_MANAGEMENT_CREDENTIAL_KEY must contain at least 32 characters when router management is enabled.");
+  }
+  if (
+    values.routerManagementCredentialKey !== undefined &&
+    (typeof values.routerManagementCredentialKey !== "string" ||
+      values.routerManagementCredentialKey.length < 32)
+  ) {
+    throw new Error("ROUTER_MANAGEMENT_CREDENTIAL_KEY must contain at least 32 characters when configured.");
+  }
+  if (
+    typeof values.routerManagementCredentialKey === "string" &&
+    typeof values.routerGatewaySharedSecret === "string" &&
+    values.routerManagementCredentialKey === values.routerGatewaySharedSecret
+  ) {
+    throw new Error("ROUTER_MANAGEMENT_CREDENTIAL_KEY must be separate from ROUTER_GATEWAY_SHARED_SECRET.");
+  }
   if (!values.routerGatewayEnabled) return;
   if (
     typeof values.routerGatewayId !== "string" ||

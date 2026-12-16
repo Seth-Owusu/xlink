@@ -6,6 +6,22 @@ function copy(value) {
   return structuredClone(value);
 }
 
+function normalizeRouterDisplayName(value) {
+  return value.normalize("NFKC").trim().toLowerCase();
+}
+
+function assertUniqueRouterDisplayName(records, normalizedDisplayName, excludedId) {
+  if ([...records].some((record) =>
+    String(record._id ?? record.id) !== String(excludedId ?? "") &&
+    normalizeRouterDisplayName(record.displayName) === normalizedDisplayName
+  )) {
+    const error = new Error("Duplicate normalized router display name.");
+    error.code = 11000;
+    error.keyPattern = { normalizedDisplayName: 1 };
+    throw error;
+  }
+}
+
 function hashCredential(value) {
   return createHash("sha256").update(value).digest("hex");
 }
@@ -202,6 +218,8 @@ export function createDevelopmentStorage({ email, passwordHash }) {
         expiresAt,
         purpose,
         gatewayId,
+        enrollmentProfileHash,
+        setupProfileSnapshot,
         replacePending,
         allowRegistered,
       }) {
@@ -216,7 +234,9 @@ export function createDevelopmentStorage({ email, passwordHash }) {
             router.enrollmentExpiresAt &&
             new Date(router.enrollmentExpiresAt) > createdAt &&
             !replacePending
-          )
+          ) ||
+          (enrollmentProfileHash &&
+            JSON.stringify(router.setupProfile ?? {}) !== JSON.stringify(setupProfileSnapshot ?? {}))
         ) {
           return null;
         }
@@ -233,6 +253,7 @@ export function createDevelopmentStorage({ email, passwordHash }) {
           enrollmentCreatedAt: createdAt,
           enrollmentExpiresAt: expiresAt,
           enrollmentPurpose: purpose,
+          enrollmentProfileHash: enrollmentProfileHash ?? null,
           enrollmentCreatedBy: actorId,
           enrollmentGatewayId: gatewayId ?? null,
         });
@@ -258,12 +279,15 @@ export function createDevelopmentStorage({ email, passwordHash }) {
         delete router.enrollmentTokenHash;
         delete router.enrollmentExpiresAt;
         delete router.enrollmentPurpose;
+        delete router.enrollmentProfileHash;
         delete router.enrollmentCreatedBy;
         delete router.enrollmentGatewayId;
         delete router.installationAuthorizationHash;
         delete router.installationAuthorizationExpiresAt;
+        delete router.installationAuthorizationConsumedAt;
         delete router.installationAuthorizationCreatedBy;
         delete router.installationAuthorizationGatewayId;
+        delete router.installationAuthorizationProfileHash;
         router.updatedAt = new Date();
         return copy(router);
       },
@@ -281,6 +305,8 @@ export function createDevelopmentStorage({ email, passwordHash }) {
         actorId,
         gatewayId,
         registrationStatus,
+        profileHash,
+        setupProfileSnapshot,
       }) {
         const router = routerRecords.get(routerId);
         if (
@@ -288,21 +314,26 @@ export function createDevelopmentStorage({ email, passwordHash }) {
           String(router.ownerId) !== String(routerOwnerId) ||
           !router.enabled ||
           router.vendor !== "mikrotik" ||
-          router.registrationStatus !== registrationStatus
+          router.registrationStatus !== registrationStatus ||
+          (profileHash &&
+            JSON.stringify(router.setupProfile ?? {}) !== JSON.stringify(setupProfileSnapshot ?? {}))
         ) return null;
         if (registrationStatus === "pending") router.registrationStatus = "unregistered";
         delete router.enrollmentTokenHash;
         delete router.enrollmentExpiresAt;
         if (registrationStatus !== "registered") {
           delete router.enrollmentPurpose;
+          delete router.enrollmentProfileHash;
           delete router.enrollmentCreatedBy;
           delete router.enrollmentGatewayId;
         }
         Object.assign(router, {
           installationAuthorizationHash: tokenHash,
           installationAuthorizationExpiresAt: expiresAt,
+          installationAuthorizationConsumedAt: null,
           installationAuthorizationCreatedBy: actorId,
           installationAuthorizationGatewayId: gatewayId,
+          installationAuthorizationProfileHash: profileHash,
           updatedAt: new Date(),
         });
         return copy(router);
@@ -312,6 +343,31 @@ export function createDevelopmentStorage({ email, passwordHash }) {
           record.installationAuthorizationHash === tokenHash
         );
         return router ? copy(router) : null;
+      },
+      async claimInstallationAuthorization({
+        routerId,
+        tokenHash,
+        gatewayId,
+        profileHash,
+        registrationStatus,
+        claimedAt,
+      }) {
+        const router = routerRecords.get(routerId);
+        if (
+          !router ||
+          router.installationAuthorizationHash !== tokenHash ||
+          router.installationAuthorizationGatewayId !== gatewayId ||
+          router.installationAuthorizationProfileHash !== profileHash ||
+          router.registrationStatus !== registrationStatus ||
+          !router.enabled ||
+          router.vendor !== "mikrotik" ||
+          !router.installationAuthorizationExpiresAt ||
+          new Date(router.installationAuthorizationExpiresAt) <= claimedAt ||
+          router.installationAuthorizationConsumedAt != null
+        ) return null;
+        router.installationAuthorizationConsumedAt = claimedAt;
+        router.updatedAt = new Date();
+        return copy(router);
       },
       async revokeInstallationAuthorization({
         routerId,
@@ -326,12 +382,43 @@ export function createDevelopmentStorage({ email, passwordHash }) {
         ) return null;
         delete router.installationAuthorizationHash;
         delete router.installationAuthorizationExpiresAt;
+        delete router.installationAuthorizationConsumedAt;
         delete router.installationAuthorizationCreatedBy;
         delete router.installationAuthorizationGatewayId;
+        delete router.installationAuthorizationProfileHash;
         router.updatedAt = new Date();
         return copy(router);
       },
-      async redeem({ tokenHash, devicePublicKey, registeredAt }) {
+      async invalidateInstallationAuthorization(routerId) {
+        const router = routerRecords.get(routerId);
+        if (!router) return null;
+        delete router.installationAuthorizationHash;
+        delete router.installationAuthorizationExpiresAt;
+        delete router.installationAuthorizationConsumedAt;
+        delete router.installationAuthorizationCreatedBy;
+        delete router.installationAuthorizationGatewayId;
+        delete router.installationAuthorizationProfileHash;
+        if (router.enrollmentPurpose === "routeros-installation") {
+          if (router.registrationStatus === "pending") {
+            router.registrationStatus = "unregistered";
+          }
+          delete router.enrollmentTokenHash;
+          delete router.enrollmentExpiresAt;
+          delete router.enrollmentPurpose;
+          delete router.enrollmentProfileHash;
+          delete router.enrollmentCreatedBy;
+          delete router.enrollmentGatewayId;
+        }
+        router.updatedAt = new Date();
+        return copy(router);
+      },
+      async redeem({
+        tokenHash,
+        devicePublicKey,
+        registeredAt,
+        enrollmentProfileHash,
+        setupProfileSnapshot,
+      }) {
         const router = [...routerRecords.values()].find((record) =>
           record.enrollmentTokenHash === tokenHash
         );
@@ -341,7 +428,10 @@ export function createDevelopmentStorage({ email, passwordHash }) {
           !router.enrollmentExpiresAt ||
           new Date(router.enrollmentExpiresAt) <= registeredAt ||
           !router.enabled ||
-          router.ownerId == null
+          router.ownerId == null ||
+          (enrollmentProfileHash &&
+            (router.enrollmentProfileHash !== enrollmentProfileHash ||
+              JSON.stringify(router.setupProfile ?? {}) !== JSON.stringify(setupProfileSnapshot ?? {})))
         ) {
           return null;
         }
@@ -372,14 +462,17 @@ export function createDevelopmentStorage({ email, passwordHash }) {
         if (router) {
           delete router.installationAuthorizationHash;
           delete router.installationAuthorizationExpiresAt;
+          delete router.installationAuthorizationConsumedAt;
           delete router.installationAuthorizationCreatedBy;
           delete router.installationAuthorizationGatewayId;
+          delete router.installationAuthorizationProfileHash;
         }
         if (router?.registrationStatus === "pending") {
           router.registrationStatus = "unregistered";
           delete router.enrollmentTokenHash;
           delete router.enrollmentExpiresAt;
           delete router.enrollmentPurpose;
+          delete router.enrollmentProfileHash;
           delete router.enrollmentCreatedBy;
           delete router.enrollmentGatewayId;
           router.updatedAt = new Date();
@@ -750,10 +843,14 @@ export function createDevelopmentStorage({ email, passwordHash }) {
         return router ? copy(router) : null;
       },
       async create(input) {
+        const normalizedDisplayName = input.normalizedDisplayName ??
+          normalizeRouterDisplayName(input.displayName);
+        assertUniqueRouterDisplayName(routerRecords.values(), normalizedDisplayName);
         const id = randomBytes(12).toString("hex");
         const now = new Date();
         const router = {
           ...input,
+          normalizedDisplayName,
           _id: id,
           hotspotSettings: input.hotspotSettings ?? {
             ssid: "",
@@ -774,6 +871,13 @@ export function createDevelopmentStorage({ email, passwordHash }) {
       async update(id, input) {
         const router = routerRecords.get(id);
         if (!router) return null;
+        if (input.normalizedDisplayName !== undefined) {
+          assertUniqueRouterDisplayName(
+            routerRecords.values(),
+            input.normalizedDisplayName,
+            id,
+          );
+        }
         Object.assign(router, input, { updatedAt: new Date() });
         if (input.enabled === false && router.registrationStatus === "pending") {
           router.registrationStatus = "unregistered";

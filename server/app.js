@@ -93,6 +93,7 @@ export function createApp({
   routerGatewayRouter,
   routerGatewayAgentRouter,
   routerGatewayService,
+  routerManagementEnabled = false,
   devStorage,
   devData,
   packageRepository = {
@@ -344,6 +345,7 @@ export function createApp({
       routerGatewayRegistrationRepository,
       auditRepository,
       comparePassword,
+      routerManagementEnabled,
     }),
   );
   app.use(

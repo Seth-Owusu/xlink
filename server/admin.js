@@ -8,6 +8,8 @@ import { Package } from "./models/Package.js";
 import { Router } from "./models/Router.js";
 import { RouterGatewayRegistration } from "./models/RouterGatewayRegistration.js";
 import { HttpError } from "./errors.js";
+import { routerManagementStatusTtlMs } from "./routerManagement.js";
+import { validateRouterProvisioningProfile } from "./routerProvisioningProfile.js";
 
 const rolesAllowedToManagePackages = new Set(["owner", "administrator"]);
 const allowedPackageFields = new Set([
@@ -162,6 +164,35 @@ function serializePackage(plan) {
   };
 }
 
+function normalizeRouterDisplayName(value) {
+  return value.normalize("NFKC").trim().toLowerCase();
+}
+
+const duplicateRouterDisplayNameMessage =
+  "A router profile with this name already exists. Refresh the router list, then connect or edit the saved profile; no duplicate was created.";
+
+async function assertRouterDisplayNameAvailable(routerRepository, displayName, excludedId) {
+  const normalizedName = normalizeRouterDisplayName(displayName);
+  const matches = (await routerRepository.list()).filter((routerRecord) =>
+    String(routerRecord._id ?? routerRecord.id) !== String(excludedId ?? "") &&
+    typeof routerRecord.displayName === "string" &&
+    normalizeRouterDisplayName(routerRecord.displayName) === normalizedName
+  );
+  if (matches.length > 0) {
+    throw new HttpError(409, duplicateRouterDisplayNameMessage);
+  }
+}
+
+function isDuplicateRouterDisplayNameError(error) {
+  return error?.code === 11000 && (
+    error.keyPattern?.normalizedDisplayName === 1 ||
+    error.keyValue?.normalizedDisplayName !== undefined ||
+    error.keyPattern?.displayName === 1 ||
+    error.keyValue?.displayName !== undefined ||
+    /(?:displayName_1|router_normalized_display_name_unique)/.test(error.message ?? "")
+  );
+}
+
 const allowedRouterFields = new Set([
   "displayName",
   "location",
@@ -182,8 +213,8 @@ function sanitizeRouterBody(body, { creating = false, existing = {} } = {}) {
   if (Object.keys(body).some((key) => !allowedRouterFields.has(key))) {
     throw new HttpError(400, "Router details contain unsupported fields.");
   }
-  if (creating && ["displayName", "vendor", "managementMode", "managementAddress"].some((key) => !(key in body))) {
-    throw new HttpError(400, "Router name, vendor, management mode, and address are required.");
+  if (creating && ["displayName", "vendor", "managementMode"].some((key) => !(key in body))) {
+    throw new HttpError(400, "Router name, vendor, and management mode are required.");
   }
   if (Object.keys(body).length === 0) {
     throw new HttpError(400, "Provide at least one router field to update.");
@@ -220,16 +251,15 @@ function sanitizeRouterBody(body, { creating = false, existing = {} } = {}) {
   }
   if ("managementMode" in body || creating) result.managementMode = managementMode;
 
-  const managementAddress = body.managementAddress ?? existing.managementAddress;
+  const managementAddress = body.managementAddress ?? existing.managementAddress ?? "";
   if (
     typeof managementAddress !== "string" ||
-    managementAddress.trim().length < 1 ||
     managementAddress.trim().length > 255 ||
-    /\s|@/.test(managementAddress)
+    (managementAddress.trim() !== "" && /\s|@/.test(managementAddress))
   ) {
-    throw new HttpError(400, "Enter a valid router hostname, IP address, or management URL.");
+    throw new HttpError(400, "Enter a valid router hostname, IP address, or management URL, or leave it blank.");
   }
-  if (managementMode === "cloud") {
+  if (managementMode === "cloud" && managementAddress.trim() !== "") {
     let url;
     try {
       url = new URL(managementAddress);
@@ -239,9 +269,9 @@ function sanitizeRouterBody(body, { creating = false, existing = {} } = {}) {
     if (url.protocol !== "https:" || url.username || url.password) {
       throw new HttpError(400, "Cloud management requires an HTTPS URL without embedded credentials.");
     }
-  } else if (
+  } else if (managementMode === "private-network" && managementAddress.trim() !== "" && (
     !/^(?:https?:\/\/)?[A-Za-z0-9._:[\]-]+(?::\d{1,5})?$/.test(managementAddress)
-  ) {
+  )) {
     throw new HttpError(400, "Enter a valid private-network hostname, IP address, or management URL.");
   }
   if ("managementAddress" in body || creating) {
@@ -317,6 +347,8 @@ function sanitizeRouterBody(body, { creating = false, existing = {} } = {}) {
     const setup = body.setupProfile;
     const allowedSetupFields = new Set([
       "routerState",
+      "installationMode",
+      "fullProvisioningConfirmed",
       "wifiVouchers",
       "pppoeLines",
       "brandedPortal",
@@ -325,6 +357,8 @@ function sanitizeRouterBody(body, { creating = false, existing = {} } = {}) {
       "loginPageAddress",
       "officeNetwork",
       "internetPort",
+      "lanInterfaces",
+      "lanCidr",
     ]);
     if (
       typeof setup !== "object" ||
@@ -334,9 +368,18 @@ function sanitizeRouterBody(body, { creating = false, existing = {} } = {}) {
     ) {
       throw new HttpError(400, "Router setup details contain unsupported fields.");
     }
+    if (
+      (setup.fullProvisioningConfirmed !== undefined &&
+        typeof setup.fullProvisioningConfirmed !== "boolean") ||
+      (setup.lanInterfaces !== undefined && !Array.isArray(setup.lanInterfaces)) ||
+      (setup.lanCidr !== undefined && typeof setup.lanCidr !== "string")
+    ) {
+      throw new HttpError(400, "Full-provisioning confirmation and LAN settings have invalid types.");
+    }
 
     const current = existing.setupProfile ?? {};
     const routerState = setup.routerState ?? current.routerState ?? "blank";
+    const installationMode = setup.installationMode ?? current.installationMode ?? "connect-only";
     const capacity = setup.capacity ?? current.capacity ?? "S";
     const internetPort = setup.internetPort ?? current.internetPort ?? "ether1";
     const loginPageAddress = setup.loginPageAddress ?? current.loginPageAddress ?? "";
@@ -346,8 +389,8 @@ function sanitizeRouterBody(body, { creating = false, existing = {} } = {}) {
     if (!["S", "M", "L", "XL"].includes(capacity)) {
       throw new HttpError(400, "Choose a valid expected device capacity.");
     }
-    if (typeof internetPort !== "string" || !/^ether[1-9]\d*$/.test(internetPort)) {
-      throw new HttpError(400, "Choose a valid Ethernet internet port.");
+    if (typeof internetPort !== "string" || !/^[A-Za-z0-9_.-]{1,15}$/.test(internetPort)) {
+      throw new HttpError(400, "Choose a valid RouterOS internet interface name.");
     }
     if (
       typeof loginPageAddress !== "string" ||
@@ -377,6 +420,11 @@ function sanitizeRouterBody(body, { creating = false, existing = {} } = {}) {
     }
     result.setupProfile = {
       routerState,
+      installationMode,
+      fullProvisioningConfirmed:
+        routerState === "blank" &&
+        installationMode === "full-provisioning" &&
+        setup.fullProvisioningConfirmed === true,
       wifiVouchers: setup.wifiVouchers ?? current.wifiVouchers ?? true,
       pppoeLines: setup.pppoeLines ?? current.pppoeLines ?? false,
       brandedPortal: setup.brandedPortal ?? current.brandedPortal ?? true,
@@ -385,13 +433,31 @@ function sanitizeRouterBody(body, { creating = false, existing = {} } = {}) {
       loginPageAddress,
       officeNetwork,
       internetPort,
+      lanInterfaces: setup.lanInterfaces ?? current.lanInterfaces ?? [],
+      lanCidr: setup.lanCidr ?? current.lanCidr ?? "192.168.88.1/24",
     };
+    validateRouterProvisioningProfile(result.setupProfile);
   }
 
   return result;
 }
 
-function serializeRouter(router) {
+function serializeRouter(router, { managementEnabled = false } = {}) {
+  const managementApiLastCheckedAt = router.managementApiLastCheckedAt ?? null;
+  const managementApiCheckTime = managementApiLastCheckedAt
+    ? new Date(managementApiLastCheckedAt).getTime()
+    : Number.NaN;
+  const now = Date.now();
+  const managementApiCheckIsFresh = Number.isFinite(managementApiCheckTime) &&
+    managementApiCheckTime <= now &&
+    now - managementApiCheckTime <= routerManagementStatusTtlMs;
+  const managementApiStatus = !managementEnabled
+    ? "not_configured"
+    : managementApiCheckIsFresh
+      ? router.managementApiStatus ?? "unknown"
+      : router.managementApiStatus === "not_configured"
+        ? "not_configured"
+        : "unknown";
   return {
     id: String(router._id ?? router.id),
     displayName: router.displayName,
@@ -408,6 +474,8 @@ function serializeRouter(router) {
     },
     setupProfile: {
       routerState: router.setupProfile?.routerState ?? "blank",
+      installationMode: router.setupProfile?.installationMode ?? "connect-only",
+      fullProvisioningConfirmed: router.setupProfile?.fullProvisioningConfirmed ?? false,
       wifiVouchers: router.setupProfile?.wifiVouchers ?? true,
       pppoeLines: router.setupProfile?.pppoeLines ?? false,
       brandedPortal: router.setupProfile?.brandedPortal ?? true,
@@ -416,6 +484,8 @@ function serializeRouter(router) {
       loginPageAddress: router.setupProfile?.loginPageAddress ?? "",
       officeNetwork: router.setupProfile?.officeNetwork ?? false,
       internetPort: router.setupProfile?.internetPort ?? "ether1",
+      lanInterfaces: router.setupProfile?.lanInterfaces ?? [],
+      lanCidr: router.setupProfile?.lanCidr ?? "192.168.88.1/24",
     },
     enabled: router.enabled ?? true,
     connectionStatus: router.connectionStatus ?? "unknown",
@@ -423,6 +493,12 @@ function serializeRouter(router) {
     registeredAt: router.registeredAt ?? null,
     gatewayHandshakeAt: router.gatewayHandshakeAt ?? null,
     routerAuthenticatedAt: router.routerAuthenticatedAt ?? null,
+    managementApiStatus,
+    managementApiLastCheckedAt,
+    managementApiLastSuccessAt: router.managementApiLastSuccessAt ?? null,
+    managementApiErrorCode: managementApiCheckIsFresh
+      ? router.managementApiErrorCode ?? null
+      : null,
     createdAt: router.createdAt,
     updatedAt: router.updatedAt,
   };
@@ -480,6 +556,7 @@ export function createAdminRouter({
     create: (entry) => AuditLog.create(entry),
   },
   comparePassword = (password, hash) => bcrypt.compare(password, hash),
+  routerManagementEnabled = false,
 } = {}) {
   const router = express.Router();
 
@@ -602,7 +679,11 @@ export function createAdminRouter({
   router.get("/routers", requireAdmin(userRepository), async (_request, response, next) => {
     try {
       const routers = await routerRepository.list();
-      response.json({ routers: routers.map(serializeRouter) });
+      response.json({
+        routers: routers.map((routerRecord) =>
+          serializeRouter(routerRecord, { managementEnabled: routerManagementEnabled })
+        ),
+      });
     } catch (error) {
       next(error);
     }
@@ -618,6 +699,52 @@ export function createAdminRouter({
           return;
         }
         response.json(await routerGatewayService.getRouterRegistration(request.params.id));
+      } catch (error) {
+        next(error);
+      }
+    },
+  );
+
+  router.get(
+    "/routers/:id/management-status",
+    requireAdmin(userRepository),
+    async (request, response, next) => {
+      try {
+        if (!routerGatewayService?.getRouterManagementStatus) {
+          throw new HttpError(503, "Gateway-mediated router management is not enabled.");
+        }
+        response.json(await routerGatewayService.getRouterManagementStatus(request.params.id));
+      } catch (error) {
+        next(error);
+      }
+    },
+  );
+
+  router.post(
+    "/routers/:id/management-read",
+    requireAdmin(userRepository),
+    requireRole(rolesAllowedToManagePackages, "You do not have permission to manage routers."),
+    async (request, response, next) => {
+      try {
+        const body = request.body;
+        if (
+          !body ||
+          typeof body !== "object" ||
+          Array.isArray(body) ||
+          Object.keys(body).some((key) => key !== "operation") ||
+          typeof body.operation !== "string"
+        ) {
+          throw new HttpError(400, "Provide one supported read-only RouterOS operation.");
+        }
+        if (!routerGatewayService?.readRouterManagement) {
+          throw new HttpError(503, "Gateway-mediated router management is not enabled.");
+        }
+        response.json(await routerGatewayService.readRouterManagement({
+          routerId: request.params.id,
+          operation: body.operation,
+          actor: request.admin,
+          ipAddress: request.ip,
+        }));
       } catch (error) {
         next(error);
       }
@@ -828,8 +955,21 @@ export function createAdminRouter({
       try {
         const input = sanitizeRouterBody(request.body, { creating: true });
         await validateRouterPackageMappings(input.hotspotSettings, packageRepository);
+        await assertRouterDisplayNameAvailable(routerRepository, input.displayName);
         const ownerId = await routerEnrollmentService.getBusinessOwnerId(request.admin);
-        const routerRecord = await routerRepository.create({ ...input, ownerId });
+        let routerRecord;
+        try {
+          routerRecord = await routerRepository.create({
+            ...input,
+            normalizedDisplayName: normalizeRouterDisplayName(input.displayName),
+            ownerId,
+          });
+        } catch (error) {
+          if (isDuplicateRouterDisplayNameError(error)) {
+            throw new HttpError(409, duplicateRouterDisplayNameMessage);
+          }
+          throw error;
+        }
         await auditRepository.create({
           actorId: request.admin.id,
           action: "router.create",
@@ -837,7 +977,9 @@ export function createAdminRouter({
           resourceId: String(routerRecord._id ?? routerRecord.id),
           ipAddress: request.ip,
         });
-        response.status(201).json({ router: serializeRouter(routerRecord) });
+        response.status(201).json({
+          router: serializeRouter(routerRecord, { managementEnabled: routerManagementEnabled }),
+        });
       } catch (error) {
         next(error);
       }
@@ -856,6 +998,12 @@ export function createAdminRouter({
         const existing = await routerRepository.findById(request.params.id);
         if (!existing) throw new HttpError(404, "Router not found.");
         const input = sanitizeRouterBody(request.body, { existing });
+        if (input.displayName !== undefined) {
+          if (normalizeRouterDisplayName(input.displayName) !== normalizeRouterDisplayName(existing.displayName)) {
+            await assertRouterDisplayNameAvailable(routerRepository, input.displayName, request.params.id);
+          }
+          input.normalizedDisplayName = normalizeRouterDisplayName(input.displayName);
+        }
         await validateRouterPackageMappings(input.hotspotSettings, packageRepository);
         const needsGatewayRevocation =
           input.enabled === false ||
@@ -866,8 +1014,19 @@ export function createAdminRouter({
         if (input.enabled === false) {
           await routerEnrollmentService.revokePendingForDisabledRouter(request.params.id);
         }
-        const routerRecord = await routerRepository.update(request.params.id, input);
+        let routerRecord;
+        try {
+          routerRecord = await routerRepository.update(request.params.id, input);
+        } catch (error) {
+          if (isDuplicateRouterDisplayNameError(error)) {
+            throw new HttpError(409, duplicateRouterDisplayNameMessage);
+          }
+          throw error;
+        }
         if (!routerRecord) throw new HttpError(404, "Router not found.");
+        if (input.setupProfile !== undefined) {
+          await routerEnrollmentService.invalidateInstallationAuthorization?.(request.params.id);
+        }
         await auditRepository.create({
           actorId: request.admin.id,
           action: "router.update",
@@ -876,7 +1035,7 @@ export function createAdminRouter({
           ipAddress: request.ip,
         });
         response.json({
-          router: serializeRouter(routerRecord),
+          router: serializeRouter(routerRecord, { managementEnabled: routerManagementEnabled }),
           ...(gatewayRevocation ? { gatewayRevocation } : {}),
         });
       } catch (error) {
@@ -908,7 +1067,7 @@ export function createAdminRouter({
           ipAddress: request.ip,
         });
         response.json({
-          router: serializeRouter(routerRecord),
+          router: serializeRouter(routerRecord, { managementEnabled: routerManagementEnabled }),
           gatewayRevocation,
         });
       } catch (error) {

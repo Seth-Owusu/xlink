@@ -13,6 +13,7 @@ import { AuditLog } from "./models/AuditLog.js";
 import { Router } from "./models/Router.js";
 import { RouterGatewayNonce } from "./models/RouterGatewayNonce.js";
 import { RouterGatewayRegistration } from "./models/RouterGatewayRegistration.js";
+import { routerGatewayProtocolVersion } from "./routerGatewayProtocol.js";
 
 const authWindowMs = 30_000;
 const heartbeatExpiryMs = 45_000;
@@ -27,6 +28,12 @@ function signRequest(secret, { timestamp, nonce, method, path, body }) {
   const bodyHash = createHash("sha256").update(body).digest("hex");
   return createHmac("sha256", secret)
     .update(`${timestamp}\n${nonce}\n${method.toUpperCase()}\n${path}\n${bodyHash}`)
+    .digest("hex");
+}
+
+function signProtocolAnnouncement(secret, signature, protocolVersion) {
+  return createHmac("sha256", secret)
+    .update(`xlink-gateway-protocol\n${protocolVersion}\n${signature}`)
     .digest("hex");
 }
 
@@ -188,6 +195,28 @@ export function createRouterGatewayAuth({
       });
       if (!isValidSignature(expected, suppliedSignature)) {
         throw new HttpError(401, "Gateway authentication failed.");
+      }
+
+      const protocolVersion = request.get("x-xlink-gateway-protocol-version");
+      const protocolSignature = request.get("x-xlink-gateway-protocol-signature");
+      if ((protocolVersion === undefined) !== (protocolSignature === undefined)) {
+        throw new HttpError(401, "Gateway authentication failed.");
+      }
+      if (protocolVersion === undefined) {
+        request.gatewayProtocolVersion = 1;
+      } else {
+        if (protocolVersion !== String(routerGatewayProtocolVersion)) {
+          throw new HttpError(409, "Gateway protocol version is unsupported.");
+        }
+        const expectedProtocolSignature = signProtocolAnnouncement(
+          sharedSecret,
+          suppliedSignature,
+          protocolVersion,
+        );
+        if (!isValidSignature(expectedProtocolSignature, protocolSignature)) {
+          throw new HttpError(401, "Gateway authentication failed.");
+        }
+        request.gatewayProtocolVersion = routerGatewayProtocolVersion;
       }
 
       await nonceRepository.consume(
@@ -479,6 +508,7 @@ export function signRouterGatewayRequest({
   body = {},
   timestamp = Date.now(),
   nonce = randomBytes(18).toString("base64url"),
+  protocolVersion,
 }) {
   const serializedBody = JSON.stringify(body);
   const signature = signRequest(secret, {
@@ -488,14 +518,26 @@ export function signRouterGatewayRequest({
     path,
     body: serializedBody,
   });
+  const headers = {
+    "Content-Type": "application/json",
+    "X-XLINK-Gateway-Id": gatewayId,
+    "X-XLINK-Gateway-Timestamp": String(timestamp),
+    "X-XLINK-Gateway-Nonce": nonce,
+    "X-XLINK-Gateway-Signature": signature,
+  };
+  if (protocolVersion !== undefined) {
+    if (protocolVersion !== routerGatewayProtocolVersion) {
+      throw new Error("Unsupported router gateway protocol version.");
+    }
+    headers["X-XLINK-Gateway-Protocol-Version"] = String(protocolVersion);
+    headers["X-XLINK-Gateway-Protocol-Signature"] = signProtocolAnnouncement(
+      secret,
+      signature,
+      String(protocolVersion),
+    );
+  }
   return {
     body: serializedBody,
-    headers: {
-      "Content-Type": "application/json",
-      "X-XLINK-Gateway-Id": gatewayId,
-      "X-XLINK-Gateway-Timestamp": String(timestamp),
-      "X-XLINK-Gateway-Nonce": nonce,
-      "X-XLINK-Gateway-Signature": signature,
-    },
+    headers,
   };
 }

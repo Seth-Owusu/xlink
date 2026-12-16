@@ -2,13 +2,19 @@ import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import mongoose from "mongoose";
 import request from "supertest";
+import tls from "node:tls";
 import { createApp } from "../app.js";
 import { RouterGatewayRegistration } from "../models/RouterGatewayRegistration.js";
 import { signRouterGatewayRequest } from "../routerGateway.js";
+import { encryptRouterManagementCredentials } from "../routerManagement.js";
 import {
   createRouterGatewayAgentRouter,
   createRouterGatewayRuntimeService as createRuntimeService,
 } from "../routerGatewayRuntime.js";
+import {
+  routerGatewayProtocolCapabilities,
+  routerGatewayProtocolVersion,
+} from "../routerGatewayProtocol.js";
 
 afterEach(async () => {
   await mongoose.disconnect();
@@ -20,10 +26,16 @@ const secondRouterId = "607f1f77bcf86cd799439022";
 const thirdRouterId = "607f1f77bcf86cd799439033";
 const gatewayId = "edge-gateway-1";
 const gatewaySecret = "gateway-test-secret-with-at-least-32-characters";
+const managementCredentialKey = "router-management-storage-key-test-only-32-chars";
 const sessionSecret = "test-session-secret-with-at-least-32-characters";
 const gatewayPublicKey = Buffer.alloc(32, 9).toString("base64");
 const firstPublicKey = Buffer.alloc(32, 1).toString("base64");
 const secondPublicKey = Buffer.alloc(32, 2).toString("base64");
+const routerManagementCredentials = {
+  username: "xlink-readonly",
+  password: "dummy-router-password",
+  caCertificate: tls.rootCertificates[0],
+};
 
 function duplicateKeyError() {
   return Object.assign(new Error("Duplicate key."), { code: 11000 });
@@ -31,9 +43,12 @@ function duplicateKeyError() {
 
 function createRuntimeFixture({
   now = () => new Date("2026-12-12T14:00:00.000Z"),
+  managementEnabled = true,
 } = {}) {
   const registrations = new Map();
   const jobs = new Map();
+  const managementCredentials = new Map();
+  const managementRequests = new Map();
   const routers = new Map([
     [firstRouterId, { _id: firstRouterId, vendor: "mikrotik", enabled: true, registrationStatus: "registered" }],
     [secondRouterId, { _id: secondRouterId, vendor: "mikrotik", enabled: true, registrationStatus: "registered" }],
@@ -119,6 +134,74 @@ function createRuntimeFixture({
     },
     async findJob(jobId) {
       return clone(jobs.get(jobId));
+    },
+    async findManagementCredential(routerId) {
+      return clone(managementCredentials.get(routerId));
+    },
+    async createManagementRequest(input) {
+      if ([...managementRequests.values()].some((value) =>
+        value.routerId === input.routerId && value.active
+      )) throw duplicateKeyError();
+      managementRequests.set(input.requestId, structuredClone(input));
+      return clone(managementRequests.get(input.requestId));
+    },
+    async findManagementRequest(requestId) {
+      return clone(managementRequests.get(requestId));
+    },
+    async claimManagementRequests(selectedGatewayId, at) {
+      const claimed = [];
+      for (const value of managementRequests.values()) {
+        if (
+          claimed.length >= 2 ||
+          value.gatewayId !== selectedGatewayId ||
+          !value.active ||
+          value.expiresAt <= at ||
+          !["queued", "running"].includes(value.status)
+        ) continue;
+        value.status = "running";
+        value.attempts += 1;
+        value.leaseExpiresAt = new Date(at.getTime() + 30_000);
+        claimed.push(clone(value));
+      }
+      return claimed;
+    },
+    async completeManagementRequest({ requestId, success, result, errorCode, completedAt }) {
+      const value = managementRequests.get(requestId);
+      if (!value?.active) return null;
+      Object.assign(value, {
+        status: success ? "succeeded" : "failed",
+        active: false,
+        result: success ? structuredClone(result) : null,
+        errorCode: success ? null : errorCode,
+        completedAt,
+        leaseExpiresAt: null,
+      });
+      return clone(value);
+    },
+    async expireManagementRequest(requestId, completedAt) {
+      const value = managementRequests.get(requestId);
+      if (!value?.active) return null;
+      Object.assign(value, {
+        status: "expired",
+        active: false,
+        errorCode: "router_timeout",
+        completedAt,
+        leaseExpiresAt: null,
+      });
+      return clone(value);
+    },
+    async updateRouterManagementStatus(routerId, values) {
+      const router = routers.get(routerId);
+      if (!router) return null;
+      Object.assign(router, {
+        managementApiStatus: values.status,
+        managementApiErrorCode: values.errorCode ?? null,
+        managementApiLastCheckedAt: values.checkedAt,
+        ...(values.status === "reachable"
+          ? { managementApiLastSuccessAt: values.checkedAt }
+          : {}),
+      });
+      return clone(router);
     },
     async setOperationState({
       routerIdentity,
@@ -326,6 +409,9 @@ function createRuntimeFixture({
   };
   const service = createRuntimeService({
     gatewayId,
+    sharedSecret: gatewaySecret,
+    managementEnabled,
+    managementCredentialKey,
     tunnelCidr: "10.89.0.0/24",
     gatewayTunnelAddress: "10.89.0.1",
     gatewayPublicKey,
@@ -338,6 +424,9 @@ function createRuntimeFixture({
       async findById(id) {
         return routers.has(id) ? structuredClone(routers.get(id)) : null;
       },
+      async updateManagementStatus(id, values) {
+        return repository.updateRouterManagementStatus(id, values);
+      },
     },
     auditRepository: {
       async create(entry) {
@@ -347,7 +436,14 @@ function createRuntimeFixture({
     now,
     generateId: () => `00000000-0000-4000-8000-${String(++sequence).padStart(12, "0")}`,
   });
-  return { service, repository, routers, audits };
+  return {
+    service,
+    repository,
+    routers,
+    audits,
+    managementCredentials,
+    managementRequests,
+  };
 }
 
 test("installation configuration exposes the gateway tunnel CIDR and endpoint", async () => {
@@ -382,6 +478,256 @@ async function provision(service, routerId = firstRouterId) {
   assert.equal(completion.status, "succeeded");
   return { queued, job: claimed.jobs[0] };
 }
+
+async function reportConnectedPeer(service, repository, routerId = firstRouterId) {
+  const registration = [...repository.registrations.values()].find((value) =>
+    value.routerId === routerId && value.active
+  );
+  const reportedAt = new Date("2026-12-12T14:00:00.000Z");
+  await service.recordAgentSnapshot({
+    interfaceName: "wg0",
+    gatewayPublicKey,
+    reportedAt,
+    peers: [{
+      publicKey: registration.wireGuardPublicKey,
+      allowedIps: [`${registration.tunnelAddress}/32`],
+      latestHandshakeSeconds: Math.floor(reportedAt.getTime() / 1000),
+      rxBytes: 128,
+      txBytes: 256,
+    }],
+  });
+  return registration;
+}
+
+async function waitForManagementRequest(requests) {
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    const request = [...requests.values()][0];
+    if (request) return request;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+  throw new Error("Management request was not queued.");
+}
+
+test("read-only RouterOS management requests are bound to an enrolled router and audited", async () => {
+  const {
+    service,
+    repository,
+    audits,
+    managementCredentials,
+    managementRequests,
+  } = createRuntimeFixture();
+  await register(service);
+  await provision(service);
+  const registration = await reportConnectedPeer(service, repository);
+  managementCredentials.set(firstRouterId, {
+    routerId: firstRouterId,
+    gatewayId,
+    encryptedCredentials: encryptRouterManagementCredentials(
+      routerManagementCredentials,
+      managementCredentialKey,
+      { routerId: firstRouterId, gatewayId },
+    ),
+  });
+
+  const pendingRead = service.readRouterManagement({
+    routerId: firstRouterId,
+    operation: "interfaces",
+    actor: { id: ownerId },
+    ipAddress: "192.0.2.10",
+  });
+  const queued = await waitForManagementRequest(managementRequests);
+  assert.equal(queued.tunnelAddress, registration.tunnelAddress);
+  assert.equal(queued.tunnelAddress, "10.89.0.2");
+  assert.equal(JSON.stringify(queued).includes(routerManagementCredentials.password), false);
+
+  const poll = await service.pollAgent();
+  assert.equal(poll.managementRequests.length, 1);
+  assert.equal(poll.managementRequests[0].routerIdentity, registration.routerIdentity);
+  assert.equal(poll.managementRequests[0].tunnelAddress, registration.tunnelAddress);
+  assert.equal(poll.managementRequests[0].operation, "interfaces");
+
+  const operationResult = {
+    interfaces: [{
+      name: "ether1",
+      type: "ether",
+      running: true,
+      disabled: false,
+    }],
+  };
+  await service.completeManagementRead({
+    requestId: queued.requestId,
+    success: true,
+    result: operationResult,
+  });
+  const readResult = await pendingRead;
+
+  assert.equal(readResult.status, "reachable");
+  assert.deepEqual(readResult.result, operationResult);
+  assert.equal(readResult.lastSuccessfulAt.toISOString(), "2026-12-12T14:00:00.000Z");
+  assert.equal(managementRequests.get(queued.requestId).status, "succeeded");
+  assert.ok(audits.some((entry) =>
+    entry.action === "router.management.read.request" &&
+    entry.resourceId === firstRouterId
+  ));
+  assert.ok(audits.some((entry) =>
+    entry.action === "router.management.read.result" &&
+    entry.metadata.status === "reachable"
+  ));
+});
+
+test("remote management remains explicitly disabled unless server configuration enables it", async () => {
+  const { service } = createRuntimeFixture({ managementEnabled: false });
+  const status = await service.getRouterManagementStatus(firstRouterId);
+
+  assert.equal(status.remoteManagement.enabled, false);
+  assert.equal(status.remoteManagement.credentialsConfigured, false);
+  assert.equal(status.remoteManagement.manageable, false);
+  assert.equal(status.routerApi.status, "not_configured");
+  await assert.rejects(service.readRouterManagement({
+    routerId: firstRouterId,
+    operation: "interfaces",
+    actor: { id: ownerId },
+  }), (error) => error.status === 503);
+});
+
+test("RouterOS authentication failures are surfaced and not reported as manageable", async () => {
+  const { service, repository, managementCredentials, managementRequests } = createRuntimeFixture();
+  await register(service);
+  await provision(service);
+  await reportConnectedPeer(service, repository);
+  managementCredentials.set(firstRouterId, {
+    routerId: firstRouterId,
+    gatewayId,
+    encryptedCredentials: encryptRouterManagementCredentials(
+      routerManagementCredentials,
+      managementCredentialKey,
+      { routerId: firstRouterId, gatewayId },
+    ),
+  });
+  const pendingRead = service.readRouterManagement({
+    routerId: firstRouterId,
+    operation: "overview",
+    actor: { id: ownerId },
+  });
+  const queued = await waitForManagementRequest(managementRequests);
+  await service.pollAgent();
+  await service.completeManagementRead({
+    requestId: queued.requestId,
+    success: false,
+    errorCode: "router_authentication_failed",
+  });
+
+  const result = await pendingRead;
+  const status = await service.getRouterManagementStatus(firstRouterId);
+
+  assert.equal(result.status, "authentication_failed");
+  assert.equal(result.errorCode, "router_authentication_failed");
+  assert.equal(status.routerApi.reachable, false);
+  assert.equal(status.remoteManagement.manageable, false);
+});
+
+test("read-only management distinguishes gateway offline, router offline, disabled routers and unauthenticated callers", async () => {
+  const { service, routers } = createRuntimeFixture();
+  await assert.rejects(service.readRouterManagement({
+    routerId: firstRouterId,
+    operation: "overview",
+    actor: null,
+  }), (error) => error.status === 401);
+
+  const gatewayUnavailable = await service.readRouterManagement({
+    routerId: firstRouterId,
+    operation: "overview",
+    actor: { id: ownerId },
+  });
+  assert.equal(gatewayUnavailable.status, "gateway_offline");
+
+  await register(service);
+  await provision(service);
+  await service.recordAgentSnapshot({
+    interfaceName: "wg0",
+    gatewayPublicKey,
+    peers: [],
+  });
+  const routerUnavailable = await service.readRouterManagement({
+    routerId: firstRouterId,
+    operation: "overview",
+    actor: { id: ownerId },
+  });
+  assert.equal(routerUnavailable.status, "router_offline");
+
+  routers.get(firstRouterId).enabled = false;
+  const disabled = await service.readRouterManagement({
+    routerId: firstRouterId,
+    operation: "overview",
+    actor: { id: ownerId },
+  });
+  assert.equal(disabled.status, "router_offline");
+  assert.equal(disabled.errorCode, "router_peer_unverified");
+});
+
+test("read-only management never treats an old API success as a current connection", async () => {
+  const { service, repository, routers, managementCredentials } = createRuntimeFixture();
+  await register(service);
+  await provision(service);
+  await reportConnectedPeer(service, repository);
+  managementCredentials.set(firstRouterId, {
+    routerId: firstRouterId,
+    gatewayId,
+    encryptedCredentials: encryptRouterManagementCredentials(
+      routerManagementCredentials,
+      managementCredentialKey,
+      { routerId: firstRouterId, gatewayId },
+    ),
+  });
+  const router = routers.get(firstRouterId);
+  router.managementApiStatus = "reachable";
+  router.managementApiLastCheckedAt = new Date("2026-12-12T13:54:59.999Z");
+  router.managementApiLastSuccessAt = router.managementApiLastCheckedAt;
+
+  const stale = await service.getRouterManagementStatus(firstRouterId);
+  assert.equal(stale.gateway.status, "available");
+  assert.equal(stale.wireGuard.status, "connected");
+  assert.equal(stale.routerApi.status, "unknown");
+  assert.equal(stale.routerApi.reachable, false);
+  assert.equal(stale.remoteManagement.manageable, false);
+  assert.equal(stale.routerApi.lastSuccessfulAt.toISOString(), "2026-12-12T13:54:59.999Z");
+
+  router.managementApiLastCheckedAt = new Date("2026-12-12T13:56:00.000Z");
+  const fresh = await service.getRouterManagementStatus(firstRouterId);
+  assert.equal(fresh.routerApi.status, "reachable");
+  assert.equal(fresh.remoteManagement.manageable, true);
+});
+
+test("gateway claim rechecks current router enrollment before releasing credentials", async () => {
+  const { service, repository, routers, managementCredentials, managementRequests } =
+    createRuntimeFixture();
+  await register(service);
+  await provision(service);
+  await reportConnectedPeer(service, repository);
+  managementCredentials.set(firstRouterId, {
+    routerId: firstRouterId,
+    gatewayId,
+    encryptedCredentials: encryptRouterManagementCredentials(
+      routerManagementCredentials,
+      managementCredentialKey,
+      { routerId: firstRouterId, gatewayId },
+    ),
+  });
+  const pendingRead = service.readRouterManagement({
+    routerId: firstRouterId,
+    operation: "interfaces",
+    actor: { id: ownerId },
+  });
+  const queued = await waitForManagementRequest(managementRequests);
+  routers.get(firstRouterId).registrationStatus = "unregistered";
+
+  const poll = await service.pollAgent();
+  const readResult = await pendingRead;
+
+  assert.equal(poll.managementRequests.length, 0);
+  assert.equal(readResult.status, "router_offline");
+  assert.equal(readResult.errorCode, "router_peer_unverified");
+});
 
 test("gateway registration assigns distinct tunnel addresses and rejects reused public keys", async () => {
   const { service, repository } = createRuntimeFixture();
@@ -804,6 +1150,122 @@ test("agent API requires HMAC authentication, consumes nonces once, and exposes 
   assert.equal(polls, 1);
 });
 
+test("gateway protocol negotiation preserves legacy poll responses and authenticates v2 capabilities", async () => {
+  const consumed = new Set();
+  const router = createRouterGatewayAgentRouter({
+    gatewayId,
+    sharedSecret: gatewaySecret,
+    service: {
+      async pollAgent({ protocolVersion }) {
+        const base = {
+          gatewayId,
+          interfaceName: "wg0",
+          gatewayPublicKey,
+          jobs: [],
+          managedPeers: [],
+        };
+        return protocolVersion === routerGatewayProtocolVersion
+          ? {
+              ...base,
+              protocolVersion,
+              capabilities: routerGatewayProtocolCapabilities,
+              pendingRevocations: [],
+              managementRequests: [],
+            }
+          : base;
+      },
+    },
+    nonceRepository: {
+      async consume(id, nonce) {
+        const token = `${id}:${nonce}`;
+        if (consumed.has(token)) throw duplicateKeyError();
+        consumed.add(token);
+      },
+    },
+  });
+  const app = createApp({ routerGatewayAgentRouter: router });
+  const path = "/api/router-gateway/agent/poll";
+  const legacySigned = signRouterGatewayRequest({
+    secret: gatewaySecret,
+    gatewayId,
+    method: "POST",
+    path,
+    body: {},
+    timestamp: Date.now(),
+    nonce: Buffer.alloc(18, 12).toString("base64url"),
+  });
+  const legacy = await request(app).post(path).set(legacySigned.headers).send({});
+  assert.equal(legacy.status, 200);
+  assert.equal(legacy.body.protocolVersion, undefined);
+  assert.equal(legacy.body.managementRequests, undefined);
+  assert.equal(legacy.body.pendingRevocations, undefined);
+
+  const versionedSigned = signRouterGatewayRequest({
+    secret: gatewaySecret,
+    gatewayId,
+    method: "POST",
+    path,
+    body: {},
+    protocolVersion: routerGatewayProtocolVersion,
+    timestamp: Date.now(),
+    nonce: Buffer.alloc(18, 13).toString("base64url"),
+  });
+  const versioned = await request(app).post(path).set(versionedSigned.headers).send({});
+  assert.equal(versioned.status, 200);
+  assert.equal(versioned.body.protocolVersion, routerGatewayProtocolVersion);
+  assert.deepEqual(versioned.body.capabilities, routerGatewayProtocolCapabilities);
+
+  const tamperedHeaders = {
+    ...versionedSigned.headers,
+    "X-XLINK-Gateway-Protocol-Signature": "0".repeat(64),
+  };
+  const tampered = await request(app).post(path).set(tamperedHeaders).send({});
+  assert.equal(tampered.status, 401);
+});
+
+test("management result submission requires the same authenticated gateway channel", async () => {
+  let submissions = 0;
+  const consumed = new Set();
+  const router = createRouterGatewayAgentRouter({
+    gatewayId,
+    sharedSecret: gatewaySecret,
+    service: {
+      async completeManagementRead(input) {
+        submissions += 1;
+        return { requestId: input.requestId, status: "failed" };
+      },
+    },
+    nonceRepository: {
+      async consume(id, nonce) {
+        const token = `${id}:${nonce}`;
+        if (consumed.has(token)) throw duplicateKeyError();
+        consumed.add(token);
+      },
+    },
+  });
+  const app = createApp({ routerGatewayAgentRouter: router });
+  const requestId = "00000000-0000-4000-8000-000000000001";
+  const path = `/api/router-gateway/agent/management-requests/${requestId}/result`;
+  const body = { success: false, errorCode: "router_offline" };
+  const signed = signRouterGatewayRequest({
+    secret: gatewaySecret,
+    gatewayId,
+    method: "POST",
+    path,
+    body,
+    timestamp: Date.now(),
+    nonce: Buffer.alloc(18, 8).toString("base64url"),
+  });
+
+  assert.equal((await request(app).post(path).send(body)).status, 401);
+  assert.equal((await request(app).post(path)
+    .set(signed.headers)
+    .send({ success: false, errorCode: "router_authentication_failed" })).status, 401);
+  assert.equal((await request(app).post(path).set(signed.headers).send(body)).status, 200);
+  assert.equal((await request(app).post(path).set(signed.headers).send(body)).status, 401);
+  assert.equal(submissions, 1);
+});
+
 test("support cannot provision gateway peers through admin APIs", async () => {
   const { service } = createRuntimeFixture();
   const support = {
@@ -831,6 +1293,10 @@ test("support cannot provision gateway peers through admin APIs", async () => {
   const denied = await agent.post(`/api/admin/routers/${firstRouterId}/gateway-provisioning`)
     .set("Origin", "http://localhost:5173");
   assert.equal(denied.status, 403);
+  const managementDenied = await agent.post(`/api/admin/routers/${firstRouterId}/management-read`)
+    .set("Origin", "http://localhost:5173")
+    .send({ operation: "interfaces" });
+  assert.equal(managementDenied.status, 403);
 });
 
 test("gateway registration schema keeps public keys private from default model queries", () => {

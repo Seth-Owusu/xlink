@@ -10,6 +10,7 @@ import {
   createRouterInstallationScript,
   validateRouterInstallationGatewaySettings,
 } from "./routerInstallationScript.js";
+import { validateRouterProvisioningProfile } from "./routerProvisioningProfile.js";
 
 const defaultTokenTtlMs = 15 * 60 * 1000;
 const minimumTokenTtlMs = 60 * 1000;
@@ -18,13 +19,65 @@ const maximumInstallationTokenTtlMs = 15 * 60 * 1000;
 const tokenPattern = /^[A-Za-z0-9_-]{43}$/;
 const publicKeyPattern = /^[A-Za-z0-9+/]{43}=$/;
 
+function installationProfileSnapshot(routerRecord) {
+  const setup = routerRecord?.setupProfile ?? {};
+  return {
+    routerState: setup.routerState ?? "blank",
+    installationMode: setup.installationMode ?? "connect-only",
+    fullProvisioningConfirmed: setup.fullProvisioningConfirmed ?? false,
+    capacity: setup.capacity ?? "S",
+    loginPageAddress: setup.loginPageAddress ?? "",
+    wifiVouchers: setup.wifiVouchers ?? true,
+    pppoeLines: setup.pppoeLines ?? false,
+    brandedPortal: setup.brandedPortal ?? true,
+    blockHotspotSharing: setup.blockHotspotSharing ?? false,
+    officeNetwork: setup.officeNetwork ?? false,
+    internetPort: setup.internetPort ?? "ether1",
+    lanInterfaces: Array.isArray(setup.lanInterfaces) ? setup.lanInterfaces : [],
+    lanCidr: setup.lanCidr ?? "192.168.88.1/24",
+  };
+}
+
+function hashInstallationProfile(routerRecord) {
+  return createHash("sha256")
+    .update(JSON.stringify(installationProfileSnapshot(routerRecord)))
+    .digest("hex");
+}
+
+function installationProfileMongoFilter(routerRecord) {
+  const setupProfile = routerRecord?.setupProfile ?? {};
+  const fields = [
+    "routerState",
+    "installationMode",
+    "fullProvisioningConfirmed",
+    "capacity",
+    "loginPageAddress",
+    "wifiVouchers",
+    "pppoeLines",
+    "brandedPortal",
+    "blockHotspotSharing",
+    "officeNetwork",
+    "internetPort",
+    "lanInterfaces",
+    "lanCidr",
+  ];
+  return Object.fromEntries(fields.map((field) => [
+    `setupProfile.${field}`,
+    Object.prototype.hasOwnProperty.call(setupProfile, field)
+      ? setupProfile[field]
+      : { $exists: false },
+  ]));
+}
+
 export function createMongoRouterEnrollmentRepository({
   routerModel = Router,
 } = {}) {
   const withPrivateFields = (query) => query
     .select(
       "+enrollmentTokenHash +devicePublicKey +enrollmentCreatedBy " +
-      "+installationAuthorizationHash +installationAuthorizationCreatedBy",
+      "+enrollmentProfileHash " +
+      "+installationAuthorizationHash +installationAuthorizationCreatedBy " +
+      "+installationAuthorizationProfileHash",
     )
     .lean();
 
@@ -51,6 +104,8 @@ export function createMongoRouterEnrollmentRepository({
       expiresAt,
       purpose,
       gatewayId,
+      enrollmentProfileHash,
+      setupProfileSnapshot,
       replacePending,
       allowRegistered,
     }) {
@@ -71,6 +126,7 @@ export function createMongoRouterEnrollmentRepository({
           enrollmentCreatedAt: createdAt,
           enrollmentExpiresAt: expiresAt,
           enrollmentPurpose: purpose,
+          enrollmentProfileHash: enrollmentProfileHash ?? null,
           enrollmentCreatedBy: actorId,
           enrollmentGatewayId: gatewayId ?? null,
         },
@@ -81,6 +137,9 @@ export function createMongoRouterEnrollmentRepository({
           _id: routerId,
           ownerId,
           enabled: true,
+          ...(enrollmentProfileHash
+            ? installationProfileMongoFilter({ setupProfile: setupProfileSnapshot })
+            : {}),
           $or: eligibleStates,
         },
         update,
@@ -104,12 +163,15 @@ export function createMongoRouterEnrollmentRepository({
           enrollmentTokenHash: 1,
           enrollmentExpiresAt: 1,
           enrollmentPurpose: 1,
+          enrollmentProfileHash: 1,
           enrollmentCreatedBy: 1,
           enrollmentGatewayId: 1,
           installationAuthorizationHash: 1,
           installationAuthorizationExpiresAt: 1,
+          installationAuthorizationConsumedAt: 1,
           installationAuthorizationCreatedBy: 1,
           installationAuthorizationGatewayId: 1,
+          installationAuthorizationProfileHash: 1,
         },
       };
       if (!allowRegistered) update.$set = { registrationStatus: "unregistered" };
@@ -130,13 +192,16 @@ export function createMongoRouterEnrollmentRepository({
       actorId,
       gatewayId,
       registrationStatus,
+      profileHash,
+      setupProfileSnapshot,
     }) {
       const enrollmentFieldsToClear = registrationStatus === "registered"
-        ? { enrollmentTokenHash: 1, enrollmentExpiresAt: 1 }
+        ? { enrollmentTokenHash: 1, enrollmentExpiresAt: 1, enrollmentProfileHash: 1 }
         : {
             enrollmentTokenHash: 1,
             enrollmentExpiresAt: 1,
             enrollmentPurpose: 1,
+            enrollmentProfileHash: 1,
             enrollmentCreatedBy: 1,
             enrollmentGatewayId: 1,
           };
@@ -147,13 +212,16 @@ export function createMongoRouterEnrollmentRepository({
           enabled: true,
           vendor: "mikrotik",
           registrationStatus,
+          ...installationProfileMongoFilter({ setupProfile: setupProfileSnapshot }),
         },
         {
           $set: {
             installationAuthorizationHash: tokenHash,
             installationAuthorizationExpiresAt: expiresAt,
+            installationAuthorizationConsumedAt: null,
             installationAuthorizationCreatedBy: actorId,
             installationAuthorizationGatewayId: gatewayId,
+            installationAuthorizationProfileHash: profileHash,
             ...(registrationStatus === "pending"
               ? { registrationStatus: "unregistered" }
               : {}),
@@ -168,6 +236,35 @@ export function createMongoRouterEnrollmentRepository({
         routerModel.findOne({ installationAuthorizationHash: tokenHash }),
       );
     },
+    claimInstallationAuthorization({
+      routerId,
+      tokenHash,
+      gatewayId,
+      profileHash,
+      setupProfileSnapshot,
+      registrationStatus,
+      claimedAt,
+    }) {
+      return withPrivateFields(routerModel.findOneAndUpdate(
+        {
+          _id: routerId,
+          installationAuthorizationHash: tokenHash,
+          installationAuthorizationExpiresAt: { $gt: claimedAt },
+          $or: [
+            { installationAuthorizationConsumedAt: null },
+            { installationAuthorizationConsumedAt: { $exists: false } },
+          ],
+          installationAuthorizationGatewayId: gatewayId,
+          installationAuthorizationProfileHash: profileHash,
+          ...installationProfileMongoFilter({ setupProfile: setupProfileSnapshot }),
+          registrationStatus,
+          enabled: true,
+          vendor: "mikrotik",
+        },
+        { $set: { installationAuthorizationConsumedAt: claimedAt } },
+        { new: true, runValidators: true },
+      ));
+    },
     revokeInstallationAuthorization({ routerId, ownerId, tokenHash }) {
       return withPrivateFields(routerModel.findOneAndUpdate(
         { _id: routerId, ownerId, installationAuthorizationHash: tokenHash },
@@ -175,17 +272,64 @@ export function createMongoRouterEnrollmentRepository({
           $unset: {
             installationAuthorizationHash: 1,
             installationAuthorizationExpiresAt: 1,
+            installationAuthorizationConsumedAt: 1,
             installationAuthorizationCreatedBy: 1,
             installationAuthorizationGatewayId: 1,
+            installationAuthorizationProfileHash: 1,
           },
         },
         { new: true, runValidators: true },
       ));
     },
-    redeem({ tokenHash, devicePublicKey, registeredAt }) {
+    invalidateInstallationAuthorization(routerId) {
+      const unsetEnrollmentFields = {
+        enrollmentTokenHash: 1,
+        enrollmentExpiresAt: 1,
+        enrollmentPurpose: 1,
+        enrollmentProfileHash: 1,
+        enrollmentCreatedBy: 1,
+        enrollmentGatewayId: 1,
+      };
+      return Promise.all([
+        routerModel.updateOne(
+          { _id: routerId },
+          {
+            $unset: {
+              installationAuthorizationHash: 1,
+              installationAuthorizationExpiresAt: 1,
+              installationAuthorizationConsumedAt: 1,
+              installationAuthorizationCreatedBy: 1,
+              installationAuthorizationGatewayId: 1,
+              installationAuthorizationProfileHash: 1,
+            },
+          },
+        ),
+        routerModel.updateOne(
+          { _id: routerId, enrollmentPurpose: "routeros-installation", registrationStatus: "pending" },
+          { $set: { registrationStatus: "unregistered" }, $unset: unsetEnrollmentFields },
+        ),
+        routerModel.updateOne(
+          { _id: routerId, enrollmentPurpose: "routeros-installation" },
+          { $unset: unsetEnrollmentFields },
+        ),
+      ]);
+    },
+    redeem({
+      tokenHash,
+      devicePublicKey,
+      registeredAt,
+      enrollmentProfileHash,
+      setupProfileSnapshot,
+    }) {
       return withPrivateFields(routerModel.findOneAndUpdate(
         {
           enrollmentTokenHash: tokenHash,
+          ...(enrollmentProfileHash
+            ? {
+                enrollmentProfileHash,
+                ...installationProfileMongoFilter({ setupProfile: setupProfileSnapshot }),
+              }
+            : {}),
           registrationStatus: "pending",
           enrollmentExpiresAt: { $gt: registeredAt },
           enabled: true,
@@ -214,6 +358,7 @@ export function createMongoRouterEnrollmentRepository({
               enrollmentTokenHash: 1,
               enrollmentExpiresAt: 1,
               enrollmentPurpose: 1,
+              enrollmentProfileHash: 1,
               enrollmentCreatedBy: 1,
               enrollmentGatewayId: 1,
             },
@@ -225,8 +370,10 @@ export function createMongoRouterEnrollmentRepository({
             $unset: {
               installationAuthorizationHash: 1,
               installationAuthorizationExpiresAt: 1,
+              installationAuthorizationConsumedAt: 1,
               installationAuthorizationCreatedBy: 1,
               installationAuthorizationGatewayId: 1,
+              installationAuthorizationProfileHash: 1,
             },
           },
         ),
@@ -301,6 +448,7 @@ export function createRouterEnrollmentService({
     ipAddress,
     purpose = "device",
     gatewayId,
+    expectedInstallationProfileHash,
     replacePending = false,
     allowRegistered = false,
     ttlMs = tokenTtlMs,
@@ -313,6 +461,16 @@ export function createRouterEnrollmentService({
     }
     const { routerRecord, ownerId } = await findOwnedRouter(routerId, actor, { adoptLegacy: true });
     if (!routerRecord.enabled) throw new HttpError(409, "Disabled routers cannot be enrolled.");
+    const enrollmentProfileHash = purpose === "routeros-installation"
+      ? hashInstallationProfile(routerRecord)
+      : null;
+    if (
+      purpose === "routeros-installation" &&
+      expectedInstallationProfileHash &&
+      enrollmentProfileHash !== expectedInstallationProfileHash
+    ) {
+      throw new HttpError(409, "The router setup plan changed while installation was being prepared. Generate a fresh command.");
+    }
     if (routerRecord.registrationStatus === "registered" && !allowRegistered) {
       throw new HttpError(409, "This router is already registered.");
     }
@@ -343,6 +501,8 @@ export function createRouterEnrollmentService({
         expiresAt,
         purpose,
         gatewayId,
+        enrollmentProfileHash,
+        setupProfileSnapshot: routerRecord.setupProfile,
         replacePending,
         allowRegistered,
       });
@@ -482,6 +642,8 @@ export function createRouterEnrollmentService({
       if (routerRecord.vendor !== "mikrotik") {
         throw new HttpError(409, "Router installation scripts are available for enabled MikroTik profiles only.");
       }
+      const setupProfile = installationProfileSnapshot(routerRecord);
+      validateRouterProvisioningProfile(setupProfile);
       if (!routerGatewayService) {
         throw new HttpError(503, "WireGuard gateway registration is not enabled.");
       }
@@ -514,6 +676,7 @@ export function createRouterEnrollmentService({
         routerId,
         authorization: "A".repeat(43),
         temporaryFileName: "xlink-install-0123456789abcdef.rsc",
+        setupProfile,
       });
 
       const authorization = generateToken();
@@ -521,6 +684,7 @@ export function createRouterEnrollmentService({
         throw new Error("Installation authorization generator returned an invalid token.");
       }
       const authorizationHash = createHash("sha256").update(authorization).digest("hex");
+      const profileHash = hashInstallationProfile({ setupProfile });
       const expiresAt = new Date(now().getTime() + maximumInstallationTokenTtlMs);
       const authorizedRouter = await repository.issueInstallationAuthorization({
         routerId,
@@ -530,6 +694,8 @@ export function createRouterEnrollmentService({
         actorId: actor.id,
         gatewayId: gatewaySettings.gatewayId,
         registrationStatus: routerRecord.registrationStatus ?? "unregistered",
+        profileHash,
+        setupProfileSnapshot: routerRecord.setupProfile,
       });
       if (!authorizedRouter) {
         throw new HttpError(409, "The router installation state changed. Refresh and try again.");
@@ -557,6 +723,7 @@ export function createRouterEnrollmentService({
           routerId,
           authorization,
           temporaryFileName: `xlink-install-${randomBytes(8).toString("hex")}.rsc`,
+          setupProfile,
         }),
         expiresAt,
         gatewayId: gatewaySettings.gatewayId,
@@ -591,6 +758,13 @@ export function createRouterEnrollmentService({
       ) {
         throw new HttpError(409, "This router was enrolled outside the RouterOS installation flow.");
       }
+      const profileHash = hashInstallationProfile(routerRecord);
+      if (
+        typeof routerRecord.installationAuthorizationProfileHash !== "string" ||
+        routerRecord.installationAuthorizationProfileHash !== profileHash
+      ) {
+        throw new HttpError(409, "The router setup plan changed after this command was generated. Generate a fresh command.");
+      }
       if (!routerGatewayService) {
         throw new HttpError(503, "WireGuard gateway registration is not enabled.");
       }
@@ -604,12 +778,29 @@ export function createRouterEnrollmentService({
         routerRecord.installationAuthorizationCreatedBy ?? routerRecord.ownerId ?? "",
       );
       if (!actorId) throw new HttpError(401, "Installation authorization is invalid or expired.");
+      const claimedRouter = await repository.claimInstallationAuthorization({
+        routerId: routerRecordId,
+        tokenHash,
+        gatewayId: gatewaySettings.gatewayId,
+        profileHash,
+        setupProfileSnapshot: routerRecord.setupProfile,
+        registrationStatus: routerRecord.registrationStatus,
+        claimedAt: now(),
+      });
+      if (!claimedRouter) {
+        throw new HttpError(401, "Installation authorization is invalid, expired, or already used.");
+      }
+      const claimedProfileHash = hashInstallationProfile(claimedRouter);
+      if (claimedProfileHash !== profileHash) {
+        throw new HttpError(409, "The router setup plan changed while installation was being prepared. Generate a fresh command.");
+      }
       const { enrollment } = await createEnrollment({
         routerId: routerRecordId,
         actor: { id: actorId, role: "administrator" },
         ipAddress,
         purpose: "routeros-installation",
         gatewayId: gatewaySettings.gatewayId,
+        expectedInstallationProfileHash: profileHash,
         replacePending: true,
         allowRegistered: routerRecord.registrationStatus === "registered",
         ttlMs: Math.min(tokenTtlMs, maximumInstallationTokenTtlMs),
@@ -619,6 +810,7 @@ export function createRouterEnrollmentService({
         routerId: routerRecordId,
         token: enrollment.token,
         gatewaySettings,
+        setupProfile: installationProfileSnapshot(claimedRouter),
       });
     },
 
@@ -675,6 +867,18 @@ export function createRouterEnrollmentService({
       if (!existing || existing.ownerId == null) {
         throw new HttpError(401, "Enrollment token is invalid or expired.");
       }
+      const enrollmentProfileHash = existing.enrollmentPurpose === "routeros-installation"
+        ? hashInstallationProfile(existing)
+        : null;
+      if (
+        enrollmentProfileHash &&
+        (
+          typeof existing.enrollmentProfileHash !== "string" ||
+          existing.enrollmentProfileHash !== enrollmentProfileHash
+        )
+      ) {
+        throw new HttpError(401, "Enrollment token is invalid or expired.");
+      }
       if (
         !existing.enrollmentExpiresAt ||
         new Date(existing.enrollmentExpiresAt) <= registeredAt ||
@@ -699,7 +903,13 @@ export function createRouterEnrollmentService({
 
       let claimed;
       try {
-        claimed = await repository.redeem({ tokenHash, devicePublicKey, registeredAt });
+        claimed = await repository.redeem({
+          tokenHash,
+          devicePublicKey,
+          registeredAt,
+          enrollmentProfileHash,
+          setupProfileSnapshot: existing.setupProfile,
+        });
       } catch (error) {
         if (error?.code === 11000) throw new HttpError(409, "This device identity is already registered.");
         throw error;
@@ -735,6 +945,10 @@ export function createRouterEnrollmentService({
 
     async revokePendingForDisabledRouter(routerId) {
       return repository.revokePendingForDisabledRouter(routerId);
+    },
+
+    async invalidateInstallationAuthorization(routerId) {
+      return repository.invalidateInstallationAuthorization?.(routerId);
     },
   };
 }

@@ -14,7 +14,9 @@
     "start": "node server/index.js",
     "start:router-agent": "node server/routerAgent.js",
     "start:gateway-agent": "node server/gatewayAgent.js",
+    "router:management-credentials": "node server/setRouterManagementCredentials.js",
     "migrate:gateway-addresses": "node server/migrateGatewayAddressReservations.js",
+    "migrate:router-name-index": "node server/migrateRouterDisplayNameIndex.js",
     "seed:packages": "node server/seedPackages.js",
     "create:owner": "node server/createOwner.js",
     "test": "node --test"

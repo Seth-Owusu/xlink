@@ -9,7 +9,21 @@ import { Router } from "./models/Router.js";
 import { RouterGatewayAgentStatus } from "./models/RouterGatewayAgentStatus.js";
 import { RouterGatewayJob } from "./models/RouterGatewayJob.js";
 import { RouterGatewayRegistration } from "./models/RouterGatewayRegistration.js";
+import { RouterManagementCredential } from "./models/RouterManagementCredential.js";
+import { RouterManagementRequest } from "./models/RouterManagementRequest.js";
 import { createRouterGatewayAuth } from "./routerGateway.js";
+import {
+  routerGatewayProtocolCapabilities,
+  routerGatewayProtocolVersion,
+} from "./routerGatewayProtocol.js";
+import {
+  decryptRouterManagementCredentials,
+  encryptRouterManagementJobCredentials,
+  routerManagementErrorCodes,
+  routerManagementOperations,
+  routerManagementStatusTtlMs,
+  validateRouterManagementResult,
+} from "./routerManagement.js";
 
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const publicKeyPattern = /^[A-Za-z0-9+/]{43}=$/;
@@ -20,6 +34,23 @@ const maximumRevocationAttempts = 5;
 const revocationRetryBaseMs = 5_000;
 const revocationRetryMaxMs = 60_000;
 const retryableRevocationErrors = new Set(["wg_command_failed", "verification_failed"]);
+const managementRequestLeaseMs = 30_000;
+const managementRequestTimeoutMs = 20_000;
+const managementRequestPollMs = 200;
+const maximumManagementRequestsPerPoll = 2;
+const managementErrorMessages = {
+  gateway_offline: "The authenticated WireGuard gateway is unavailable.",
+  router_offline: "The router has no fresh verified WireGuard handshake.",
+  router_peer_unverified: "The router gateway peer no longer matches its enrolled identity.",
+  router_credentials_not_configured: "RouterOS read-only credentials have not been provisioned on the server.",
+  router_credentials_invalid: "Stored RouterOS credentials could not be decrypted; re-provision them with the server CLI.",
+  router_api_unavailable: "RouterOS REST is unavailable; confirm the HTTPS management service is enabled.",
+  router_authentication_failed: "RouterOS rejected the server-provisioned read-only API credentials.",
+  router_timeout: "The RouterOS API request timed out.",
+  router_tls_error: "RouterOS HTTPS certificate validation failed.",
+  router_response_too_large: "RouterOS returned data larger than the configured safety limit.",
+  router_invalid_response: "RouterOS returned an invalid read-only response.",
+};
 
 function isRecord(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -93,6 +124,9 @@ export function createMongoRouterGatewayRuntimeRepository({
   registrationModel = RouterGatewayRegistration,
   jobModel = RouterGatewayJob,
   agentStatusModel = RouterGatewayAgentStatus,
+  managementCredentialModel = RouterManagementCredential,
+  managementRequestModel = RouterManagementRequest,
+  routerModel = Router,
 } = {}) {
   const registrationQuery = (query) => query.select("+wireGuardPublicKey").lean();
   const jobQuery = (query) => query.lean();
@@ -144,6 +178,104 @@ export function createMongoRouterGatewayRuntimeRepository({
     },
     findJob(jobId) {
       return jobQuery(jobModel.findOne({ jobId }));
+    },
+    findManagementCredential(routerId) {
+      return managementCredentialModel.findOne({ routerId })
+        .select("+encryptedCredentials")
+        .lean();
+    },
+    createManagementRequest(value) {
+      return managementRequestModel.create(value);
+    },
+    findManagementRequest(requestId) {
+      return managementRequestModel.findOne({ requestId }).lean();
+    },
+    async claimManagementRequests(gatewayId, now, limit = maximumManagementRequestsPerPoll) {
+      await managementRequestModel.updateMany(
+        { gatewayId, active: true, expiresAt: { $lte: now }, status: "queued" },
+        { $set: { status: "expired", active: false, completedAt: now, errorCode: "router_timeout" } },
+      );
+      const requests = [];
+      for (let count = 0; count < limit; count += 1) {
+        const request = await managementRequestModel.findOneAndUpdate(
+          {
+            gatewayId,
+            active: true,
+            expiresAt: { $gt: now },
+            $or: [
+              { status: "queued" },
+              { status: "running", leaseExpiresAt: { $lte: now } },
+            ],
+          },
+          {
+            $set: {
+              status: "running",
+              leaseExpiresAt: new Date(now.getTime() + managementRequestLeaseMs),
+            },
+            $inc: { attempts: 1 },
+          },
+          { sort: { createdAt: 1 }, new: true },
+        ).select("+encryptedCredentials").lean();
+        if (!request) break;
+        requests.push(request);
+      }
+      return requests;
+    },
+    completeManagementRequest({
+      requestId,
+      success,
+      result,
+      errorCode,
+      completedAt,
+    }) {
+      return managementRequestModel.findOneAndUpdate(
+        { requestId, active: true, status: "running" },
+        {
+          $set: {
+            status: success ? "succeeded" : "failed",
+            active: false,
+            result: success ? result : null,
+            errorCode: success ? null : errorCode,
+            completedAt,
+            leaseExpiresAt: null,
+          },
+        },
+        { new: true, runValidators: true },
+      ).lean();
+    },
+    expireManagementRequest(requestId, completedAt) {
+      return managementRequestModel.findOneAndUpdate(
+        { requestId, active: true, status: { $in: ["queued", "running"] } },
+        {
+          $set: {
+            status: "expired",
+            active: false,
+            errorCode: "router_timeout",
+            completedAt,
+            leaseExpiresAt: null,
+          },
+        },
+        { new: true, runValidators: true },
+      ).lean();
+    },
+    updateRouterManagementStatus(routerId, { status, errorCode, checkedAt }) {
+      return routerModel.updateOne(
+        { _id: routerId },
+        {
+          $set: {
+            managementApiStatus: status,
+            managementApiLastCheckedAt: checkedAt,
+            managementApiErrorCode: errorCode ?? null,
+            ...(status === "reachable"
+              ? {
+                  managementApiLastSuccessAt: checkedAt,
+                  routerAuthenticatedAt: checkedAt,
+                }
+              : {}),
+          },
+        },
+        { runValidators: true },
+      );
     },
     async setOperationState({
       routerIdentity,
@@ -446,6 +578,9 @@ export function createMongoRouterGatewayRuntimeRepository({
 
 export function createRouterGatewayRuntimeService({
   gatewayId,
+  sharedSecret = process.env.ROUTER_GATEWAY_SHARED_SECRET,
+  managementEnabled = false,
+  managementCredentialKey = process.env.ROUTER_MANAGEMENT_CREDENTIAL_KEY,
   tunnelCidr,
   gatewayTunnelAddress,
   gatewayPublicKey,
@@ -454,7 +589,10 @@ export function createRouterGatewayRuntimeService({
   endpointPort,
   handshakeTtlSeconds = 120,
   repository = createMongoRouterGatewayRuntimeRepository(),
-  routerRepository = { findById: (id) => Router.findById(id).lean() },
+  routerRepository = {
+    findById: (id) => Router.findById(id).lean(),
+    updateManagementStatus: (id, values) => repository.updateRouterManagementStatus(id, values),
+  },
   auditRepository = { create: (entry) => AuditLog.create(entry) },
   now = () => new Date(),
   generateId = randomUUID,
@@ -825,6 +963,294 @@ export function createRouterGatewayRuntimeService({
     };
   }
 
+  async function updateManagementStatus(routerId, status, errorCode = null) {
+    const checkedAt = now();
+    if (typeof routerRepository.updateManagementStatus === "function") {
+      await routerRepository.updateManagementStatus(routerId, {
+        status,
+        errorCode,
+        checkedAt,
+      });
+    } else if (typeof repository.updateRouterManagementStatus === "function") {
+      await repository.updateRouterManagementStatus(routerId, {
+        status,
+        errorCode,
+        checkedAt,
+      });
+    }
+    return checkedAt;
+  }
+
+  function managementStatusForError(errorCode) {
+    return ({
+      gateway_offline: "gateway_offline",
+      router_offline: "router_offline",
+      router_peer_unverified: "router_offline",
+      router_credentials_not_configured: "not_configured",
+      router_credentials_invalid: "not_configured",
+      router_api_unavailable: "api_unavailable",
+      router_authentication_failed: "authentication_failed",
+      router_timeout: "timeout",
+      router_tls_error: "tls_error",
+      router_response_too_large: "response_too_large",
+      router_invalid_response: "invalid_response",
+    })[errorCode] ?? "invalid_response";
+  }
+
+  async function getRouterManagementStatus(routerId) {
+    if (typeof routerId !== "string" || !/^[a-f\d]{24}$/i.test(routerId)) {
+      throw new HttpError(400, "Invalid router identifier.");
+    }
+    const router = await routerRepository.findById(routerId);
+    if (!router) throw new HttpError(404, "Router not found.");
+    const [gateway, registrationResult, credential] = await Promise.all([
+      getProvisioningStatus(),
+      getRouterRegistration(routerId),
+      repository.findManagementCredential?.(routerId) ?? null,
+    ]);
+    const registration = registrationResult.registration;
+    const checkedAt = router.managementApiLastCheckedAt
+      ? new Date(router.managementApiLastCheckedAt)
+      : null;
+    const nowTime = now().getTime();
+    const apiCheckIsFresh = Boolean(
+      checkedAt &&
+      checkedAt.getTime() <= nowTime &&
+      nowTime - checkedAt.getTime() <= routerManagementStatusTtlMs,
+    );
+    const credentialsConfigured = Boolean(
+      managementEnabled &&
+      credential &&
+      typeof managementCredentialKey === "string" &&
+      managementCredentialKey.length >= 32,
+    );
+    const apiStatus = credentialsConfigured
+      ? apiCheckIsFresh ? router.managementApiStatus ?? "unknown" : "unknown"
+      : "not_configured";
+    const wireGuardStatus = registration?.status ?? "not_registered";
+    return {
+      gateway: {
+        status: gateway.status,
+        reason: gateway.reason,
+        lastAgentHeartbeatAt: gateway.lastAgentHeartbeatAt,
+      },
+      enrollment: router.registrationStatus ?? "unregistered",
+      wireGuard: {
+        status: wireGuardStatus,
+        lastHandshakeAt: registration?.lastHandshakeAt ?? null,
+      },
+      routerApi: {
+        status: apiStatus,
+        reachable: apiStatus === "reachable",
+        lastCheckedAt: checkedAt,
+        lastSuccessfulAt: router.managementApiLastSuccessAt ?? null,
+        errorCode: apiCheckIsFresh ? router.managementApiErrorCode ?? null : null,
+      },
+      remoteManagement: {
+        manageable: Boolean(
+          managementEnabled &&
+          router.enabled &&
+          router.vendor === "mikrotik" &&
+          router.registrationStatus === "registered" &&
+          gateway.status === "available" &&
+          registration?.active === true &&
+          registration.status === "connected" &&
+          apiStatus === "reachable",
+        ),
+        credentialsConfigured,
+        enabled: managementEnabled,
+        routerEnabled: router.enabled === true,
+      },
+    };
+  }
+
+  async function readRouterManagement({
+    routerId,
+    operation,
+    actor,
+    ipAddress,
+  }) {
+    if (!actor?.id) throw new HttpError(401, "Sign in is required.");
+    if (!managementEnabled) {
+      throw new HttpError(503, "Gateway-mediated RouterOS management is disabled by server configuration.");
+    }
+    if (!routerManagementOperations.includes(operation)) {
+      throw new HttpError(400, "Select a supported read-only RouterOS operation.");
+    }
+    if (typeof routerId !== "string" || !/^[a-f\d]{24}$/i.test(routerId)) {
+      throw new HttpError(400, "Invalid router identifier.");
+    }
+    const router = await routerRepository.findById(routerId);
+    if (!router) throw new HttpError(404, "Router not found.");
+
+    const requestId = generateId();
+    if (typeof requestId !== "string" || !uuidPattern.test(requestId)) {
+      throw new Error("Management request ID generator returned an invalid UUID.");
+    }
+    await auditRepository.create({
+      actorId: actor.id,
+      action: "router.management.read.request",
+      resourceType: "router",
+      resourceId: routerId,
+      ipAddress,
+      metadata: { gatewayId, requestId, operation, status: "requested" },
+    });
+
+    async function fail(code) {
+      const status = managementStatusForError(code);
+      const checkedAt = await updateManagementStatus(routerId, status, code);
+      const message = managementErrorMessages[code] ??
+        "RouterOS read-only management could not be verified.";
+      await auditRepository.create({
+        actorId: actor.id,
+        action: "router.management.read.result",
+        resourceType: "router",
+        resourceId: routerId,
+        ipAddress,
+        metadata: { gatewayId, requestId, operation, status, errorCode: code },
+      });
+      return {
+        requestId,
+        operation,
+        status,
+        errorCode: code,
+        message,
+        lastCheckedAt: checkedAt,
+        lastSuccessfulAt: router.managementApiLastSuccessAt ?? null,
+      };
+    }
+
+    if (!router.enabled || router.vendor !== "mikrotik" ||
+        router.registrationStatus !== "registered") {
+      return fail("router_peer_unverified");
+    }
+    const gateway = await getProvisioningStatus();
+    if (gateway.status !== "available") return fail("gateway_offline");
+    const registration = (await getRouterRegistration(routerId)).registration;
+    if (
+      !registration ||
+      registration.active !== true ||
+      registration.provisioningStatus !== "provisioned" ||
+      registration.status !== "connected"
+    ) {
+      return fail("router_offline");
+    }
+    if (typeof managementCredentialKey !== "string" || managementCredentialKey.length < 32) {
+      return fail("router_credentials_not_configured");
+    }
+    if (typeof sharedSecret !== "string" || sharedSecret.length < 32) {
+      return fail("gateway_offline");
+    }
+    const credential = await repository.findManagementCredential?.(routerId);
+    if (!credential || credential.gatewayId !== gatewayId) {
+      return fail("router_credentials_not_configured");
+    }
+
+    let decryptedCredentials;
+    try {
+      decryptedCredentials = decryptRouterManagementCredentials(
+        credential.encryptedCredentials,
+        managementCredentialKey,
+        { routerId, gatewayId },
+      );
+    } catch {
+      return fail("router_credentials_invalid");
+    }
+    const issuedAt = now();
+    const expiresAt = new Date(issuedAt.getTime() + managementRequestTimeoutMs);
+    const jobContext = {
+      routerId,
+      gatewayId,
+      requestId,
+      routerIdentity: registration.routerIdentity,
+      operation,
+    };
+    const encryptedCredentials = encryptRouterManagementJobCredentials(
+      decryptedCredentials,
+      sharedSecret,
+      jobContext,
+    );
+    try {
+      await repository.createManagementRequest({
+        requestId,
+        gatewayId,
+        routerId,
+        routerIdentity: registration.routerIdentity,
+        tunnelAddress: registration.tunnelAddress,
+        operation,
+        encryptedCredentials,
+        requestedBy: actor.id,
+        status: "queued",
+        active: true,
+        attempts: 0,
+        leaseExpiresAt: null,
+        expiresAt,
+        result: null,
+        errorCode: null,
+        completedAt: null,
+        purgeAt: new Date(expiresAt.getTime() + 24 * 60 * 60 * 1000),
+      });
+    } catch (error) {
+      if (error?.code === 11000) {
+        throw new HttpError(409, "A RouterOS management request is already in progress for this router.");
+      }
+      throw error;
+    }
+
+    const deadline = Date.now() + managementRequestTimeoutMs;
+    while (Date.now() < deadline) {
+      const current = await repository.findManagementRequest(requestId);
+      if (current && !current.active) {
+        if (current.status === "succeeded") {
+          const checkedAt = await updateManagementStatus(routerId, "reachable");
+          await auditRepository.create({
+            actorId: actor.id,
+            action: "router.management.read.result",
+            resourceType: "router",
+            resourceId: routerId,
+            ipAddress,
+            metadata: { gatewayId, requestId, operation, status: "reachable" },
+          });
+          return {
+            requestId,
+            operation,
+            status: "reachable",
+            result: current.result,
+            message: "RouterOS accepted the read-only API request over verified HTTPS.",
+            lastCheckedAt: checkedAt,
+            lastSuccessfulAt: checkedAt,
+          };
+        }
+        const code = current.errorCode ?? "router_api_unavailable";
+        const status = managementStatusForError(code);
+        const checkedAt = await updateManagementStatus(routerId, status, code);
+        await auditRepository.create({
+          actorId: actor.id,
+          action: "router.management.read.result",
+          resourceType: "router",
+          resourceId: routerId,
+          ipAddress,
+          metadata: { gatewayId, requestId, operation, status, errorCode: code },
+        });
+        return {
+          requestId,
+          operation,
+          status,
+          errorCode: code,
+          message: managementErrorMessages[code] ??
+            "RouterOS read-only management could not be verified.",
+          lastCheckedAt: checkedAt,
+          lastSuccessfulAt: router.managementApiLastSuccessAt ?? null,
+        };
+      }
+      await new Promise((resolve) => setTimeout(resolve, managementRequestPollMs));
+    }
+
+    await repository.expireManagementRequest(requestId, now());
+    const timeoutResult = await fail("router_timeout");
+    return timeoutResult;
+  }
+
   async function getInstallationConfiguration() {
     if (
       isIP(endpointAddress) !== 4 ||
@@ -844,22 +1270,137 @@ export function createRouterGatewayRuntimeService({
     };
   }
 
-  async function pollAgent() {
-    const [jobs, managedPeers, pendingRevocations] = await Promise.all([
+  async function claimManagementRequests() {
+    if (typeof repository.claimManagementRequests !== "function") return [];
+    const claimed = await repository.claimManagementRequests(gatewayId, now());
+    const requests = [];
+    for (const request of claimed) {
+      const [registration, agentStatus, router] = await Promise.all([
+        repository.findRegistrationByIdentityAndGateway(request.routerIdentity, gatewayId),
+        repository.findAgentStatus(gatewayId),
+        routerRepository.findById(String(request.routerId)),
+      ]);
+      const verifiedRegistration = safeRegistration(
+        registration,
+        agentStatus,
+        handshakeTtlMs,
+        now(),
+      );
+      if (
+        !router?.enabled ||
+        router.vendor !== "mikrotik" ||
+        router.registrationStatus !== "registered" ||
+        String(registration?.routerId ?? "") !== String(request.routerId) ||
+        registration?.gatewayId !== gatewayId ||
+        registration?.active !== true ||
+        registration?.provisioningStatus !== "provisioned" ||
+        registration?.tunnelAddress !== request.tunnelAddress ||
+        verifiedRegistration?.status !== "connected"
+      ) {
+        await repository.completeManagementRequest({
+          requestId: request.requestId,
+          success: false,
+          errorCode: "router_peer_unverified",
+          completedAt: now(),
+        });
+        continue;
+      }
+      requests.push({
+        requestId: request.requestId,
+        routerId: String(request.routerId),
+        routerIdentity: request.routerIdentity,
+        gatewayId,
+        tunnelAddress: request.tunnelAddress,
+        operation: request.operation,
+        encryptedCredentials: request.encryptedCredentials,
+      });
+    }
+    return requests;
+  }
+
+  async function completeManagementRead({
+    requestId,
+    success,
+    result,
+    errorCode,
+  }) {
+    if (typeof requestId !== "string" || !uuidPattern.test(requestId)) {
+      throw new HttpError(400, "Invalid RouterOS management request identifier.");
+    }
+    if (typeof success !== "boolean") {
+      throw new HttpError(400, "RouterOS management result must include a success boolean.");
+    }
+    const request = await repository.findManagementRequest(requestId);
+    if (!request || request.gatewayId !== gatewayId) {
+      throw new HttpError(404, "RouterOS management request was not found.");
+    }
+    if (!request.active) {
+      const expectedStatus = success ? "succeeded" : "failed";
+      if (request.status === expectedStatus) {
+        return { requestId, status: request.status, idempotent: true };
+      }
+      throw new HttpError(409, "RouterOS management request is no longer active.");
+    }
+
+    let sanitizedResult = null;
+    if (success) {
+      try {
+        sanitizedResult = validateRouterManagementResult(request.operation, result);
+      } catch {
+        throw new HttpError(400, "RouterOS management result did not match its read-only operation.");
+      }
+    } else if (
+      !routerManagementErrorCodes.includes(errorCode) &&
+      errorCode !== "router_peer_unverified"
+    ) {
+      throw new HttpError(400, "Provide a supported RouterOS management error code.");
+    }
+
+    const completedAt = now();
+    const updated = await repository.completeManagementRequest({
+      requestId,
+      success,
+      result: sanitizedResult,
+      errorCode: success ? null : errorCode,
+      completedAt,
+    });
+    if (!updated) throw new HttpError(409, "RouterOS management request is no longer active.");
+    return {
+      requestId,
+      status: updated.status,
+      idempotent: false,
+    };
+  }
+
+  async function pollAgent({ protocolVersion = routerGatewayProtocolVersion } = {}) {
+    if (![1, routerGatewayProtocolVersion].includes(protocolVersion)) {
+      throw new HttpError(409, "Gateway protocol version is unsupported.");
+    }
+    const [jobs, managedPeers, pendingRevocations, managementRequests] = await Promise.all([
       repository.claimJobs(gatewayId, now()),
       repository.listManagedPeers(gatewayId),
       typeof repository.listPendingRevocations === "function"
         ? repository.listPendingRevocations(gatewayId)
         : [],
+      protocolVersion === routerGatewayProtocolVersion && managementEnabled
+        ? claimManagementRequests()
+        : Promise.resolve([]),
     ]);
-    return {
+    const response = {
       gatewayId,
       interfaceName,
       gatewayPublicKey,
       handshakeTtlSeconds,
       jobs,
       managedPeers,
+    };
+    if (protocolVersion !== routerGatewayProtocolVersion) return response;
+    return {
+      ...response,
+      protocolVersion: routerGatewayProtocolVersion,
+      capabilities: routerGatewayProtocolCapabilities,
       pendingRevocations,
+      managementRequests,
     };
   }
 
@@ -1054,9 +1595,12 @@ export function createRouterGatewayRuntimeService({
     getRouterRegistration,
     listRouterRegistrations,
     getProvisioningStatus,
+    getRouterManagementStatus,
+    readRouterManagement,
     getInstallationConfiguration,
     pollAgent,
     completeJob,
+    completeManagementRead,
     recordAgentSnapshot,
     readAgentStatus,
   };
@@ -1141,7 +1685,9 @@ export function createRouterGatewayAgentRouter({
       if (!isRecord(request.body) || Object.keys(request.body).length !== 0) {
         throw new HttpError(400, "Invalid gateway poll request.");
       }
-      response.json(await service.pollAgent());
+      response.json(await service.pollAgent({
+        protocolVersion: request.gatewayProtocolVersion ?? 1,
+      }));
     } catch (error) {
       next(error);
     }
@@ -1159,6 +1705,27 @@ export function createRouterGatewayAgentRouter({
       response.json(await service.completeJob({
         jobId: request.params.jobId,
         success: body.success,
+        errorCode: body.errorCode,
+      }));
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.post("/agent/management-requests/:requestId/result", async (request, response, next) => {
+    try {
+      const body = request.body;
+      if (
+        !isRecord(body) ||
+        Object.keys(body).some((key) => !["success", "result", "errorCode"].includes(key)) ||
+        Buffer.byteLength(JSON.stringify(body), "utf8") > 40 * 1024
+      ) {
+        throw new HttpError(400, "Invalid or oversized RouterOS management result.");
+      }
+      response.json(await service.completeManagementRead({
+        requestId: request.params.requestId,
+        success: body.success,
+        result: body.result,
         errorCode: body.errorCode,
       }));
     } catch (error) {

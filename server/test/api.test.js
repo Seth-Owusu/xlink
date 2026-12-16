@@ -470,6 +470,7 @@ test("admin router setup validates and persists onboarding options", async () =>
     active: true,
   };
   const created = [];
+  let installationAuthorizationInvalidations = 0;
   const app = createApp({
     userRepository: {
       async findByEmail() { return identity; },
@@ -478,14 +479,30 @@ test("admin router setup validates and persists onboarding options", async () =>
     },
     routerRepository: {
       async list() { return created; },
-      async findById() { return null; },
+      async findById(id) {
+        return created.find((router) => String(router._id) === id) ?? null;
+      },
       async create(input) {
-        const router = { ...input, _id: "607f1f77bcf86cd799439011" };
+        const router = {
+          ...input,
+          _id: `607f1f77bcf86cd7994390${String(created.length + 1).padStart(2, "0")}`,
+        };
         created.push(router);
         return router;
       },
-      async update() { return null; },
+      async update(id, input) {
+        const index = created.findIndex((router) => String(router._id) === id);
+        if (index < 0) return null;
+        created[index] = { ...created[index], ...input };
+        return created[index];
+      },
       async disable() { return null; },
+    },
+    routerEnrollmentService: {
+      async getBusinessOwnerId(actor) { return actor.id; },
+      async invalidateInstallationAuthorization() {
+        installationAuthorizationInvalidations += 1;
+      },
     },
     auditRepository: { async create() {} },
     comparePassword: async (password) => password === "test-password",
@@ -509,7 +526,7 @@ test("admin router setup validates and persists onboarding options", async () =>
       capacity: "M",
       loginPageAddress: "login.example.com",
       officeNetwork: true,
-      internetPort: "ether1",
+      internetPort: "lte1",
     },
   };
 
@@ -517,7 +534,24 @@ test("admin router setup validates and persists onboarding options", async () =>
     .set("Origin", "http://localhost:5173")
     .send(router);
   assert.equal(valid.status, 201);
-  assert.deepEqual(valid.body.router.setupProfile, router.setupProfile);
+  assert.deepEqual(valid.body.router.setupProfile, {
+    ...router.setupProfile,
+    installationMode: "connect-only",
+    fullProvisioningConfirmed: false,
+    lanInterfaces: [],
+    lanCidr: "192.168.88.1/24",
+  });
+  assert.equal(valid.body.router.managementAddress, "192.168.88.1");
+  created[0].managementApiStatus = "reachable";
+  created[0].managementApiLastCheckedAt = new Date(0);
+  created[0].managementApiLastSuccessAt = new Date(0);
+  const staleManagementStatus = await agent.get("/api/admin/routers");
+  assert.equal(staleManagementStatus.status, 200);
+  assert.equal(staleManagementStatus.body.routers[0].managementApiStatus, "not_configured");
+  assert.equal(
+    staleManagementStatus.body.routers[0].managementApiLastSuccessAt,
+    new Date(0).toISOString(),
+  );
 
   const workingRouter = await agent.post("/api/admin/routers")
     .set("Origin", "http://localhost:5173")
@@ -533,19 +567,207 @@ test("admin router setup validates and persists onboarding options", async () =>
     });
   assert.equal(workingRouter.status, 201);
 
+  const duplicateName = await agent.post("/api/admin/routers")
+    .set("Origin", "http://localhost:5173")
+    .send({ ...router, displayName: " office ROUTER " });
+  assert.equal(duplicateName.status, 409);
+  assert.match(duplicateName.body.error.message, /Refresh the router list/);
+
+  const noManagementAddress = await agent.post("/api/admin/routers")
+    .set("Origin", "http://localhost:5173")
+    .send({
+      displayName: "Router without connector",
+      vendor: "mikrotik",
+      managementMode: "private-network",
+      setupProfile: { ...router.setupProfile, internetPort: "sfp-sfpplus1" },
+    });
+  assert.equal(noManagementAddress.status, 201);
+  assert.equal(noManagementAddress.body.router.managementAddress, "");
+  assert.equal(noManagementAddress.body.router.setupProfile.internetPort, "sfp-sfpplus1");
+
+  const fullProvisioning = await agent.post("/api/admin/routers")
+    .set("Origin", "http://localhost:5173")
+    .send({
+      displayName: "Blank provisioned router",
+      vendor: "mikrotik",
+      managementMode: "private-network",
+      setupProfile: {
+        routerState: "blank",
+        installationMode: "full-provisioning",
+        fullProvisioningConfirmed: true,
+        wifiVouchers: false,
+        pppoeLines: false,
+        brandedPortal: false,
+        blockHotspotSharing: false,
+        officeNetwork: false,
+        capacity: "S",
+        loginPageAddress: "",
+        internetPort: "ether1",
+        lanInterfaces: ["ether2", "ether3"],
+        lanCidr: "192.168.88.1/24",
+      },
+    });
+  assert.equal(fullProvisioning.status, 201);
+  assert.equal(fullProvisioning.body.router.setupProfile.installationMode, "full-provisioning");
+  assert.equal(fullProvisioning.body.router.setupProfile.fullProvisioningConfirmed, true);
+
+  const changedPlanWithoutConfirmation = await agent.patch(
+    `/api/admin/routers/${fullProvisioning.body.router.id}`,
+  )
+    .set("Origin", "http://localhost:5173")
+    .send({
+      setupProfile: {
+        installationMode: "full-provisioning",
+        lanCidr: "192.168.90.1/24",
+      },
+    });
+  assert.equal(changedPlanWithoutConfirmation.status, 400);
+  assert.equal(created[3].setupProfile.lanCidr, "192.168.88.1/24");
+  assert.equal(installationAuthorizationInvalidations, 0);
+
+  const confirmedChangedPlan = await agent.patch(
+    `/api/admin/routers/${fullProvisioning.body.router.id}`,
+  )
+    .set("Origin", "http://localhost:5173")
+    .send({
+      setupProfile: {
+        installationMode: "full-provisioning",
+        lanCidr: "192.168.90.1/24",
+        fullProvisioningConfirmed: true,
+      },
+    });
+  assert.equal(confirmedChangedPlan.status, 200);
+  assert.equal(confirmedChangedPlan.body.router.setupProfile.fullProvisioningConfirmed, true);
+  assert.equal(confirmedChangedPlan.body.router.setupProfile.lanCidr, "192.168.90.1/24");
+  assert.equal(installationAuthorizationInvalidations, 1);
+
+  const switchedToConnectOnly = await agent.patch(
+    `/api/admin/routers/${fullProvisioning.body.router.id}`,
+  )
+    .set("Origin", "http://localhost:5173")
+    .send({ setupProfile: { installationMode: "connect-only" } });
+  assert.equal(switchedToConnectOnly.status, 200);
+  assert.equal(switchedToConnectOnly.body.router.setupProfile.fullProvisioningConfirmed, false);
+  assert.equal(installationAuthorizationInvalidations, 2);
+
+  const unconfirmedFullProvisioning = await agent.post("/api/admin/routers")
+    .set("Origin", "http://localhost:5173")
+    .send({
+      displayName: "Unconfirmed blank router",
+      vendor: "mikrotik",
+      managementMode: "private-network",
+      setupProfile: {
+        routerState: "blank",
+        installationMode: "full-provisioning",
+        fullProvisioningConfirmed: false,
+        internetPort: "ether1",
+        lanInterfaces: ["ether2"],
+        lanCidr: "192.168.88.1/24",
+        pppoeLines: false,
+        brandedPortal: false,
+        officeNetwork: false,
+      },
+    });
+  assert.equal(unconfirmedFullProvisioning.status, 400);
+
   for (const setupProfile of [
     { ...router.setupProfile, routerState: "working", officeNetwork: false },
     { ...router.setupProfile, routerState: "working", blockHotspotSharing: false },
     { ...router.setupProfile, capacity: "XXL" },
     { ...router.setupProfile, loginPageAddress: "https://login.example.com/path" },
-    { ...router.setupProfile, internetPort: "bridge" },
+    { ...router.setupProfile, internetPort: "ether 1" },
   ]) {
     const invalid = await agent.post("/api/admin/routers")
       .set("Origin", "http://localhost:5173")
       .send({ ...router, setupProfile });
     assert.equal(invalid.status, 400);
   }
-  assert.equal(created.length, 2);
+  assert.equal(created.length, 4);
+});
+
+test("concurrent router creation is protected by normalized-name uniqueness and returns an actionable conflict", async () => {
+  const identity = {
+    _id: "507f1f77bcf86cd799439011",
+    email: "owner@example.com",
+    passwordHash: "stored-hash",
+    role: "owner",
+    active: true,
+  };
+  const created = [];
+  let listCalls = 0;
+  let releaseListBarrier;
+  const bothListCalls = new Promise((resolve) => {
+    releaseListBarrier = resolve;
+  });
+  const app = createApp({
+    userRepository: {
+      async findByEmail() { return identity; },
+      async findActiveById(id) { return id === identity._id ? identity : null; },
+      async updateLastLogin() {},
+    },
+    routerRepository: {
+      async list() {
+        const snapshot = created.map((router) => ({ ...router }));
+        listCalls += 1;
+        if (listCalls === 2) releaseListBarrier();
+        await bothListCalls;
+        return snapshot;
+      },
+      async findById() { return null; },
+      async create(input) {
+        if (created.some((router) =>
+          router.normalizedDisplayName === input.normalizedDisplayName
+        )) {
+          const error = new Error(
+            "E11000 duplicate key error collection: xlink.routers index: router_normalized_display_name_unique",
+          );
+          error.code = 11000;
+          error.keyPattern = { normalizedDisplayName: 1 };
+          throw error;
+        }
+        const router = {
+          ...input,
+          _id: `607f1f77bcf86cd79943901${created.length + 1}`,
+        };
+        created.push(router);
+        return router;
+      },
+      async update() { return null; },
+      async disable() { return null; },
+    },
+    auditRepository: { async create() {} },
+    comparePassword: async (password) => password === "test-password",
+  });
+  const agent = request.agent(app);
+  await agent.post("/api/admin/auth/login")
+    .set("Origin", "http://localhost:5173")
+    .send({ email: identity.email, password: "test-password" });
+
+  const responses = await Promise.all([
+    agent.post("/api/admin/routers")
+      .set("Origin", "http://localhost:5173")
+      .send({
+        displayName: "Concurrent Router",
+        vendor: "mikrotik",
+        managementMode: "private-network",
+      }),
+    agent.post("/api/admin/routers")
+      .set("Origin", "http://localhost:5173")
+      .send({
+        displayName: "  concurrent router ",
+        vendor: "mikrotik",
+        managementMode: "private-network",
+      }),
+  ]);
+  const createdResponse = responses.find((response) => response.status === 201);
+  const conflictResponse = responses.find((response) => response.status === 409);
+
+  assert.ok(createdResponse);
+  assert.ok(conflictResponse);
+  assert.equal(created.length, 1);
+  assert.equal(created[0].normalizedDisplayName, "concurrent router");
+  assert.match(conflictResponse.body.error.message, /Refresh the router list/);
+  assert.doesNotMatch(JSON.stringify(conflictResponse.body), /E11000|collection:|index:/i);
 });
 
 test("router disable queues gateway revocation before changing the profile", async () => {

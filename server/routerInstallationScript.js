@@ -1,6 +1,7 @@
 import { isIP } from "node:net";
 import { HttpError } from "./errors.js";
 import { isUsableGatewayPeerAddress, parseIpv4Cidr } from "./gatewayNetwork.js";
+import { validateRouterProvisioningProfile } from "./routerProvisioningProfile.js";
 
 const routerIdPattern = /^[a-f\d]{24}$/i;
 const enrollmentTokenPattern = /^[A-Za-z0-9_-]{43}$/;
@@ -23,7 +24,313 @@ function ipv4MaskForPrefix(prefix) {
   ].join(".");
 }
 
-export function createRouterEnrollmentConfiguration({ apiUrl, routerId, token, gatewaySettings }) {
+function createFullProvisioningSections(setupProfile, routerId) {
+  const profile = validateRouterProvisioningProfile(setupProfile);
+  if (profile.installationMode !== "full-provisioning") {
+    return { preflight: "", apply: "", bootstrap: "" };
+  }
+
+  const marker = `xlink:${routerId.toLowerCase()}:network`;
+  const lanPortChecks = profile.lanInterfaces.map((name, index) => String.raw`
+:local xlinkLanInterface${index} [/interface/find where name="${name}"]
+:if ([:len $xlinkLanInterface${index}] != 1) do={
+  :error ("Full provisioning preflight failed: selected LAN interface ${name} is missing or ambiguous.")
+}
+:local xlinkLanBridgePorts${index} [/interface/bridge/port/find where interface="${name}"]
+:if ([:len $xlinkLanBridgePorts${index}] > 1) do={
+  :error ("Full provisioning preflight failed: selected LAN interface ${name} is already assigned to multiple bridges.")
+}
+:if ([:len $xlinkLanBridgePorts${index}] = 1 && ([/interface/bridge/port/get [:pick $xlinkLanBridgePorts${index} 0] bridge] != $xlinkProvisioningBridgeName || [/interface/bridge/port/get [:pick $xlinkLanBridgePorts${index} 0] comment] != $xlinkProvisioningMarker)) do={
+  :error ("Full provisioning preflight failed: selected LAN interface ${name} already belongs to an unrelated bridge.")
+}`).join("\n");
+  const lanPortAdds = profile.lanInterfaces.map((name, index) => String.raw`
+:if ([:len $xlinkLanBridgePorts${index}] = 0) do={
+  /interface/bridge/port/add bridge=$xlinkProvisioningBridgeName interface="${name}" comment=$xlinkProvisioningMarker
+}`).join("\n");
+  const firewallRules = [
+    { suffix: "input-established", chain: "input", state: "established,related", action: "accept" },
+    { suffix: "input-invalid", chain: "input", state: "invalid", action: "drop" },
+    { suffix: "input-icmp", chain: "input", protocol: "icmp", action: "accept" },
+    { suffix: "input-lan", chain: "input", inInterface: "$xlinkProvisioningBridgeName", action: "accept" },
+    { suffix: "input-wireguard", chain: "input", inInterface: "$xlinkInterfaceName", action: "accept" },
+    { suffix: "input-wan", chain: "input", inInterface: "$xlinkProvisioningWanName", action: "drop" },
+    { suffix: "input-drop-rest", chain: "input", action: "drop" },
+    { suffix: "forward-established", chain: "forward", state: "established,related", action: "accept" },
+    { suffix: "forward-invalid", chain: "forward", state: "invalid", action: "drop" },
+    { suffix: "forward-lan-wan", chain: "forward", inInterface: "$xlinkProvisioningBridgeName", outInterface: "$xlinkProvisioningWanName", action: "accept" },
+    { suffix: "forward-wan-new", chain: "forward", inInterface: "$xlinkProvisioningWanName", state: "new", natState: "!dstnat", action: "drop" },
+    { suffix: "forward-drop-rest", chain: "forward", action: "drop" },
+  ];
+  const firewallSetup = firewallRules.map((rule) => {
+    const comment = `${marker}:${rule.suffix}`;
+    const conditions = [
+      rule.state ? `connection-state=${rule.state}` : "",
+      rule.protocol ? `protocol=${rule.protocol}` : "",
+      rule.inInterface ? `in-interface=${rule.inInterface}` : "",
+      rule.outInterface ? `out-interface=${rule.outInterface}` : "",
+      rule.natState ? `connection-nat-state=${rule.natState}` : "",
+    ].filter(Boolean).join(" ");
+    const idName = `xlinkFirewallRule_${rule.suffix.replace(/-/g, "_")}`;
+    return String.raw`
+:local ${idName} [/ip/firewall/filter/find where comment="${comment}"]
+:if ([:len $${idName}] = 0) do={
+  /ip/firewall/filter/add chain=${rule.chain} ${conditions} action=${rule.action} comment="${comment}"
+}`;
+  }).join("\n");
+  const firewallPreflight = firewallRules.map((rule, index) => {
+    const comment = `${marker}:${rule.suffix}`;
+    const idName = `xlinkFirewallCheck_${rule.suffix.replace(/-/g, "_")}`;
+    const checks = [
+      `[/ip/firewall/filter/get [:pick $${idName} 0] chain] != "${rule.chain}"`,
+      `[/ip/firewall/filter/get [:pick $${idName} 0] action] != "${rule.action}"`,
+      `[/ip/firewall/filter/get [:pick $${idName} 0] disabled] = true`,
+      ...(rule.state ? [`[/ip/firewall/filter/get [:pick $${idName} 0] connection-state] != "${rule.state}"`] : []),
+      ...(rule.protocol ? [`[/ip/firewall/filter/get [:pick $${idName} 0] protocol] != "${rule.protocol}"`] : []),
+      ...(rule.inInterface ? [`[/ip/firewall/filter/get [:pick $${idName} 0] in-interface] != ${rule.inInterface}`] : []),
+      ...(rule.outInterface ? [`[/ip/firewall/filter/get [:pick $${idName} 0] out-interface] != ${rule.outInterface}`] : []),
+      ...(rule.natState ? [`[/ip/firewall/filter/get [:pick $${idName} 0] connection-nat-state] != "${rule.natState}"`] : []),
+    ].join(" || ");
+    return String.raw`
+:local ${idName} [/ip/firewall/filter/find where comment="${comment}"]
+:if ([:len $${idName}] > 1) do={
+  :error "Full provisioning preflight failed: a marked XLINK firewall rule is duplicated."
+}
+:if ([:len $${idName}] = 1 && (${checks})) do={
+  :error "Full provisioning preflight failed: a marked XLINK firewall rule was changed or disabled. Review it manually."
+}
+:if ([:len $xlinkProvisioningExistingFilterRules] > ${index} && [:pick $xlinkProvisioningExistingFilterRules ${index}] != [:pick $${idName} 0]) do={
+  :error "Full provisioning preflight failed: existing XLINK firewall rules are out of order. Review them manually."
+}`;
+  }).join("\n");
+  const hotspotSetup = profile.installHotspot ? String.raw`
+:local xlinkHotspotProfiles [/ip/hotspot/profile/find where name="xlink-hotspot-profile"]
+:if ([:len $xlinkHotspotProfiles] = 0) do={
+  /ip/hotspot/profile/add name="xlink-hotspot-profile" hotspot-address="${profile.lanAddress}" login-by=http-chap comment="${marker}:hotspot-profile"
+}
+:if ([:len $xlinkHotspotProfiles] > 1) do={
+  :error "Full provisioning failed: the XLINK HotSpot profile is ambiguous."
+}
+:if ([:len $xlinkHotspotProfiles] = 1 && [/ip/hotspot/profile/get [:pick $xlinkHotspotProfiles 0] comment] != "${marker}:hotspot-profile") do={
+  :error "Full provisioning failed: the reserved XLINK HotSpot profile name belongs to an unrelated resource."
+}
+:local xlinkHotspotServers [/ip/hotspot/find where name="xlink-hotspot"]
+:if ([:len $xlinkHotspotServers] = 0) do={
+  /ip/hotspot/add name="xlink-hotspot" interface=$xlinkProvisioningBridgeName address-pool=none profile="xlink-hotspot-profile" disabled=no comment="${marker}:hotspot-server"
+}
+:if ([:len $xlinkHotspotServers] > 1) do={
+  :error "Full provisioning failed: the XLINK HotSpot server is ambiguous."
+}
+:if ([:len $xlinkHotspotServers] = 1 && [/ip/hotspot/get [:pick $xlinkHotspotServers 0] comment] != "${marker}:hotspot-server") do={
+  :error "Full provisioning failed: the reserved XLINK HotSpot server name belongs to an unrelated resource."
+}
+:put "XLINK HotSpot server configured. Create and manage voucher users separately; no user credentials were created."` : "";
+
+  const bootstrap = "";
+
+  const preflight = String.raw`
+:local xlinkProvisioningEnabled true
+:local xlinkProvisioningMarker "${marker}"
+:local xlinkProvisioningWanName "${profile.internetPort}"
+:local xlinkProvisioningBridgeName "xlink-lan"
+:local xlinkProvisioningLanAddress "${profile.lanCidr}"
+:local xlinkProvisioningLanNetwork [:toip "${profile.lanNetworkAddress}"]
+:local xlinkProvisioningLanBroadcast [:toip "${profile.lanBroadcastAddress}"]
+:local xlinkProvisioningGateway [:toip "${profile.lanAddress}"]
+:local xlinkProvisioningLanPrefix ${profile.lanPrefix}
+:local xlinkProvisioningDefaultRoutes [/ip/route/find where dst-address=0.0.0.0/0 && active]
+:if ([:len $xlinkProvisioningDefaultRoutes] = 0) do={
+  :error "Full provisioning preflight failed: no active default route exists after the selected DHCP WAN wait."
+}
+:local xlinkProvisioningBoundDhcpClients [/ip/dhcp-client/find where interface=$xlinkProvisioningWanName && status=bound]
+:if ([:len $xlinkProvisioningBoundDhcpClients] != 1) do={
+  :error "Full provisioning preflight failed: v1 requires exactly one bound DHCP client on the selected WAN. Static and PPPoE WAN modes are not supported here."
+}
+:foreach xlinkProvisioningDefaultRoute in=$xlinkProvisioningDefaultRoutes do={
+  :local xlinkProvisioningImmediateGateway [/ip/route/get $xlinkProvisioningDefaultRoute immediate-gw]
+  :local xlinkProvisioningGatewayInterfacePosition [:find $xlinkProvisioningImmediateGateway "%"]
+  :local xlinkProvisioningGatewayInterface
+  :if ([:typeof $xlinkProvisioningGatewayInterfacePosition] = "num") do={
+    :set xlinkProvisioningGatewayInterface [:pick $xlinkProvisioningImmediateGateway ($xlinkProvisioningGatewayInterfacePosition + 1) [:len $xlinkProvisioningImmediateGateway]]
+  } else={
+    :set xlinkProvisioningGatewayInterface $xlinkProvisioningImmediateGateway
+  }
+  :if ($xlinkProvisioningGatewayInterface != $xlinkProvisioningWanName) do={
+    :error ("Full provisioning preflight failed: active default route uses " . $xlinkProvisioningGatewayInterface . " rather than the selected WAN " . $xlinkProvisioningWanName . ". No LAN/firewall changes were made.")
+  }
+}
+:local xlinkProvisioningBridges [/interface/bridge/find where comment=$xlinkProvisioningMarker]
+:local xlinkProvisioningNamedBridges [/interface/bridge/find where name=$xlinkProvisioningBridgeName]
+:if ([:len $xlinkProvisioningBridges] > 1) do={
+  :error "Full provisioning preflight failed: multiple XLINK LAN bridges exist."
+}
+:if ([:len $xlinkProvisioningNamedBridges] = 1 && ([:len $xlinkProvisioningBridges] != 1 || [:pick $xlinkProvisioningBridges 0] != [:pick $xlinkProvisioningNamedBridges 0])) do={
+  :error "Full provisioning preflight failed: the reserved xlink-lan bridge name belongs to an unrelated resource."
+}
+:if ([:len $xlinkProvisioningBridges] = 1 && [/interface/bridge/get [:pick $xlinkProvisioningBridges 0] name] != $xlinkProvisioningBridgeName) do={
+  :error "Full provisioning preflight failed: the XLINK-owned LAN bridge has an unexpected name."
+}
+:if ([:len $xlinkProvisioningBridges] = 1 && [/interface/bridge/get [:pick $xlinkProvisioningBridges 0] disabled] = true) do={
+  :error "Full provisioning preflight failed: the XLINK-owned LAN bridge is disabled."
+}
+:foreach xlinkExistingBridge in=[/interface/bridge/find] do={
+  :if ([/interface/bridge/get $xlinkExistingBridge comment] != $xlinkProvisioningMarker) do={
+    :error "Full provisioning preflight failed: an existing bridge is not XLINK-owned. No bridge or port was changed."
+  }
+}
+${lanPortChecks}
+:local xlinkProvisioningPools [/ip/pool/find where name="xlink-lan-pool"]
+:if ([:len $xlinkProvisioningPools] > 1) do={
+  :error "Full provisioning preflight failed: the reserved XLINK DHCP pool name is ambiguous."
+}
+:if ([:len $xlinkProvisioningPools] = 1 && [/ip/pool/get [:pick $xlinkProvisioningPools 0] comment] != $xlinkProvisioningMarker) do={
+  :error "Full provisioning preflight failed: the reserved DHCP pool name belongs to an unrelated resource."
+}
+:if ([:len $xlinkProvisioningPools] = 1 && [/ip/pool/get [:pick $xlinkProvisioningPools 0] ranges] != "${profile.dhcpPoolStart}-${profile.dhcpPoolEnd}") do={
+  :error "Full provisioning preflight failed: the XLINK-owned DHCP pool has different ranges."
+}
+:local xlinkProvisioningDhcpServers [/ip/dhcp-server/find where name="xlink-lan-dhcp"]
+:if ([:len $xlinkProvisioningDhcpServers] > 1) do={
+  :error "Full provisioning preflight failed: the reserved XLINK DHCP server name is ambiguous."
+}
+:if ([:len $xlinkProvisioningDhcpServers] = 1 && [/ip/dhcp-server/get [:pick $xlinkProvisioningDhcpServers 0] comment] != $xlinkProvisioningMarker) do={
+  :error "Full provisioning preflight failed: the reserved DHCP server name belongs to an unrelated resource."
+}
+:if ([:len $xlinkProvisioningDhcpServers] = 1 && ([/ip/dhcp-server/get [:pick $xlinkProvisioningDhcpServers 0] interface] != $xlinkProvisioningBridgeName || [/ip/dhcp-server/get [:pick $xlinkProvisioningDhcpServers 0] address-pool] != "xlink-lan-pool" || [/ip/dhcp-server/get [:pick $xlinkProvisioningDhcpServers 0] disabled] = true)) do={
+  :error "Full provisioning preflight failed: the XLINK-owned DHCP server was changed or disabled."
+}
+:foreach xlinkExistingDhcpNetwork in=[/ip/dhcp-server/network/find] do={
+  :if ([/ip/dhcp-server/network/get $xlinkExistingDhcpNetwork comment] != $xlinkProvisioningMarker) do={
+    :error "Full provisioning preflight failed: an existing DHCP network record is not XLINK-owned."
+  }
+}
+:local xlinkProvisioningNetworks [/ip/dhcp-server/network/find where comment=$xlinkProvisioningMarker]
+:if ([:len $xlinkProvisioningNetworks] > 1) do={
+  :error "Full provisioning preflight failed: multiple XLINK DHCP network records exist."
+}
+:if ([:len $xlinkProvisioningNetworks] = 1 && ([/ip/dhcp-server/network/get [:pick $xlinkProvisioningNetworks 0] address] != "${profile.lanNetworkAddress}/${profile.lanPrefix}" || [/ip/dhcp-server/network/get [:pick $xlinkProvisioningNetworks 0] gateway] != "${profile.lanAddress}" || [/ip/dhcp-server/network/get [:pick $xlinkProvisioningNetworks 0] dns-server] != "${profile.lanAddress}")) do={
+  :error "Full provisioning preflight failed: the XLINK-owned DHCP network settings have changed."
+}
+:local xlinkProvisioningLanAddresses [/ip/address/find where comment=$xlinkProvisioningMarker]
+:if ([:len $xlinkProvisioningLanAddresses] > 1) do={
+  :error "Full provisioning preflight failed: multiple XLINK LAN gateway addresses exist."
+}
+:if ([:len $xlinkProvisioningLanAddresses] = 1 && ([/ip/address/get [:pick $xlinkProvisioningLanAddresses 0] address] != $xlinkProvisioningLanAddress || [/ip/address/get [:pick $xlinkProvisioningLanAddresses 0] interface] != $xlinkProvisioningBridgeName || [/ip/address/get [:pick $xlinkProvisioningLanAddresses 0] disabled] = true)) do={
+  :error "Full provisioning preflight failed: the XLINK LAN gateway address was changed, disabled, or moved."
+}
+:foreach xlinkExistingDhcpServer in=[/ip/dhcp-server/find] do={
+  :if ([/ip/dhcp-server/get $xlinkExistingDhcpServer comment] != $xlinkProvisioningMarker) do={
+    :error "Full provisioning preflight failed: an existing DHCP server is not XLINK-owned. No service was replaced."
+  }
+}
+:foreach xlinkExistingFirewallRule in=[/ip/firewall/filter/find] do={
+  :local xlinkExistingFirewallComment [/ip/firewall/filter/get $xlinkExistingFirewallRule comment]
+  :if ([:pick $xlinkExistingFirewallComment 0 [:len $xlinkProvisioningMarker]] != $xlinkProvisioningMarker) do={
+    :error "Full provisioning preflight failed: existing firewall filter rules must be reviewed; XLINK will not reorder or replace them."
+  }
+}
+:local xlinkProvisioningExistingFilterRules [/ip/firewall/filter/find]
+:if ([:len $xlinkProvisioningExistingFilterRules] > ${firewallRules.length}) do={
+  :error "Full provisioning preflight failed: there are more firewall rules than this XLINK baseline owns."
+}
+${firewallPreflight}
+:local xlinkProvisioningNatRules [/ip/firewall/nat/find where comment="${marker}:masquerade"]
+:if ([:len $xlinkProvisioningNatRules] > 1) do={
+  :error "Full provisioning preflight failed: the XLINK masquerade rule is duplicated."
+}
+:if ([:len $xlinkProvisioningNatRules] = 1 && ([/ip/firewall/nat/get [:pick $xlinkProvisioningNatRules 0] chain] != "srcnat" || [/ip/firewall/nat/get [:pick $xlinkProvisioningNatRules 0] out-interface] != $xlinkProvisioningWanName || [/ip/firewall/nat/get [:pick $xlinkProvisioningNatRules 0] action] != "masquerade" || [/ip/firewall/nat/get [:pick $xlinkProvisioningNatRules 0] disabled] = true)) do={
+  :error "Full provisioning preflight failed: the XLINK masquerade rule was changed or disabled."
+}
+:foreach xlinkExistingNatRule in=[/ip/firewall/nat/find] do={
+  :local xlinkExistingNatComment [/ip/firewall/nat/get $xlinkExistingNatRule comment]
+  :if ([:pick $xlinkExistingNatComment 0 [:len $xlinkProvisioningMarker]] != $xlinkProvisioningMarker) do={
+    :error "Full provisioning preflight failed: existing NAT rules must be reviewed; XLINK will not reorder or replace them."
+  }
+}
+:foreach xlinkExistingHotspot in=[/ip/hotspot/find] do={
+  :local xlinkExistingHotspotComment [/ip/hotspot/get $xlinkExistingHotspot comment]
+  :if ([:pick $xlinkExistingHotspotComment 0 [:len $xlinkProvisioningMarker]] != $xlinkProvisioningMarker) do={
+    :error "Full provisioning preflight failed: an existing HotSpot server is not XLINK-owned."
+  }
+}
+:local xlinkProvisioningHotspotProfiles [/ip/hotspot/profile/find where name="xlink-hotspot-profile"]
+:if ([:len $xlinkProvisioningHotspotProfiles] > 1) do={
+  :error "Full provisioning preflight failed: the reserved XLINK HotSpot profile is duplicated."
+}
+:if ([:len $xlinkProvisioningHotspotProfiles] = 1 && [/ip/hotspot/profile/get [:pick $xlinkProvisioningHotspotProfiles 0] comment] != "${marker}:hotspot-profile") do={
+  :error "Full provisioning preflight failed: the reserved XLINK HotSpot profile belongs to an unrelated resource."
+}
+:if ([:len $xlinkProvisioningHotspotProfiles] = 1 && [/ip/hotspot/profile/get [:pick $xlinkProvisioningHotspotProfiles 0] hotspot-address] != "${profile.lanAddress}") do={
+  :error "Full provisioning preflight failed: the XLINK HotSpot profile address changed."
+}
+:local xlinkProvisioningHotspotServers [/ip/hotspot/find where name="xlink-hotspot"]
+:if ([:len $xlinkProvisioningHotspotServers] > 1) do={
+  :error "Full provisioning preflight failed: the reserved XLINK HotSpot server is duplicated."
+}
+:if ([:len $xlinkProvisioningHotspotServers] = 1 && ([/ip/hotspot/get [:pick $xlinkProvisioningHotspotServers 0] comment] != "${marker}:hotspot-server" || [/ip/hotspot/get [:pick $xlinkProvisioningHotspotServers 0] interface] != $xlinkProvisioningBridgeName || [/ip/hotspot/get [:pick $xlinkProvisioningHotspotServers 0] profile] != "xlink-hotspot-profile" || [/ip/hotspot/get [:pick $xlinkProvisioningHotspotServers 0] disabled] = true)) do={
+  :error "Full provisioning preflight failed: the XLINK HotSpot server was changed or disabled."
+}
+:if ([:len [/interface/pppoe-client/find]] > 0 || [:len [/interface/pppoe-server/server/find]] > 0 || [:len [/radius/find]] > 0) do={
+  :error "Full provisioning preflight failed: existing PPPoE or RADIUS configuration was detected. No services were changed."
+}
+`;
+
+  const addressConflict = String.raw`
+:if ($xlinkConfiguredNetwork <= $xlinkProvisioningLanBroadcast && $xlinkConfiguredBroadcast >= $xlinkProvisioningLanNetwork) do={
+  :local xlinkExistingProvisioningAddressOwned false
+  :if ($xlinkConfiguredAddress = $xlinkProvisioningLanAddress && $xlinkConfiguredPrefix = $xlinkProvisioningLanPrefix && [/ip/address/get $xlinkAddressId interface] = $xlinkProvisioningBridgeName && [/ip/address/get $xlinkAddressId comment] = $xlinkProvisioningMarker) do={
+    :set xlinkExistingProvisioningAddressOwned true
+  }
+  :if ($xlinkExistingProvisioningAddressOwned != true) do={
+    :error ("Full provisioning preflight failed: existing address " . $xlinkConfiguredAddress . " overlaps the planned LAN subnet. No network settings were changed.")
+  }
+}`;
+
+  const apply = String.raw`
+:put "Full provisioning: adding only marked DHCP, LAN, firewall, NAT${profile.installHotspot ? ", and basic HotSpot" : ""} resources."
+:if ([:len $xlinkProvisioningBridges] = 0) do={
+  /interface/bridge/add name=$xlinkProvisioningBridgeName protocol-mode=rstp comment=$xlinkProvisioningMarker
+}
+${lanPortAdds}
+:local xlinkProvisioningAddresses [/ip/address/find where interface=$xlinkProvisioningBridgeName && comment=$xlinkProvisioningMarker]
+:if ([:len $xlinkProvisioningAddresses] = 0) do={
+  /ip/address/add address=$xlinkProvisioningLanAddress interface=$xlinkProvisioningBridgeName comment=$xlinkProvisioningMarker
+}
+:if ([:len $xlinkProvisioningAddresses] > 1) do={
+  :error "Full provisioning failed: multiple XLINK LAN gateway addresses exist."
+}
+:local xlinkProvisioningPoolsForApply [/ip/pool/find where name="xlink-lan-pool"]
+:if ([:len $xlinkProvisioningPoolsForApply] = 0) do={
+  /ip/pool/add name="xlink-lan-pool" ranges="${profile.dhcpPoolStart}-${profile.dhcpPoolEnd}" comment=$xlinkProvisioningMarker
+}
+:local xlinkProvisioningNetworksForApply [/ip/dhcp-server/network/find where comment=$xlinkProvisioningMarker]
+:if ([:len $xlinkProvisioningNetworksForApply] = 0) do={
+  /ip/dhcp-server/network/add address="${profile.lanNetworkAddress}/${profile.lanPrefix}" gateway="${profile.lanAddress}" dns-server="${profile.lanAddress}" comment=$xlinkProvisioningMarker
+}
+:local xlinkProvisioningDhcpServersForApply [/ip/dhcp-server/find where name="xlink-lan-dhcp"]
+:if ([:len $xlinkProvisioningDhcpServersForApply] = 0) do={
+  /ip/dhcp-server/add name="xlink-lan-dhcp" interface=$xlinkProvisioningBridgeName address-pool="xlink-lan-pool" lease-time=1d disabled=no comment=$xlinkProvisioningMarker
+}
+:if ([/ip/dns/get allow-remote-requests] != true) do={
+  /ip/dns/set allow-remote-requests=yes
+}
+${firewallSetup}
+:local xlinkProvisioningNat [/ip/firewall/nat/find where comment="${marker}:masquerade"]
+:if ([:len $xlinkProvisioningNat] = 0) do={
+  /ip/firewall/nat/add chain=srcnat out-interface=$xlinkProvisioningWanName action=masquerade comment="${marker}:masquerade"
+}
+${hotspotSetup}
+`;
+
+  return { preflight, addressConflict, apply, bootstrap };
+}
+
+export function createRouterEnrollmentConfiguration({
+  apiUrl,
+  routerId,
+  token,
+  gatewaySettings,
+  setupProfile = {},
+}) {
   if (typeof apiUrl !== "string") {
     throw new HttpError(503, "The public API URL is not configured for router installation.");
   }
@@ -50,6 +357,10 @@ export function createRouterEnrollmentConfiguration({ apiUrl, routerId, token, g
     throw new Error("Router installation authorization is invalid.");
   }
   const validatedGatewaySettings = validateRouterInstallationGatewaySettings(gatewaySettings);
+  if (!routerIdPattern.test(routerId ?? "")) {
+    throw new HttpError(400, "Invalid router identifier.");
+  }
+  const provisioning = createFullProvisioningSections(setupProfile, routerId);
   const tunnelNetwork = parseIpv4Cidr(validatedGatewaySettings.tunnelCidr);
   const redeemUrl = `${parsedApiUrl.origin}/api/router-enrollment/redeem`;
   const ipv4PrefixMasks = Array.from({ length: 33 }, (_, prefix) =>
@@ -96,6 +407,7 @@ export function createRouterEnrollmentConfiguration({ apiUrl, routerId, token, g
 :if ([:typeof $xlinkWireGuardInterfaces] != "array" || [:typeof $xlinkWireGuardPeers] != "array") do={
   :error "Compatibility check failed: RouterOS WireGuard functionality is unavailable."
 }
+${provisioning.preflight}
 
 :put "XLINK preflight: checking XLINK ownership and reserved interface name."
 :local xlinkOwnedInterfaces [/interface/wireguard/find where comment=$xlinkMarker]
@@ -178,6 +490,7 @@ export function createRouterEnrollmentConfiguration({ apiUrl, routerId, token, g
       :error ("Preflight failed: configured address " . $xlinkConfiguredAddress . " overlaps the XLINK tunnel subnet " . $xlinkExpectedTunnelCidr . ". Resolve the conflict without deleting unrelated configuration.")
     }
   }
+${provisioning.addressConflict}
 }
 :if ($xlinkOwnedAddressCount > 1) do={
   :error "Preflight failed: multiple XLINK-marked tunnel addresses exist on the owned interface. Resolve them manually."
@@ -340,6 +653,7 @@ export function createRouterEnrollmentConfiguration({ apiUrl, routerId, token, g
 }
 
 :put "Stage 5: applying only the XLINK address and gateway peer."
+${provisioning.apply}
 :if ($xlinkFinalAddressCount = 0) do={
   /ip/address/add address=$xlinkAddress interface=$xlinkInterfaceName comment=$xlinkMarker
 }
@@ -372,6 +686,7 @@ export function createRouterInstallationScript({
   routerId,
   authorization,
   temporaryFileName,
+  setupProfile = {},
 }) {
   if (typeof apiUrl !== "string") {
     throw new HttpError(503, "The public API URL is not configured for router installation.");
@@ -402,8 +717,13 @@ export function createRouterInstallationScript({
     throw new Error("Router installation temporary filename is invalid.");
   }
 
+  const provisioning = createFullProvisioningSections(setupProfile, routerId);
   const healthUrl = `${parsedApiUrl.origin}/api/health`;
   const configurationUrl = `${parsedApiUrl.origin}/api/router-installation/${routerId.toLowerCase()}/config`;
+  const routeFailureMessage =
+    "XLINK: no active IPv4 default route was detected after 30 attempts. WAN configuration was not changed.";
+  const healthFailureMessage =
+    "XLINK: certificate-validated HTTPS health checks failed after 30 attempts. Check DNS, router time, trusted CA certificates, and API availability. WAN configuration was not changed.";
   return String.raw`{
 # XLINK MikroTik one-command installation
 # Connect to a trusted local management session and paste this complete command.
@@ -417,6 +737,8 @@ export function createRouterInstallationScript({
 :if ([:len $xlinkExistingInstallFiles] > 0) do={
   :error "XLINK: the generated temporary filename already exists. It was not overwritten, removed, or imported. Generate a fresh command to retry safely."
 }
+
+${provisioning.bootstrap}
 
 :put "XLINK: waiting for an active default route and certificate-validated HTTPS API health (up to 30 attempts)."
 :for xlinkAttempt from=1 to=30 do={
@@ -449,12 +771,12 @@ export function createRouterInstallationScript({
 }
 :if ($xlinkInternetReady != true) do={
   :if ($xlinkActiveRouteSeen != true) do={
-    :error "XLINK: no active IPv4 default route was detected after 30 attempts. WAN configuration was not changed."
+    :error "${routeFailureMessage}"
   }
   :if ([:typeof $xlinkHealthLastCode] = "num") do={
     :error ("XLINK: certificate-validated HTTPS health checks failed after 30 attempts; the last HTTP status was " . $xlinkHealthLastCode . ". Check DNS, router time, trusted CA certificates, and API availability. WAN configuration was not changed.")
   }
-  :error "XLINK: certificate-validated HTTPS health checks failed after 30 attempts. Check DNS, router time, trusted CA certificates, and API availability. WAN configuration was not changed."
+  :error "${healthFailureMessage}"
 }
 
 :put "XLINK: downloading this router's personalized configuration over certificate-validated HTTPS."
