@@ -24,25 +24,25 @@ export function createPaymentRouter({
       Transaction.findOneAndUpdate(
         { reference, status: "pending" },
         { $set: update },
-        { new: true, runValidators: true },
+        { returnDocument: "after", runValidators: true },
       ),
     markPaid: (reference, verifiedAt, credentialData) =>
       Transaction.findOneAndUpdate(
         { reference, status: "pending" },
         { $set: { status: "success", verifiedAt, ...credentialData } },
-        { new: true, runValidators: true },
+        { returnDocument: "after", runValidators: true },
       ).select("+accessCredentialsEncrypted"),
     markActivation: (id, status, errorCode = null) =>
       Transaction.findByIdAndUpdate(
         id,
         { $set: { activationStatus: status, errorCode }, $inc: { activationAttempts: 1 } },
-        { new: true, runValidators: true },
+        { returnDocument: "after", runValidators: true },
       ),
     markSms: (id, status, errorCode = null) =>
       Transaction.findByIdAndUpdate(
         id,
         { $set: { smsStatus: status, smsErrorCode: errorCode } },
-        { new: true, runValidators: true },
+        { returnDocument: "after", runValidators: true },
       ),
     consumeAutoConnect: (reference, tokenHash) =>
       Transaction.findOneAndUpdate(
@@ -57,7 +57,7 @@ export function createPaymentRouter({
           $set: { autoConnectUsedAt: new Date() },
           $unset: { autoConnectTokenHash: 1 },
         },
-        { new: true, runValidators: true },
+        { returnDocument: "after", runValidators: true },
       ).select("+accessCredentialsEncrypted"),
   },
   packageRepository = {
@@ -73,7 +73,7 @@ export function createPaymentRouter({
       Customer.findOneAndUpdate(
         { phoneNumber },
         { $setOnInsert: { phoneNumber, status: "active" } },
-        { new: true, upsert: true, setDefaultsOnInsert: true },
+        { returnDocument: "after", upsert: true, setDefaultsOnInsert: true },
       ),
   },
   compensationSettingsRepository = {

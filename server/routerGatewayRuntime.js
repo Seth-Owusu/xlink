@@ -173,7 +173,7 @@ export function createMongoRouterGatewayRuntimeRepository({
               : {}),
           },
         },
-        { new: true, runValidators: true },
+        { returnDocument: "after", runValidators: true },
       ));
     },
     async ensureJob(value) {
@@ -181,7 +181,7 @@ export function createMongoRouterGatewayRuntimeRepository({
         return await jobQuery(jobModel.findOneAndUpdate(
           { jobId: value.jobId },
           { $setOnInsert: value },
-          { upsert: true, new: true, setDefaultsOnInsert: true, runValidators: true },
+          { upsert: true, returnDocument: "after", setDefaultsOnInsert: true, runValidators: true },
         ));
       } catch (error) {
         if (error?.code !== 11000) throw error;
@@ -232,7 +232,7 @@ export function createMongoRouterGatewayRuntimeRepository({
             },
             $inc: { attempts: 1 },
           },
-          { sort: { createdAt: 1 }, new: true },
+          { sort: { createdAt: 1 }, returnDocument: "after" },
         ).lean();
         if (!job) break;
 
@@ -341,7 +341,7 @@ export function createMongoRouterGatewayRuntimeRepository({
               nextAttemptAt: retryAt,
             },
           },
-          { new: true, runValidators: true },
+          { returnDocument: "after", runValidators: true },
         ).lean();
       }
       const job = await jobModel.findOneAndUpdate(
@@ -356,7 +356,7 @@ export function createMongoRouterGatewayRuntimeRepository({
             nextAttemptAt: null,
           },
         },
-        { new: true, runValidators: true },
+        { returnDocument: "after", runValidators: true },
       ).lean();
       return job;
     },
@@ -381,7 +381,7 @@ export function createMongoRouterGatewayRuntimeRepository({
           provisioningJobId: job.jobId,
         },
         { $set: update },
-        { new: true, runValidators: true },
+        { returnDocument: "after", runValidators: true },
       ));
     },
     async recordAgentStatus({ gatewayId, interfaceName, gatewayPublicKey, lastSeenAt, peerCount }) {
@@ -402,7 +402,7 @@ export function createMongoRouterGatewayRuntimeRepository({
             peerCount,
           },
         },
-        { upsert: true, new: true, runValidators: true, setDefaultsOnInsert: true },
+        { upsert: true, returnDocument: "after", runValidators: true, setDefaultsOnInsert: true },
       ).select("+gatewayPublicKey").lean();
     },
     findAgentStatus(gatewayId) {
@@ -417,7 +417,7 @@ export function createMongoRouterGatewayRuntimeRepository({
           provisioningStatus: "provisioned",
         },
         { $set: values },
-        { new: true, runValidators: true },
+        { returnDocument: "after", runValidators: true },
       ).select("-wireGuardPublicKey").lean();
     },
     async markMissingPeersOffline(gatewayId, at, reportedIdentities) {

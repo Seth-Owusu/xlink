@@ -780,7 +780,7 @@ export function createAdminDataRouter({
       const customer = await Customer.findByIdAndUpdate(
         request.params.id,
         { $set: update },
-        { new: true, runValidators: true },
+        { returnDocument: "after", runValidators: true },
       );
       if (!customer) throw new HttpError(404, "Customer not found.");
       await AuditLog.create({
@@ -1018,7 +1018,7 @@ export function createAdminDataRouter({
       const voucher = await Voucher.findByIdAndUpdate(
         request.params.id,
         { $set: { disabled: true } },
-        { new: true, runValidators: true },
+        { returnDocument: "after", runValidators: true },
       );
       if (!voucher) throw new HttpError(404, "Voucher not found.");
       await AuditLog.create({
@@ -1220,7 +1220,7 @@ export function createAdminDataRouter({
         }
         update.passwordHash = await bcryptHash(request.body.password);
       }
-      const staff = await AdminUser.findByIdAndUpdate(request.params.id, { $set: update }, { new: true, runValidators: true });
+      const staff = await AdminUser.findByIdAndUpdate(request.params.id, { $set: update }, { returnDocument: "after", runValidators: true });
       if (!staff) throw new HttpError(404, "Staff account not found.");
       await AuditLog.create({
         actorId: request.admin.id,
@@ -1274,7 +1274,7 @@ export function createAdminDataRouter({
       const settings = await SiteSettings.findOneAndUpdate(
         { key: "default" },
         { $setOnInsert: { key: "default" } },
-        { new: true, upsert: true, setDefaultsOnInsert: true },
+        { returnDocument: "after", upsert: true, setDefaultsOnInsert: true },
       ).lean();
       response.json({ settings });
     } catch (error) {
@@ -1323,7 +1323,7 @@ export function createAdminDataRouter({
       const settings = await SiteSettings.findOneAndUpdate(
         { key: "default" },
         { $set: request.body },
-        { new: true, upsert: true, runValidators: true, setDefaultsOnInsert: true },
+        { returnDocument: "after", upsert: true, runValidators: true, setDefaultsOnInsert: true },
       );
       await AuditLog.create({
         actorId: request.admin.id,
@@ -1394,7 +1394,7 @@ export function createAdminDataRouter({
       const notification = await Notification.findByIdAndUpdate(
         request.params.id,
         { $set: { read: request.body?.read !== false } },
-        { new: true, runValidators: true },
+        { returnDocument: "after", runValidators: true },
       );
       if (!notification) throw new HttpError(404, "Notification not found.");
       response.json({ notification: { id: String(notification._id), read: notification.read } });
@@ -1456,7 +1456,7 @@ export function createAdminDataRouter({
       const message = await CustomerMessage.findByIdAndUpdate(
         request.params.id,
         { $set: { read: true, readAt: new Date() } },
-        { new: true, runValidators: true },
+        { returnDocument: "after", runValidators: true },
       ).select("_id read readAt");
       if (!message) throw new HttpError(404, "Customer message not found.");
       response.json({

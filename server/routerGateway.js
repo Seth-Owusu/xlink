@@ -102,7 +102,7 @@ export function createMongoRouterGatewayRepository({
           status: { $ne: "revoked" },
         },
         { $set: update },
-        { new: true, runValidators: true },
+        { returnDocument: "after", runValidators: true },
       ));
     },
     revokeByRouterId(routerId, { revokedAt, reason }) {
@@ -116,7 +116,7 @@ export function createMongoRouterGatewayRepository({
             revocationReason: reason,
           },
         },
-        { new: true, runValidators: true },
+        { returnDocument: "after", runValidators: true },
       ));
     },
     revokeByIdentity(routerIdentity, { revokedAt, reason }) {
@@ -130,7 +130,7 @@ export function createMongoRouterGatewayRepository({
             revocationReason: reason,
           },
         },
-        { new: true, runValidators: true },
+        { returnDocument: "after", runValidators: true },
       ));
     },
   };
