@@ -22,10 +22,12 @@ import {
   X,
 } from "lucide-react";
 import {
+  AdminApiError,
   getAdminNotifications,
   logoutAdmin,
   type AdminIdentity,
 } from "../adminApi";
+import { useAdminAuth } from "./AdminAuth";
 
 interface NavItem {
   to: string;
@@ -73,6 +75,7 @@ function XlinkWordmark() {
 export function AdminShell({ admin }: { admin: AdminIdentity }) {
   const navigate = useNavigate();
   const location = useLocation();
+  const { clearAuth } = useAdminAuth();
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
   const [alertCount, setAlertCount] = useState(0);
@@ -124,8 +127,14 @@ export function AdminShell({ admin }: { admin: AdminIdentity }) {
     setLoggingOut(true);
     try {
       await logoutAdmin();
+      clearAuth();
       navigate("/admin/login", { replace: true });
-    } catch {
+    } catch (cause) {
+      if (cause instanceof AdminApiError && cause.status === 401) {
+        clearAuth();
+        navigate("/admin/login", { replace: true });
+        return;
+      }
       setLoggingOut(false);
     }
   }

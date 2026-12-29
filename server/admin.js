@@ -480,8 +480,18 @@ export function createAdminRouter({
     create: (entry) => AuditLog.create(entry),
   },
   comparePassword = (password, hash) => bcrypt.compare(password, hash),
+  sessionCookieOptions = {
+    httpOnly: true,
+    path: "/",
+  },
 } = {}) {
   const router = express.Router();
+
+  router.use("/auth", (_request, response, next) => {
+    response.set("Cache-Control", "no-store");
+    response.set("Pragma", "no-cache");
+    next();
+  });
 
   async function queueGatewayRevocationBeforeDisable(routerId) {
     if (typeof routerGatewayService?.revokeForDisabledRouter === "function") {
@@ -585,7 +595,7 @@ export function createAdminRouter({
         next(error);
         return;
       }
-      response.clearCookie("xlink.sid");
+      response.clearCookie("xlink.sid", sessionCookieOptions);
       response.status(204).end();
     });
   });

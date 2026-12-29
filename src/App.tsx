@@ -34,6 +34,11 @@ import {
 import { Link, Navigate, NavLink, Route, Routes, useLocation, useNavigate, useParams } from "react-router-dom";
 import { AdminLiveMonitor } from "./LiveNetworkMonitor";
 import { AdminShell as RedesignedAdminShell } from "./admin/AdminShell";
+import {
+  AdminAuthProvider,
+  resolveSafeAdminDestination,
+  useAdminAuth,
+} from "./admin/AdminAuth";
 import { OverviewPage } from "./admin/OverviewPage";
 import { RoutersPage } from "./admin/RoutersPage";
 import { CustomersPage, PackagesPage, VouchersPage } from "./admin/CommercePages";
@@ -54,6 +59,7 @@ import {
   sendCustomerMessage,
 } from "./api";
 import {
+  AdminApiError,
   getAdminGatewayOperationsAudit,
   getAdminSettings,
   updateAdminSettings,
@@ -1004,11 +1010,20 @@ const flatAdminNavigation = adminSections.flatMap((section) => section.items);
 
 function AdminLoginPage() {
   const navigate = useNavigate();
+  const location = useLocation();
+  const { status, setAuthenticated } = useAdminAuth();
+  const destination = resolveSafeAdminDestination(
+    (location.state as { from?: unknown } | null)?.from,
+  );
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  if (status === "authenticated" && !loading) {
+    return <Navigate to={destination} replace />;
+  }
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -1016,7 +1031,19 @@ function AdminLoginPage() {
     setError(null);
     try {
       await loginAdmin(email, password);
-      navigate("/admin", { replace: true });
+      let verifiedAdmin: AdminIdentity;
+      try {
+        verifiedAdmin = await getCurrentAdmin();
+      } catch (verifyCause) {
+        if (verifyCause instanceof AdminApiError && verifyCause.status === 401) {
+          throw new Error(
+            "Your sign-in succeeded, but this browser did not keep the session cookie. Allow cookies for this site and try again.",
+          );
+        }
+        throw verifyCause;
+      }
+      setAuthenticated(verifiedAdmin);
+      navigate(destination, { replace: true });
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Unable to sign in.");
     } finally {
@@ -1068,36 +1095,30 @@ function AdminLoginPage() {
 }
 
 function AdminRoot() {
-  const [admin, setAdmin] = useState<AdminIdentity | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const location = useLocation();
+  const { admin, status, error, refresh } = useAdminAuth();
 
-  useEffect(() => {
-    let active = true;
-    getCurrentAdmin()
-      .then((identity) => {
-        if (active) setAdmin(identity);
-      })
-      .catch((cause: unknown) => {
-        if (active) {
-          if (cause instanceof Error && !cause.message.includes("Sign in is required")) {
-            setError(cause.message);
-          }
-        }
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
-    return () => { active = false; };
-  }, []);
-
-  if (loading) {
+  if (status === "idle" || status === "loading") {
     return <main className="admin-loading" role="status">Checking administrator session…</main>;
   }
-  if (!admin) {
-    return error
-      ? <main className="admin-loading admin-feedback--error" role="alert">{error}</main>
-      : <Navigate to="/admin/login" replace />;
+  if (status === "error") {
+    return (
+      <main className="admin-loading admin-feedback--error" role="alert">
+        <p>{error || "Unable to verify your administrator session."}</p>
+        <button type="button" className="purchase-button" onClick={() => void refresh()}>
+          Try again
+        </button>
+      </main>
+    );
+  }
+  if (status === "unauthenticated" || !admin) {
+    return (
+      <Navigate
+        to="/admin/login"
+        state={{ from: `${location.pathname}${location.search}${location.hash}` }}
+        replace
+      />
+    );
   }
 
   return (
@@ -2600,7 +2621,7 @@ function ScrollToTop() {
 
 export default function App() {
   return (
-    <>
+    <AdminAuthProvider>
       <ScrollToTop />
       <Routes>
         <Route path="/" element={<HomePage />} />
@@ -2612,6 +2633,6 @@ export default function App() {
         <Route path="/admin/*" element={<AdminRoot />} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
-    </>
+    </AdminAuthProvider>
   );
 }

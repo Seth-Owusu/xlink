@@ -232,10 +232,21 @@ export interface AdminGatewayOperationsAudit {
   };
 }
 
+export class AdminApiError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "AdminApiError";
+    this.status = status;
+  }
+}
+
 async function adminRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
   const response = await fetch(getPublicApiUrl(`/api/admin${path}`), {
     ...init,
     credentials: "include",
+    cache: "no-store",
     headers: {
       Accept: "application/json",
       ...(init.body ? { "Content-Type": "application/json" } : {}),
@@ -254,11 +265,11 @@ async function adminRequest<T>(path: string, init: RequestInit = {}): Promise<T>
       payload = JSON.parse(responseBody);
     } catch {
       if (response.ok) {
-        throw new Error("The admin service returned an invalid response.");
+        throw new AdminApiError("The admin service returned an invalid response.", response.status);
       }
     }
   } else if (response.ok) {
-    throw new Error("The admin service returned an empty response.");
+    throw new AdminApiError("The admin service returned an empty response.", response.status);
   }
 
   if (!response.ok) {
@@ -276,7 +287,7 @@ async function adminRequest<T>(path: string, init: RequestInit = {}): Promise<T>
           : response.status >= 500
             ? "The admin service is unavailable. Start the API server and verify its database connection."
             : `The admin request failed (HTTP ${response.status}).`;
-    throw new Error(message);
+    throw new AdminApiError(message, response.status);
   }
   return payload as T;
 }
@@ -602,6 +613,7 @@ async function adminDataRequest<T>(path: string, init: RequestInit = {}): Promis
   const response = await fetch(getPublicApiUrl(`/api/admin/data${path}`), {
     ...init,
     credentials: "include",
+    cache: "no-store",
     headers: {
       Accept: "application/json",
       ...(init.body ? { "Content-Type": "application/json" } : {}),
@@ -616,14 +628,18 @@ async function adminDataRequest<T>(path: string, init: RequestInit = {}): Promis
     const message = response.ok
       ? "The administration data service returned invalid JSON."
       : `The administration data service failed (HTTP ${response.status}).`;
-    throw new Error(message);
+    throw new AdminApiError(message, response.status);
   }
   if (!response.ok) {
     const message = getAdminDataErrorMessage(payload)
-      ?? "The administration data service is unavailable.";
-    throw new Error(message);
+      ?? (response.status === 401
+        ? "Sign in is required."
+        : "The administration data service is unavailable.");
+    throw new AdminApiError(message, response.status);
   }
-  if (!payload) throw new Error("The administration data service returned an empty response.");
+  if (!payload) {
+    throw new AdminApiError("The administration data service returned an empty response.", response.status);
+  }
   return payload as T;
 }
 

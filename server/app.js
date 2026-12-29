@@ -200,6 +200,15 @@ export function createApp({
     app.use("/api/router-gateway", express.json({ limit: "256kb", strict: true }), routerGatewayAgentRouter);
   }
   app.use(express.json({ limit: "16kb", strict: true }));
+  const sessionCookieOptions = {
+    httpOnly: true,
+    secure: secureCookies,
+    sameSite: secureCookies ? "none" : "lax",
+    path: "/",
+    maxAge: 8 * 60 * 60 * 1000,
+    ...(secureCookies ? { partitioned: true } : {}),
+  };
+  const { maxAge: _sessionCookieMaxAge, ...sessionClearCookieOptions } = sessionCookieOptions;
   app.use(
     session({
       name: "xlink.sid",
@@ -207,12 +216,7 @@ export function createApp({
       store: sessionStore,
       resave: false,
       saveUninitialized: false,
-      cookie: {
-        httpOnly: true,
-        secure: secureCookies,
-        sameSite: secureCookies ? "none" : "lax",
-        maxAge: 8 * 60 * 60 * 1000,
-      },
+      cookie: sessionCookieOptions,
     }),
   );
   app.use(
@@ -371,6 +375,7 @@ export function createApp({
       routerGatewayRegistrationRepository,
       auditRepository,
       comparePassword,
+      sessionCookieOptions: sessionClearCookieOptions,
     }),
   );
   app.use(
