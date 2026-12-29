@@ -1193,7 +1193,7 @@ function AdminRouterDetail() {
 
       {section === "hotspot" && (
         <section className="admin-panel">
-          <div className="admin-panel-heading"><h2>Hotspot profile</h2><span className={`admin-status-pill admin-status-pill--${selectedRouter.status === "active" ? "active" : "inactive"}`}>{selectedRouter.status}</span></div>
+          <div className="admin-panel-heading"><h2>Hotspot profile</h2><span className={`admin-status-pill admin-status-pill--${selectedRouter.enabled ? "active" : "inactive"}`}>{selectedRouter.enabled ? "Enabled" : "Disabled"}</span></div>
           <div className="admin-router-detail-grid">
             <div className="admin-router-detail-field"><label>SSID</label><span>{String(hotspot.ssid || selectedRouter.displayName || "—")}</span></div>
             <div className="admin-router-detail-field"><label>Portal profile</label><span>{String(hotspot.portalProfile || "default")}</span></div>
@@ -1241,7 +1241,7 @@ function AdminRouterDetail() {
           <div className="admin-panel-heading"><h2>Connectivity diagnostics</h2><span>Saved profile</span></div>
           <div className="admin-router-detail-grid">
             <div className="admin-router-detail-field"><label>Router ID</label><span><code>{selectedRouter.id}</code></span></div>
-            <div className="admin-router-detail-field"><label>Status</label><span className={`admin-status-pill admin-status-pill--${selectedRouter.status === "active" ? "active" : "inactive"}`}>{selectedRouter.status}</span></div>
+            <div className="admin-router-detail-field"><label>Status</label><span className={`admin-status-pill admin-status-pill--${selectedRouter.enabled ? "active" : "inactive"}`}>{selectedRouter.enabled ? "Enabled" : "Disabled"}</span></div>
           </div>
           <div className="admin-integration-note" role="status" style={{ marginTop: "1rem" }}>
             <Network size={18} />

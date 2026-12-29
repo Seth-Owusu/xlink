@@ -281,29 +281,37 @@ export function RoutersPage({ admin }: { admin: AdminIdentity }) {
       return;
     }
     const cleanName = (displayName.trim() || cleanLocation).slice(0, 100);
+    const seenPackageIds = new Set<string>();
+    const cleanPackageMappings = packageMappings
+      .map((m) => ({ packageId: m.packageId.trim(), profileName: m.profileName.trim() }))
+      .filter((m) => {
+        if (!m.packageId || !m.profileName || seenPackageIds.has(m.packageId)) return false;
+        seenPackageIds.add(m.packageId);
+        return true;
+      });
+    const isWorkingRouter = routerState === "working";
     const payload: AdminRouterInput = {
       displayName: cleanName,
       location: cleanLocation,
       vendor,
-      status: editingRouter?.status ?? "active",
       managementMode: "private-network",
       managementAddress: editingRouter?.managementAddress || loginPageAddress.trim(),
       deviceModel: deviceModel.trim() || "RB760iGS",
       firmwareVersion: firmwareVersion.trim() || "7.25.2",
       hotspotSettings: {
-        ssid: ssid.trim() || cleanName,
-        portalProfile: portalProfile.trim() || "default",
-        packageMappings: packageMappings.filter((m) => m.packageId && m.profileName.trim()),
+        ssid: (ssid.trim() || cleanName).slice(0, 32),
+        portalProfile: (portalProfile.trim() || "default").slice(0, 80),
+        packageMappings: cleanPackageMappings,
       },
       setupProfile: {
         routerState,
         wifiVouchers,
         pppoeLines,
         brandedPortal,
-        blockHotspotSharing,
+        blockHotspotSharing: isWorkingRouter ? false : blockHotspotSharing,
         capacity,
         loginPageAddress: loginPageAddress.trim(),
-        officeNetwork,
+        officeNetwork: isWorkingRouter ? false : officeNetwork,
         internetPort: internetPort.trim() || "ether1",
       },
       enabled: editingRouter?.enabled ?? true,
@@ -663,7 +671,11 @@ export function RoutersPage({ admin }: { admin: AdminIdentity }) {
                         type="radio"
                         name="routerState"
                         checked={routerState === "working"}
-                        onChange={() => setRouterState("working")}
+                        onChange={() => {
+                          setRouterState("working");
+                          setBlockHotspotSharing(false);
+                          setOfficeNetwork(false);
+                        }}
                       />
                       <div>
                         <strong>Router already working</strong>
@@ -699,10 +711,19 @@ export function RoutersPage({ admin }: { admin: AdminIdentity }) {
                       </span>
                     </label>
                     <label className="xl-check">
-                      <input type="checkbox" checked={blockHotspotSharing} onChange={(e) => setBlockHotspotSharing(e.target.checked)} />
+                      <input
+                        type="checkbox"
+                        checked={routerState === "working" ? false : blockHotspotSharing}
+                        disabled={routerState === "working"}
+                        onChange={(e) => setBlockHotspotSharing(e.target.checked)}
+                      />
                       <span className="xl-check-text">
                         <strong>Stop hotspot sharing</strong>
-                        <span>Limit tethering and password sharing.</span>
+                        <span>
+                          {routerState === "working"
+                            ? "Available for blank routers only so existing rules are never changed."
+                            : "Limit tethering and password sharing."}
+                        </span>
                       </span>
                     </label>
                     <label className="xl-check xl-field--full">
@@ -766,10 +787,19 @@ export function RoutersPage({ admin }: { admin: AdminIdentity }) {
                       <span className="xl-help">Port connected to Starlink or ISP modem.</span>
                     </div>
                     <label className="xl-check" style={{ alignSelf: "end" }}>
-                      <input type="checkbox" checked={officeNetwork} onChange={(e) => setOfficeNetwork(e.target.checked)} />
+                      <input
+                        type="checkbox"
+                        checked={routerState === "working" ? false : officeNetwork}
+                        disabled={routerState === "working"}
+                        onChange={(e) => setOfficeNetwork(e.target.checked)}
+                      />
                       <span className="xl-check-text">
                         <strong>Office network</strong>
-                        <span>Keep staff LAN separate.</span>
+                        <span>
+                          {routerState === "working"
+                            ? "Blank routers only."
+                            : "Keep staff LAN separate."}
+                        </span>
                       </span>
                     </label>
                   </div>

@@ -218,3 +218,117 @@ test("getOnboardingStatus returns plain-English connectionSummary and never fake
   assert.equal(attention.connectionSummary.connected, false);
   assert.equal(attention.connectionSummary.canRetry, true);
 });
+
+test("router wizard Save & Get Command payload matches backend contract without duplicates while unsupported fields stay rejected", async () => {
+  const OWNER_ID = "507f1f77bcf86cd799439011";
+  const identity = {
+    _id: OWNER_ID,
+    email: "owner@example.com",
+    passwordHash: "stored-hash",
+    role: "owner",
+    active: true,
+  };
+  const created = new Map();
+  let seq = 1;
+  const userRepository = {
+    async findByEmail(email) { return email === identity.email ? identity : null; },
+    async findActiveById(id) { return id === OWNER_ID ? identity : null; },
+    async updateLastLogin() {},
+  };
+  const routerRepository = {
+    async list() { return [...created.values()]; },
+    async findById(id) { return created.get(id) ?? null; },
+    async create(data) {
+      const id = `607f1f77bcf86cd7994390${String(seq++).padStart(2, "0")}`;
+      const doc = { _id: id, ...data, registrationStatus: "unregistered", connectionStatus: "unknown" };
+      created.set(id, doc);
+      return doc;
+    },
+    async update(id, data) {
+      const existing = created.get(id);
+      if (!existing) return null;
+      const updated = { ...existing, ...data };
+      created.set(id, updated);
+      return updated;
+    },
+    async disable() { return null; },
+  };
+  const app = createApp({
+    userRepository,
+    routerRepository,
+    auditRepository: { async create() {} },
+    comparePassword: async (password) => password === "StrongOwnerPass123!",
+  });
+  const agent = request.agent(app);
+
+  const loginRes = await agent
+    .post("/api/admin/auth/login")
+    .set("Origin", "http://localhost:5173")
+    .send({ email: "owner@example.com", password: "StrongOwnerPass123!" });
+  assert.equal(loginRes.status, 200);
+
+  const wizardPayload = {
+    displayName: "Main Shop Accra",
+    location: "Main Shop, Accra",
+    vendor: "mikrotik",
+    managementMode: "private-network",
+    managementAddress: "192.168.90.1",
+    deviceModel: "RB760iGS",
+    firmwareVersion: "7.25.2",
+    hotspotSettings: {
+      ssid: "XLINK HOTSPOT",
+      portalProfile: "default",
+      packageMappings: [],
+    },
+    setupProfile: {
+      routerState: "blank",
+      wifiVouchers: true,
+      pppoeLines: false,
+      brandedPortal: true,
+      blockHotspotSharing: true,
+      capacity: "S",
+      loginPageAddress: "192.168.90.1",
+      officeNetwork: false,
+      internetPort: "ether1",
+    },
+    enabled: true,
+  };
+
+  // Unsupported status field must STILL be rejected
+  const badRes = await agent
+    .post("/api/admin/routers")
+    .set("Origin", "http://localhost:5173")
+    .send({ ...wizardPayload, status: "active" });
+  assert.equal(badRes.status, 400);
+  assert.equal(badRes.body.error.message, "Router details contain unsupported fields.");
+  assert.equal(created.size, 0);
+
+  // Clean blank-router payload succeeds
+  const createRes = await agent
+    .post("/api/admin/routers")
+    .set("Origin", "http://localhost:5173")
+    .send(wizardPayload);
+  assert.equal(createRes.status, 201);
+  assert.equal(created.size, 1);
+  const routerId = createRes.body.router.id;
+  assert.equal(createRes.body.router.deviceModel, "RB760iGS");
+  assert.equal(createRes.body.router.firmwareVersion, "7.25.2");
+
+  // Switching to an already-working router updates in place (no duplicate) with safe flags
+  const patchRes = await agent
+    .patch(`/api/admin/routers/${routerId}`)
+    .set("Origin", "http://localhost:5173")
+    .send({
+      ...wizardPayload,
+      setupProfile: {
+        ...wizardPayload.setupProfile,
+        routerState: "working",
+        blockHotspotSharing: false,
+        officeNetwork: false,
+      },
+    });
+  assert.equal(patchRes.status, 200);
+  assert.equal(created.size, 1);
+  assert.equal(patchRes.body.router.setupProfile.routerState, "working");
+});
+

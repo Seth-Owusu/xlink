@@ -35,7 +35,6 @@ export interface AdminRouter {
   displayName: string;
   location: string;
   vendor: "mikrotik" | "ruijie" | "unknown";
-  status?: "active" | "inactive";
   managementMode: "private-network" | "cloud";
   managementAddress: string;
   deviceModel: string;
@@ -83,6 +82,7 @@ export interface AdminRouterDisableResult extends AdminRouterMutationResult {
 export type AdminRouterInput = Omit<
   AdminRouter,
   | "id"
+  | "vendor"
   | "connectionStatus"
   | "registrationStatus"
   | "registeredAt"
@@ -90,7 +90,9 @@ export type AdminRouterInput = Omit<
   | "routerAuthenticatedAt"
   | "createdAt"
   | "updatedAt"
->;
+> & {
+  vendor: "mikrotik" | "ruijie";
+};
 
 export interface AdminRouterEnrollment {
   routerId: string;
