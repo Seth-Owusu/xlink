@@ -118,6 +118,7 @@ export function createPaymentRouter({
         email,
         autoConnectToken,
       } = request.body ?? {};
+      const suppliedEmail = typeof email === "string" ? email.trim() : "";
       if (
         Object.keys(request.body ?? {}).some((key) =>
           !["packageId", "phone", "recipientPhone", "buyingForSomeoneElse", "email", "autoConnectToken"].includes(key),
@@ -130,11 +131,11 @@ export function createPaymentRouter({
         (recipientPhone !== undefined && typeof recipientPhone !== "string") ||
         (autoConnectToken !== undefined &&
           (typeof autoConnectToken !== "string" || !/^[a-f0-9]{64}$/i.test(autoConnectToken))) ||
-        typeof email !== "string" ||
-        !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ||
-        email.length > 254
+        (email !== undefined && email !== null && typeof email !== "string") ||
+        (suppliedEmail.length > 0 &&
+          (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(suppliedEmail) || suppliedEmail.length > 254))
       ) {
-        throw new HttpError(400, "Provide a valid package, buyer mobile number, purchase recipient, and email address.");
+        throw new HttpError(400, "Provide a valid package, buyer mobile number, and purchase recipient.");
       }
 
       const buyerPhone = normalizeGhanaPhone(phone);
@@ -239,7 +240,7 @@ export function createPaymentRouter({
             Accept: "application/json",
           },
           body: JSON.stringify({
-            email,
+            email: suppliedEmail || `${buyerPhone.replace(/^\+/, "")}@customers.xlinkhotspot.com`,
             amount: plan.pricePesewas,
             currency: "GHS",
             reference,

@@ -318,11 +318,34 @@ export function RoutersPage({ admin }: { admin: AdminIdentity }) {
         : await createAdminRouter(payload);
       setActiveRouter(saved);
       setEditingRouter(saved);
-      setOnboardingMode(routerState === "working" ? "preserve-existing" : "fresh-xlink");
-      setNotice(editingRouter ? "Router plan saved." : "Router profile created. Ready to connect.");
-      await loadAll();
+      const nextMode: RouterOnboardingMode = routerState === "working" ? "preserve-existing" : "fresh-xlink";
+      setOnboardingMode(nextMode);
       setWizardStep(2);
-      await checkRouterNow(saved.id);
+      setInstallScript(null);
+      setCopied(false);
+      await loadAll();
+      await checkRouterNow(saved.id, true);
+
+      // Automatically prepare the one-command installer when the gateway is reachable
+      if (saved.vendor === "mikrotik" && gatewayReadiness.status === "available") {
+        setGenerating(true);
+        try {
+          const result = await createAdminRouterInstallationScript(saved.id, { mode: nextMode });
+          setInstallScript(result);
+          setNotice("Setup command ready. Copy it and paste into MikroTik WinBox Terminal.");
+          await checkRouterNow(saved.id, true);
+        } catch (scriptCause) {
+          setError(
+            scriptCause instanceof Error
+              ? scriptCause.message
+              : "Router profile saved, but we could not prepare the setup command yet. Click Retry.",
+          );
+        } finally {
+          setGenerating(false);
+        }
+      } else {
+        setNotice(editingRouter ? "Router settings saved." : "Router profile saved.");
+      }
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Unable to save router profile.");
     } finally {
@@ -440,20 +463,74 @@ export function RoutersPage({ admin }: { admin: AdminIdentity }) {
     }
   }
 
-  // Derive honest 3-stage wizard indicators for activeRouter
-  const stage1Ready = Boolean(installScript) || enrollment?.status === "pending" || enrollment?.status === "registered";
-  const stage2Received =
-    enrollment?.status === "registered" ||
-    Boolean(onboardingStatus?.stages?.routerBootstrap?.reported);
+  // Derive plain-English connection summary strictly from real per-router verification state
   const activeNet = activeRouter ? networkMap[activeRouter.id] : undefined;
-  const stage3Connected = activeNet?.manageable === true && activeNet?.status === "online";
+  const backendSummary = onboardingStatus?.connectionSummary;
+  const isVerifiedConnected = Boolean(
+    backendSummary?.connected ?? (activeNet?.manageable === true && activeNet?.status === "online"),
+  );
+  const connectionStage:
+    | "ready"
+    | "setting_up"
+    | "connecting_securely"
+    | "finishing_setup"
+    | "connected"
+    | "needs_attention" = (() => {
+    if (backendSummary) return backendSummary.stage;
+    if (isVerifiedConnected) return "connected";
+    if (gatewayReg?.status === "revoked" || gatewayReg?.provisioningStatus === "failed") return "needs_attention";
+    if (gatewayReg?.status === "connected") return "finishing_setup";
+    if (enrollment?.status === "registered") return "connecting_securely";
+    if (gatewayReadiness.status !== "available") return "needs_attention";
+    if (installScript || enrollment?.status === "pending") return "setting_up";
+    return "ready";
+  })();
+
+  const stepIndex =
+    connectionStage === "connected"
+      ? 4
+      : connectionStage === "finishing_setup"
+        ? 3
+        : connectionStage === "connecting_securely"
+          ? 2
+          : connectionStage === "setting_up"
+            ? 1
+            : 0;
+
+  const connectedSinceLabel =
+    backendSummary?.connectedSince ??
+    gatewayReg?.connectedAt ??
+    activeRouter?.routerAuthenticatedAt ??
+    null;
+
+  function routerRowStatus(router: AdminRouter): { label: string; tone: "ok" | "warn" | "bad" | "info" | "neutral" } {
+    if (!router.enabled) return { label: "Turned off", tone: "neutral" };
+    const reg = gatewayRegistrations[router.id];
+    const net = networkMap[router.id];
+    if (net?.manageable === true && net?.status === "online") {
+      return { label: "Connected", tone: "ok" };
+    }
+    if (reg?.status === "revoked") return { label: "Disconnected", tone: "bad" };
+    if (
+      reg?.provisioningStatus === "failed" ||
+      net?.routerOsStatus === "certificate_error" ||
+      net?.routerOsStatus === "authentication_failed"
+    ) {
+      return { label: "Connection needs attention", tone: "bad" };
+    }
+    if (reg?.status === "connected") return { label: "Finishing setup", tone: "info" };
+    if (router.registrationStatus === "registered") return { label: "Connecting securely", tone: "info" };
+    if (router.registrationStatus === "pending") return { label: "Setting up", tone: "warn" };
+    if (net?.status === "offline") return { label: "Offline", tone: "bad" };
+    return { label: "Not connected", tone: "neutral" };
+  }
 
   return (
     <>
       <div className="xl-page-head">
         <div>
           <h1>Routers</h1>
-          <p>Add a MikroTik router in two steps and check each layer of its remote connection honestly.</p>
+          <p>Add a router, paste one command into MikroTik WinBox, and XLINK connects everything automatically.</p>
         </div>
         <div className="xl-page-actions">
           <button type="button" className="xl-btn" onClick={() => void loadAll()}>
@@ -469,27 +546,19 @@ export function RoutersPage({ admin }: { admin: AdminIdentity }) {
         </div>
       </div>
 
-      {/* Gateway readiness summary */}
-      <div className={`xl-notice ${gatewayReadiness.status === "available" ? "xl-notice--ok" : "xl-notice--warn"}`} role="status">
-        <div className="xl-notice-body">
-          <ShieldCheck size={17} aria-hidden="true" style={{ flexShrink: 0, marginTop: 2 }} />
-          <div>
-            <strong>
-              Gateway {gatewayReadiness.status === "available" ? "online" : "not reachable"}
-            </strong>
-            <span style={{ display: "block", fontSize: 12 }}>
-              {gatewayReadiness.status === "available"
-                ? `Interface ${gatewayReadiness.interfaceName ?? "wg0"} · ${gatewayReadiness.peerCount ?? 0} peers · Last seen ${formatRelativeTime(gatewayReadiness.lastAgentHeartbeatAt)}`
-                : gatewayReadiness.reason}
-            </span>
+      {gatewayReadiness.status !== "available" && (
+        <div className="xl-notice xl-notice--warn" role="status">
+          <div className="xl-notice-body">
+            <AlertTriangle size={17} aria-hidden="true" style={{ flexShrink: 0, marginTop: 2 }} />
+            <div>
+              <strong>Connection service is currently unavailable</strong>
+              <span style={{ display: "block", fontSize: 12 }}>
+                You can still save router profiles now and finish connecting once the service is back online.
+              </span>
+            </div>
           </div>
         </div>
-        {canManage && (
-          <Link to="/admin/gateway-operations" className="xl-btn xl-btn--sm">
-            Connection queue
-          </Link>
-        )}
-      </div>
+      )}
 
       {error && (
         <div className="xl-notice xl-notice--error" role="alert">
@@ -525,8 +594,8 @@ export function RoutersPage({ admin }: { admin: AdminIdentity }) {
             >
               <span className="xl-step-num">{activeRouter && wizardStep === 2 ? <Check size={14} /> : "1"}</span>
               <span>
-                <strong style={{ display: "block", fontSize: 13 }}>Step 1 of 2 · Plan your router</strong>
-                <span style={{ fontSize: 12, color: "var(--xl-muted)" }}>Location, services, size, and addresses</span>
+                <strong style={{ display: "block", fontSize: 13 }}>1. Router details</strong>
+                <span style={{ fontSize: 12, color: "var(--xl-muted)" }}>Location, router type, and services</span>
               </span>
             </button>
             <button
@@ -535,10 +604,10 @@ export function RoutersPage({ admin }: { admin: AdminIdentity }) {
               onClick={() => activeRouter && setWizardStep(2)}
               disabled={!activeRouter}
             >
-              <span className="xl-step-num">2</span>
+              <span className="xl-step-num">{isVerifiedConnected ? <Check size={14} /> : "2"}</span>
               <span>
-                <strong style={{ display: "block", fontSize: 13 }}>Step 2 of 2 · Connect your router</strong>
-                <span style={{ fontSize: 12, color: "var(--xl-muted)" }}>Copy command and verify connection</span>
+                <strong style={{ display: "block", fontSize: 13 }}>2. Paste & connect</strong>
+                <span style={{ fontSize: 12, color: "var(--xl-muted)" }}>One command connects automatically</span>
               </span>
             </button>
           </div>
@@ -825,8 +894,8 @@ export function RoutersPage({ admin }: { admin: AdminIdentity }) {
                 </details>
 
                 <div className="xl-form-actions">
-                  <button type="submit" className="xl-btn xl-btn--primary" disabled={savingPlan || networkConflicts.length > 0}>
-                    {savingPlan ? "Saving…" : "Save and continue to Step 2"}
+                  <button type="submit" className="xl-btn xl-btn--primary" disabled={savingPlan || generating || networkConflicts.length > 0}>
+                    {savingPlan || generating ? "Preparing setup command…" : "Save & get command"}
                   </button>
                   <button type="button" className="xl-btn" onClick={() => setWizardOpen(false)}>
                     Cancel
@@ -834,266 +903,341 @@ export function RoutersPage({ admin }: { admin: AdminIdentity }) {
                 </div>
               </form>
             ) : activeRouter ? (
-              /* ---------- STEP 2 OF 2: CONNECT YOUR ROUTER ---------- */
+              /* ---------- STEP 2 OF 2: ONE-COMMAND CONNECTION ---------- */
               <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
                 <div className="xl-page-head">
                   <div>
                     <h2 style={{ fontSize: 18 }}>{activeRouter.displayName}</h2>
-                    <p>
-                      {activeRouter.location || "No location"} · {activeRouter.deviceModel || "MikroTik"} · RouterOS {activeRouter.firmwareVersion || "7.x"}
-                    </p>
+                    <p>{activeRouter.location || "No location set"}</p>
                   </div>
                   <div className="xl-page-actions">
                     <span className="xl-help">
-                      {lastCheckedAt ? `Last checked ${formatRelativeTime(lastCheckedAt)}` : "Not checked yet"} · auto-checks every 5s
-                    </span>
-                    <button
-                      type="button"
-                      className="xl-btn xl-btn--sm"
-                      disabled={checking}
-                      onClick={() => void checkRouterNow(activeRouter.id)}
-                    >
-                      <RefreshCw size={14} aria-hidden="true" />
-                      {checking ? "Checking…" : "Check now"}
-                    </button>
-                  </div>
-                </div>
-
-                {/* Simple 3-stage progress */}
-                <div className="xl-stage-list" aria-label="Connection progress">
-                  <div className={`xl-stage${stage1Ready ? " xl-stage--ok" : " xl-stage--active"}`}>
-                    <span className="xl-stage-title">
-                      {stage1Ready && <CheckCircle2 size={15} color="#15803d" aria-hidden="true" />}
-                      1. Command ready
-                    </span>
-                    <span className="xl-stage-sub">
-                      {stage1Ready
-                        ? enrollment?.expiresAt
-                          ? `Valid until ${formatDateTime(enrollment.expiresAt)}`
-                          : "Ready to paste in WinBox"
-                        : "Generate your one-time command below"}
-                    </span>
-                  </div>
-                  <div className={`xl-stage${stage2Received ? " xl-stage--ok" : stage1Ready ? " xl-stage--active" : ""}`}>
-                    <span className="xl-stage-title">
-                      {stage2Received && <CheckCircle2 size={15} color="#15803d" aria-hidden="true" />}
-                      2. Router received it
-                    </span>
-                    <span className="xl-stage-sub">
-                      {stage2Received
-                        ? "Router enrolled with the gateway"
-                        : "Waiting for WinBox Terminal paste"}
-                    </span>
-                  </div>
-                  <div className={`xl-stage${stage3Connected ? " xl-stage--ok" : stage2Received ? " xl-stage--active" : ""}`}>
-                    <span className="xl-stage-title">
-                      {stage3Connected && <CheckCircle2 size={15} color="#15803d" aria-hidden="true" />}
-                      3. Connected
-                    </span>
-                    <span className="xl-stage-sub">
-                      {stage3Connected
-                        ? "Management API verified"
-                        : "Waiting for tunnel and API check"}
+                      {lastCheckedAt ? `Updated ${formatRelativeTime(lastCheckedAt)}` : "Checking automatically"} · every 5s
                     </span>
                   </div>
                 </div>
 
-                {/* Explicit 5-state remote connection strip */}
-                <div className="xl-conn-strip" aria-label="Detailed remote connection states">
-                  <div className="xl-conn-step">
-                    <span>1. Gateway</span>
-                    <strong className={`xl-status--${statusTone(gatewayReadiness.status)}`}>
-                      {plainStatusLabel(gatewayReadiness.status)}
-                    </strong>
-                  </div>
-                  <div className="xl-conn-step">
-                    <span>2. Router enrolled</span>
-                    <strong className={`xl-status--${statusTone(enrollment?.status ?? activeRouter.registrationStatus)}`}>
-                      {plainStatusLabel(enrollment?.status ?? activeRouter.registrationStatus)}
-                    </strong>
-                  </div>
-                  <div className="xl-conn-step">
-                    <span>3. Peer provisioned</span>
-                    <strong className={`xl-status--${statusTone(gatewayReg?.provisioningStatus ?? "not_requested")}`}>
-                      {plainStatusLabel(gatewayReg?.provisioningStatus ?? "not_requested")}
-                    </strong>
-                  </div>
-                  <div className="xl-conn-step">
-                    <span>4. Tunnel connected</span>
-                    <strong className={`xl-status--${statusTone(gatewayReg?.status ?? "unknown")}`}>
-                      {gatewayReg?.status === "connected" ? "Connected" : plainStatusLabel(gatewayReg?.status ?? "unknown")}
-                    </strong>
-                  </div>
-                  <div className="xl-conn-step">
-                    <span>5. Management API</span>
-                    <strong className={`xl-status--${stage3Connected ? "ok" : activeNet?.status === "offline" ? "bad" : "warn"}`}>
-                      {stage3Connected ? "Verified" : activeNet?.status === "offline" ? "Offline" : "Not verified"}
-                    </strong>
-                  </div>
-                </div>
-
-                {/* Mode selector + Generate button */}
-                <div className="xl-choice-grid">
-                  <label className={`xl-choice${onboardingMode === "fresh-xlink" ? " xl-choice--selected" : ""}`}>
-                    <input
-                      type="radio"
-                      name="step2Mode"
-                      checked={onboardingMode === "fresh-xlink"}
-                      onChange={() => setOnboardingMode("fresh-xlink")}
-                    />
-                    <div>
-                      <strong>Blank router setup (fresh-xlink)</strong>
-                      <span>Sets up secure tunnel, restricted API user, HTTPS port 8443, and firewall rule.</span>
+                {/* Connected success banner (ONLY when backend verifies this individual router) */}
+                {connectionStage === "connected" ? (
+                  <div className="xl-panel" style={{ borderColor: "#bbf7d0", background: "#f0fdf4" }}>
+                    <div className="xl-panel-head" style={{ borderBottomColor: "#bbf7d0" }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                        <CheckCircle2 size={22} color="#15803d" aria-hidden="true" />
+                        <div>
+                          <h3 style={{ margin: 0, fontSize: 17, color: "#14532d" }}>Your router is connected and ready!</h3>
+                          <p style={{ margin: "2px 0 0", color: "#166534", fontSize: 13 }}>
+                            {backendSummary?.message ?? "Customers can now buy packages and get online through this router."}
+                          </p>
+                        </div>
+                      </div>
+                      <Link className="xl-btn xl-btn--primary" to={`/admin/routers/${activeRouter.id}/hotspot`}>
+                        Manage router
+                      </Link>
                     </div>
-                  </label>
-                  <label className={`xl-choice${onboardingMode === "preserve-existing" ? " xl-choice--selected" : ""}`}>
-                    <input
-                      type="radio"
-                      name="step2Mode"
-                      checked={onboardingMode === "preserve-existing"}
-                      onChange={() => setOnboardingMode("preserve-existing")}
-                    />
-                    <div>
-                      <strong>Keep existing setup (preserve-existing)</strong>
-                      <span>Adds only the XLINK WireGuard tunnel without changing firewall or user settings.</span>
-                    </div>
-                  </label>
-                </div>
-
-                {canManage && (
-                  <div className="xl-form-actions">
-                    <button
-                      type="button"
-                      className="xl-btn xl-btn--primary"
-                      disabled={generating || gatewayReadiness.status !== "available" || activeRouter.vendor !== "mikrotik"}
-                      onClick={() => void handleGenerateCommand(Boolean(installScript) || enrollment?.status === "pending" || enrollment?.status === "registered")}
-                    >
-                      {generating
-                        ? "Creating command…"
-                        : installScript || enrollment?.status === "pending" || enrollment?.status === "registered"
-                          ? "Regenerate command"
-                          : "Generate installation command"}
-                    </button>
-                    {enrollment?.status === "pending" && (
-                      <button type="button" className="xl-btn" disabled={gatewayBusy} onClick={() => void handleRevokeEnrollment()}>
-                        Cancel pending command
-                      </button>
-                    )}
-                    <button type="button" className="xl-btn xl-btn--ghost" onClick={() => setWizardStep(1)}>
-                      Back to Step 1
-                    </button>
-                  </div>
-                )}
-
-                {installScript && (
-                  <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-                    <div className="xl-field">
-                      <label htmlFor="xl-install-cmd">Installation command (paste into WinBox Terminal)</label>
-                      <textarea
-                        id="xl-install-cmd"
-                        className="xl-code-box"
-                        readOnly
-                        spellCheck={false}
-                        value={installScript.script}
-                      />
-                    </div>
-                    <div className="xl-form-actions">
-                      <button type="button" className="xl-btn xl-btn--primary" onClick={() => void handleCopy()}>
-                        {copied ? <Check size={15} aria-hidden="true" /> : <Copy size={15} aria-hidden="true" />}
-                        {copied ? "Copied" : "Copy command"}
-                      </button>
-                      <span className="xl-help">Expires {formatDateTime(installScript.expiresAt)}</span>
-                    </div>
-                    <ol className="xl-steps-ol">
-                      <li>Open <strong>WinBox</strong> and connect to your router over a local network cable.</li>
-                      <li>Confirm the router has internet access and the system clock is correct.</li>
-                      <li>Open <strong>New Terminal</strong>, paste the command above, and press <strong>Enter</strong>.</li>
-                      <li>Wait here — XLINK checks connection progress automatically every 5 seconds.</li>
-                    </ol>
-                    <p className="xl-help">
-                      What this does: creates a private tunnel key on the router, registers its public key with XLINK over verified HTTPS, and never exposes your router management port to the public internet.
-                    </p>
-                  </div>
-                )}
-
-                {/* One-time API credentials + TLS follow-up */}
-                {onboardingStatus?.apiCredentialHandoff?.available && !claimedCreds && canManage && (
-                  <div className="xl-notice xl-notice--info">
-                    <div className="xl-notice-body">
-                      <span>One-time router API credentials are ready to save to the VPS proxy credential store.</span>
-                    </div>
-                    <button type="button" className="xl-btn xl-btn--sm" disabled={claimingCreds} onClick={() => void handleClaimCredentials()}>
-                      {claimingCreds ? "Retrieving…" : "Reveal once"}
-                    </button>
-                  </div>
-                )}
-
-                {claimedCreds && (
-                  <div className="xl-panel" style={{ background: "var(--xl-rail)" }}>
-                    <div className="xl-panel-head">
+                    <dl className="xl-kv-grid" style={{ paddingTop: 14 }}>
                       <div>
-                        <h3>One-time API credentials</h3>
-                        <p>Save into {claimedCreds.credentialsFilePath} (mode {claimedCreds.requiredMode}) on the VPS. Shown only once.</p>
+                        <dt>Router name</dt>
+                        <dd>{activeRouter.displayName}</dd>
                       </div>
-                      <button type="button" className="xl-btn xl-btn--sm" onClick={() => setClaimedCreds(null)}>
-                        Clear from screen
-                      </button>
-                    </div>
-                    <textarea
-                      className="xl-code-box"
-                      readOnly
-                      spellCheck={false}
-                      value={JSON.stringify({
-                        routers: {
-                          [claimedCreds.routerId]: {
-                            username: claimedCreds.username,
-                            password: claimedCreds.password,
-                            port: claimedCreds.port,
-                          },
-                        },
-                      }, null, 2)}
-                    />
+                      <div>
+                        <dt>Location</dt>
+                        <dd>{activeRouter.location || "—"}</dd>
+                      </div>
+                      <div>
+                        <dt>Connection status</dt>
+                        <dd><span className="xl-status xl-status--ok">Connected</span></dd>
+                      </div>
+                      <div>
+                        <dt>Connected since</dt>
+                        <dd>{connectedSinceLabel ? formatDateTime(connectedSinceLabel) : "Just now"}</dd>
+                      </div>
+                    </dl>
                   </div>
-                )}
-
-                {onboardingStatus?.stages?.routerBootstrap?.tlsActivation && (
-                  <details className="xl-details">
-                    <summary>TLS certificate activation steps ({onboardingStatus.stages.routerBootstrap.tlsActivation.sanExtension})</summary>
-                    <div className="xl-details-body">
-                      <p className="xl-help">Run these commands on RouterOS after importing your internal CA leaf certificate:</p>
-                      <textarea
-                        className="xl-code-box"
-                        readOnly
-                        spellCheck={false}
-                        value={onboardingStatus.stages.routerBootstrap.tlsActivation.routerOsCommands.join("\n")}
-                      />
-                    </div>
-                  </details>
-                )}
-
-                {/* Peer controls (only when registration exists) */}
-                {gatewayReg && canManage && (
-                  <details className="xl-details">
-                    <summary>Advanced gateway controls</summary>
-                    <div className="xl-details-body">
-                      <dl className="xl-kv-grid">
-                        <div><dt>Tunnel address</dt><dd className="xl-mono">{gatewayReg.tunnelAddress}</dd></div>
-                        <div><dt>Last handshake</dt><dd>{gatewayReg.lastHandshakeAt ? formatDateTime(gatewayReg.lastHandshakeAt) : "None yet"}</dd></div>
-                        <div><dt>Gateway ID</dt><dd className="xl-mono">{gatewayReg.gatewayId}</dd></div>
-                        <div><dt>Provisioning</dt><dd>{plainStatusLabel(gatewayReg.provisioningStatus)}</dd></div>
-                      </dl>
-                      <div className="xl-form-actions">
-                        {gatewayReg.active && !["queued", "provisioning", "provisioned", "revocation_pending"].includes(gatewayReg.provisioningStatus) && (
-                          <button type="button" className="xl-btn xl-btn--sm" disabled={gatewayBusy} onClick={() => void handleProvisionPeer()}>
-                            Retry peer setup
-                          </button>
+                ) : (
+                  <>
+                    {/* Plain-English automatic status banner */}
+                    <div
+                      className={`xl-notice ${
+                        connectionStage === "needs_attention" ? "xl-notice--warn" : "xl-notice--info"
+                      }`}
+                      role="status"
+                    >
+                      <div className="xl-notice-body">
+                        {connectionStage === "needs_attention" ? (
+                          <AlertTriangle size={18} aria-hidden="true" style={{ flexShrink: 0, marginTop: 2 }} />
+                        ) : (
+                          <ShieldCheck size={18} aria-hidden="true" style={{ flexShrink: 0, marginTop: 2 }} />
                         )}
-                        {(gatewayReg.active || gatewayReg.provisioningStatus === "revocation_failed") && gatewayReg.provisioningStatus !== "revocation_pending" && (
-                          <button type="button" className="xl-btn xl-btn--sm xl-btn--danger" disabled={gatewayBusy} onClick={() => void handleRevokePeer()}>
-                            Revoke registration
+                        <div>
+                          <strong>
+                            {connectionStage === "needs_attention"
+                              ? backendSummary?.headline ?? "Connection needs attention"
+                              : `Connecting your router… ${backendSummary?.headline ? `(${backendSummary.headline})` : ""}`}
+                          </strong>
+                          <span style={{ display: "block", fontSize: 13, marginTop: 2 }}>
+                            {backendSummary?.message ??
+                              "Paste the command into MikroTik WinBox → New Terminal and press Enter. XLINK finishes the rest automatically."}
+                          </span>
+                        </div>
+                      </div>
+                      {canManage && connectionStage === "needs_attention" && backendSummary?.canRetry !== false && (
+                        <button
+                          type="button"
+                          className="xl-btn xl-btn--sm xl-btn--primary"
+                          disabled={generating || gatewayReadiness.status !== "available"}
+                          onClick={() => void handleGenerateCommand(true)}
+                        >
+                          <RefreshCw size={14} aria-hidden="true" />
+                          {generating ? "Retrying…" : "Retry"}
+                        </button>
+                      )}
+                    </div>
+
+                    {/* 4-step plain-English progress indicator */}
+                    <div className="xl-stage-list" aria-label="Router connection progress" style={{ gridTemplateColumns: "repeat(4, minmax(0, 1fr))" }}>
+                      {[
+                        { num: 1, title: "Setting up router" },
+                        { num: 2, title: "Connecting securely" },
+                        { num: 3, title: "Finishing setup" },
+                        { num: 4, title: "Router connected" },
+                      ].map((item) => {
+                        const done = stepIndex > item.num;
+                        const active = stepIndex === item.num && connectionStage !== "needs_attention";
+                        return (
+                          <div
+                            key={item.num}
+                            className={`xl-stage${done ? " xl-stage--ok" : active ? " xl-stage--active" : ""}`}
+                          >
+                            <span className="xl-stage-title">
+                              {done && <CheckCircle2 size={15} color="#15803d" aria-hidden="true" />}
+                              {item.title}
+                            </span>
+                            <span className="xl-stage-sub">
+                              {done ? "Complete" : active ? "In progress…" : "Waiting"}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {/* One-command box */}
+                    {installScript ? (
+                      <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                        <div className="xl-field">
+                          <label htmlFor="xl-install-cmd">Setup command — paste this into MikroTik WinBox → New Terminal</label>
+                          <textarea
+                            id="xl-install-cmd"
+                            className="xl-code-box"
+                            readOnly
+                            spellCheck={false}
+                            value={installScript.script}
+                          />
+                        </div>
+                        <div className="xl-form-actions">
+                          <button type="button" className="xl-btn xl-btn--primary" onClick={() => void handleCopy()}>
+                            {copied ? <Check size={15} aria-hidden="true" /> : <Copy size={15} aria-hidden="true" />}
+                            {copied ? "Command copied" : "Copy command"}
+                          </button>
+                          <span className="xl-help">
+                            Safe to retry until {formatDateTime(installScript.expiresAt)}. No passwords shown.
+                          </span>
+                        </div>
+                        <ol className="xl-steps-ol">
+                          <li>Open <strong>MikroTik WinBox</strong> and connect to your router.</li>
+                          <li>Click <strong>New Terminal</strong>, paste the command above, and press <strong>Enter</strong>.</li>
+                          <li>Leave this screen open — XLINK detects your router automatically and shows when it is ready.</li>
+                        </ol>
+                      </div>
+                    ) : canManage && activeRouter.vendor === "mikrotik" ? (
+                      <div className="xl-form-actions">
+                        <button
+                          type="button"
+                          className="xl-btn xl-btn--primary"
+                          disabled={generating || gatewayReadiness.status !== "available"}
+                          onClick={() => void handleGenerateCommand(Boolean(enrollment?.status === "pending" || enrollment?.status === "registered"))}
+                        >
+                          {generating ? "Creating command…" : "Get setup command"}
+                        </button>
+                        <button type="button" className="xl-btn xl-btn--ghost" onClick={() => setWizardStep(1)}>
+                          Back to router details
+                        </button>
+                      </div>
+                    ) : null}
+                  </>
+                )}
+
+                {/* Advanced diagnostics (authorized admins only, collapsed by default) */}
+                {canManage && (
+                  <details className="xl-details">
+                    <summary>Advanced diagnostics (admins only)</summary>
+                    <div className="xl-details-body" style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+                      <div className="xl-conn-strip" aria-label="Technical connection checks">
+                        <div className="xl-conn-step">
+                          <span>Gateway</span>
+                          <strong className={`xl-status--${statusTone(gatewayReadiness.status)}`}>
+                            {plainStatusLabel(gatewayReadiness.status)}
+                          </strong>
+                        </div>
+                        <div className="xl-conn-step">
+                          <span>Tunnel setup</span>
+                          <strong className={`xl-status--${statusTone(gatewayReg?.provisioningStatus ?? "not_requested")}`}>
+                            {plainStatusLabel(gatewayReg?.provisioningStatus ?? "not_requested")}
+                          </strong>
+                        </div>
+                        <div className="xl-conn-step">
+                          <span>Tunnel link</span>
+                          <strong className={`xl-status--${statusTone(gatewayReg?.status ?? "unknown")}`}>
+                            {gatewayReg?.status === "connected" ? "Connected" : plainStatusLabel(gatewayReg?.status ?? "unknown")}
+                          </strong>
+                        </div>
+                        <div className="xl-conn-step">
+                          <span>Router control</span>
+                          <strong className={`xl-status--${isVerifiedConnected ? "ok" : activeNet?.status === "offline" ? "bad" : "warn"}`}>
+                            {isVerifiedConnected ? "Connected" : activeNet?.status === "offline" ? "Offline" : "Not connected"}
+                          </strong>
+                        </div>
+                      </div>
+
+                      <div className="xl-choice-grid">
+                        <label className={`xl-choice${onboardingMode === "fresh-xlink" ? " xl-choice--selected" : ""}`}>
+                          <input
+                            type="radio"
+                            name="step2Mode"
+                            checked={onboardingMode === "fresh-xlink"}
+                            onChange={() => setOnboardingMode("fresh-xlink")}
+                          />
+                          <div>
+                            <strong>Blank router setup (fresh-xlink)</strong>
+                            <span>Configures hotspot, secure tunnel, and restricted API access.</span>
+                          </div>
+                        </label>
+                        <label className={`xl-choice${onboardingMode === "preserve-existing" ? " xl-choice--selected" : ""}`}>
+                          <input
+                            type="radio"
+                            name="step2Mode"
+                            checked={onboardingMode === "preserve-existing"}
+                            onChange={() => setOnboardingMode("preserve-existing")}
+                          />
+                          <div>
+                            <strong>Already working router (preserve-existing)</strong>
+                            <span>Keeps existing network rules and adds only the secure tunnel.</span>
+                          </div>
+                        </label>
+                      </div>
+
+                      <div className="xl-form-actions">
+                        <button
+                          type="button"
+                          className="xl-btn xl-btn--sm"
+                          disabled={generating || gatewayReadiness.status !== "available" || activeRouter.vendor !== "mikrotik"}
+                          onClick={() => void handleGenerateCommand(true)}
+                        >
+                          {generating ? "Creating…" : "Regenerate command"}
+                        </button>
+                        <button
+                          type="button"
+                          className="xl-btn xl-btn--sm"
+                          disabled={checking}
+                          onClick={() => void checkRouterNow(activeRouter.id)}
+                        >
+                          <RefreshCw size={13} aria-hidden="true" />
+                          {checking ? "Checking…" : "Check connection"}
+                        </button>
+                        {enrollment?.status === "pending" && (
+                          <button type="button" className="xl-btn xl-btn--sm" disabled={gatewayBusy} onClick={() => void handleRevokeEnrollment()}>
+                            Cancel pending command
                           </button>
                         )}
                       </div>
+
+                      {onboardingStatus?.apiCredentialHandoff?.available && !claimedCreds && (
+                        <div className="xl-notice xl-notice--info">
+                          <div className="xl-notice-body">
+                            <span>One-time router API credentials are available for server-side setup.</span>
+                          </div>
+                          <button type="button" className="xl-btn xl-btn--sm" disabled={claimingCreds} onClick={() => void handleClaimCredentials()}>
+                            {claimingCreds ? "Retrieving…" : "Reveal once"}
+                          </button>
+                        </div>
+                      )}
+
+                      {claimedCreds && (
+                        <div className="xl-panel" style={{ background: "var(--xl-rail)" }}>
+                          <div className="xl-panel-head">
+                            <div>
+                              <h3>One-time API credentials</h3>
+                              <p>Store in {claimedCreds.credentialsFilePath} (mode {claimedCreds.requiredMode}) on the gateway server. Shown once.</p>
+                            </div>
+                            <button type="button" className="xl-btn xl-btn--sm" onClick={() => setClaimedCreds(null)}>
+                              Clear
+                            </button>
+                          </div>
+                          <textarea
+                            className="xl-code-box"
+                            readOnly
+                            spellCheck={false}
+                            value={JSON.stringify({
+                              routers: {
+                                [claimedCreds.routerId]: {
+                                  username: claimedCreds.username,
+                                  password: claimedCreds.password,
+                                  port: claimedCreds.port,
+                                },
+                              },
+                            }, null, 2)}
+                          />
+                        </div>
+                      )}
+
+                      {onboardingStatus?.stages?.routerBootstrap?.tlsActivation && (
+                        <div className="xl-field">
+                          <span className="xl-field-label">TLS certificate activation ({onboardingStatus.stages.routerBootstrap.tlsActivation.sanExtension})</span>
+                          <textarea
+                            className="xl-code-box"
+                            readOnly
+                            spellCheck={false}
+                            value={onboardingStatus.stages.routerBootstrap.tlsActivation.routerOsCommands.join("\n")}
+                          />
+                        </div>
+                      )}
+
+                      {gatewayReg && (
+                        <>
+                          <dl className="xl-kv-grid">
+                            <div><dt>Tunnel address</dt><dd className="xl-mono">{gatewayReg.tunnelAddress}</dd></div>
+                            <div><dt>Last handshake</dt><dd>{gatewayReg.lastHandshakeAt ? formatDateTime(gatewayReg.lastHandshakeAt) : "None yet"}</dd></div>
+                            <div><dt>Gateway ID</dt><dd className="xl-mono">{gatewayReg.gatewayId}</dd></div>
+                            <div><dt>Status</dt><dd>{plainStatusLabel(gatewayReg.provisioningStatus)}</dd></div>
+                          </dl>
+                          <div className="xl-form-actions">
+                            {gatewayReg.active && !["queued", "provisioning", "provisioned", "revocation_pending"].includes(gatewayReg.provisioningStatus) && (
+                              <button type="button" className="xl-btn xl-btn--sm" disabled={gatewayBusy} onClick={() => void handleProvisionPeer()}>
+                                Retry secure setup
+                              </button>
+                            )}
+                            {(gatewayReg.active || gatewayReg.provisioningStatus === "revocation_failed") && gatewayReg.provisioningStatus !== "revocation_pending" && (
+                              <button type="button" className="xl-btn xl-btn--sm xl-btn--danger" disabled={gatewayBusy} onClick={() => void handleRevokePeer()}>
+                                Disconnect router
+                              </button>
+                            )}
+                          </div>
+                        </>
+                      )}
+
+                      {onboardingStatus?.missingPrerequisites && onboardingStatus.missingPrerequisites.length > 0 && (
+                        <div className="xl-field">
+                          <span className="xl-field-label">Pending background checks</span>
+                          <ul style={{ margin: 0, paddingLeft: 18, fontSize: 13, color: "var(--xl-muted)" }}>
+                            {onboardingStatus.missingPrerequisites.map((item) => (
+                              <li key={item}>{item}</li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+
+                      <Link to="/admin/gateway-operations" className="xl-panel-link" style={{ alignSelf: "flex-start" }}>
+                        Open advanced connection queue
+                      </Link>
                     </div>
                   </details>
                 )}
@@ -1101,6 +1245,9 @@ export function RoutersPage({ admin }: { admin: AdminIdentity }) {
                 <div className="xl-form-actions" style={{ borderTop: "1px solid var(--xl-line)", paddingTop: 14 }}>
                   <button type="button" className="xl-btn" onClick={() => setWizardOpen(false)}>
                     Done — view My routers
+                  </button>
+                  <button type="button" className="xl-btn xl-btn--ghost" onClick={() => setWizardStep(1)}>
+                    Edit router details
                   </button>
                 </div>
               </div>
@@ -1114,7 +1261,7 @@ export function RoutersPage({ admin }: { admin: AdminIdentity }) {
         <div className="xl-panel-head">
           <div>
             <h2>My routers</h2>
-            <p>{routers.length} saved {routers.length === 1 ? "profile" : "profiles"}</p>
+            <p>{routers.length} saved {routers.length === 1 ? "router" : "routers"}</p>
           </div>
         </div>
         {loading ? (
@@ -1125,7 +1272,7 @@ export function RoutersPage({ admin }: { admin: AdminIdentity }) {
           <div className="xl-empty">
             <RouterIcon size={24} aria-hidden="true" />
             <strong>No routers added yet</strong>
-            <p>Start the two-step wizard to plan and connect your first MikroTik router.</p>
+            <p>Click Add router, pick your location and services, and paste one command in WinBox.</p>
             {canManage && (
               <button type="button" className="xl-btn xl-btn--primary xl-btn--sm" onClick={openNewWizard}>
                 Add first router
@@ -1138,57 +1285,53 @@ export function RoutersPage({ admin }: { admin: AdminIdentity }) {
               <thead>
                 <tr>
                   <th>Router</th>
-                  <th>Enrolled</th>
-                  <th>Tunnel</th>
-                  <th>Management API</th>
+                  <th>Location</th>
+                  <th>Status</th>
+                  <th>Connected since</th>
                   <th>Actions</th>
                 </tr>
               </thead>
               <tbody>
                 {routers.map((router) => {
                   const reg = gatewayRegistrations[router.id];
-                  const net = networkMap[router.id];
-                  const apiVerified = net?.manageable === true && net?.status === "online";
+                  const rowStatus = routerRowStatus(router);
+                  const isConnected = rowStatus.label === "Connected";
                   return (
                     <tr key={router.id}>
                       <td>
                         <strong>{router.displayName}</strong>
-                        <span className="xl-cell-sub">
-                          {router.location || "No location"} · {router.deviceModel || "Model not set"}
-                          {!router.enabled ? " · Disabled" : ""}
+                        <span className="xl-cell-sub">{router.deviceModel || "MikroTik router"}</span>
+                      </td>
+                      <td>{router.location || "—"}</td>
+                      <td>
+                        <span className={`xl-status xl-status--${rowStatus.tone}`}>
+                          {rowStatus.label}
                         </span>
                       </td>
                       <td>
-                        <span className={`xl-status xl-status--${statusTone(router.registrationStatus)}`}>
-                          {plainStatusLabel(router.registrationStatus)}
-                        </span>
-                      </td>
-                      <td>
-                        <span className={`xl-status xl-status--${statusTone(reg?.status ?? "unknown")}`}>
-                          {reg?.status === "connected" ? "Connected" : reg?.tunnelAddress ? plainStatusLabel(reg.status) : "Not set up"}
-                        </span>
-                        {reg?.tunnelAddress && <span className="xl-cell-sub xl-mono">{reg.tunnelAddress}</span>}
-                      </td>
-                      <td>
-                        <span className={`xl-status xl-status--${apiVerified ? "ok" : net?.status === "offline" ? "bad" : "warn"}`}>
-                          {apiVerified ? "Verified" : net?.status === "offline" ? "Offline" : "Not verified"}
-                        </span>
+                        {isConnected && (reg?.connectedAt || router.routerAuthenticatedAt)
+                          ? formatDateTime(reg?.connectedAt ?? router.routerAuthenticatedAt)
+                          : "—"}
                       </td>
                       <td>
                         <div className="xl-row-actions">
                           {canManage && router.enabled && (
-                            <button type="button" className="xl-btn xl-btn--sm xl-btn--primary" onClick={() => openEditWizard(router, true)}>
-                              Connect
+                            <button
+                              type="button"
+                              className={`xl-btn xl-btn--sm${isConnected ? "" : " xl-btn--primary"}`}
+                              onClick={() => openEditWizard(router, true)}
+                            >
+                              {isConnected ? "Status" : "Connect"}
                             </button>
                           )}
+                          <Link to={`/admin/routers/${router.id}/hotspot`} className="xl-btn xl-btn--sm">
+                            Manage <ChevronRight size={13} />
+                          </Link>
                           {canManage && (
-                            <button type="button" className="xl-btn xl-btn--sm" onClick={() => openEditWizard(router, false)}>
+                            <button type="button" className="xl-btn xl-btn--sm xl-btn--ghost" onClick={() => openEditWizard(router, false)}>
                               Edit
                             </button>
                           )}
-                          <Link to={`/admin/routers/${router.id}/hotspot`} className="xl-btn xl-btn--sm xl-btn--ghost">
-                            Details <ChevronRight size={13} />
-                          </Link>
                           {canManage && router.enabled && (
                             <button type="button" className="xl-btn xl-btn--sm xl-btn--danger" onClick={() => void handleDisableRouter(router)} aria-label={`Disable ${router.displayName}`}>
                               <Trash2 size={13} />

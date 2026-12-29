@@ -1168,12 +1168,108 @@ export function createRouterEnrollmentService({
       else if (gatewayReadiness.status !== "available") overallState = "awaiting_gateway_agent";
       else if (enrollState === "pending") overallState = "awaiting_router_install";
 
+      const isConnectedAndVerified = Boolean(
+        proxyAuthenticated && tunnelConnected && routerRecord.enabled,
+      );
+      const authError =
+        proxyHealth?.routerOsStatus === "certificate_error" ||
+        proxyHealth?.routerOsStatus === "authentication_failed" ||
+        gatewayRegistration?.provisioningStatus === "failed";
+      let connectionSummary;
+      if (!routerRecord.enabled) {
+        connectionSummary = {
+          stage: "needs_attention",
+          headline: "Router is turned off",
+          message: "Enable this router profile before connecting it to XLINK.",
+          connected: false,
+          connectedSince: null,
+          canRetry: false,
+        };
+      } else if (gatewayRegistration?.status === "revoked") {
+        connectionSummary = {
+          stage: "needs_attention",
+          headline: "Connection needs attention",
+          message: "This router was previously disconnected. Add a new router profile to reconnect it.",
+          connected: false,
+          connectedSince: null,
+          canRetry: false,
+        };
+      } else if (isConnectedAndVerified) {
+        connectionSummary = {
+          stage: "connected",
+          headline: "Your router is connected and ready!",
+          message: "Customers can now buy packages, redeem vouchers, and access Wi-Fi through this router.",
+          connected: true,
+          connectedSince:
+            gatewayRegistration?.connectedAt ??
+            routerRecord.routerAuthenticatedAt ??
+            proxyHealth?.reportedAt ??
+            null,
+          canRetry: false,
+        };
+      } else if (authError) {
+        connectionSummary = {
+          stage: "needs_attention",
+          headline: "Connection needs attention",
+          message: "We could not finish securing this router automatically. Check that it has internet and try again.",
+          connected: false,
+          connectedSince: null,
+          canRetry: true,
+        };
+      } else if (tunnelConnected) {
+        connectionSummary = {
+          stage: "finishing_setup",
+          headline: "Finishing setup",
+          message: "Your router reached XLINK securely. We are confirming your hotspot controls automatically.",
+          connected: false,
+          connectedSince: null,
+          canRetry: true,
+        };
+      } else if (enrollState === "registered") {
+        connectionSummary = {
+          stage: "connecting_securely",
+          headline: "Connecting securely",
+          message: "Your router received its setup command. Waiting for its secure connection to come online.",
+          connected: false,
+          connectedSince: null,
+          canRetry: true,
+        };
+      } else if (gatewayReadiness.status !== "available") {
+        connectionSummary = {
+          stage: "needs_attention",
+          headline: "Connection service is temporarily unavailable",
+          message: "Please wait a moment and try again. Your router profile is saved safely.",
+          connected: false,
+          connectedSince: null,
+          canRetry: true,
+        };
+      } else if (enrollState === "pending") {
+        connectionSummary = {
+          stage: "setting_up",
+          headline: "Setting up router",
+          message: "Paste the command into WinBox Terminal and press Enter. XLINK will connect automatically.",
+          connected: false,
+          connectedSince: null,
+          canRetry: true,
+        };
+      } else {
+        connectionSummary = {
+          stage: "ready",
+          headline: "Ready to connect",
+          message: "Copy your setup command and paste it into WinBox Terminal to connect this router.",
+          connected: false,
+          connectedSince: null,
+          canRetry: true,
+        };
+      }
+
       return {
         routerId: normalizedRouterId,
         onboardingMode: routerRecord.onboardingMode ?? "preserve-existing",
         overallState,
-        manageable: Boolean(proxyAuthenticated && tunnelConnected && routerRecord.enabled),
+        manageable: isConnectedAndVerified,
         hardwareVerified: Boolean(proxyAuthenticated && tunnelConnected),
+        connectionSummary,
         apiCredentialHandoff: {
           available: handoffAvailable,
           expiresAt: handoffAvailable ? new Date(handoff.expiresAt).toISOString() : null,

@@ -195,7 +195,7 @@ export function PaymentsPage() {
       const result = await retryAdminActivation(id);
       setNotice(
         `Activation retry finished (${plainStatusLabel(result.activationStatus)}).` +
-          (result.reconciled ? " Router state was reconciled." : ""),
+          (result.reconciled ? " Connection was checked automatically." : ""),
       );
       await load();
     } catch (cause) {
@@ -217,12 +217,12 @@ export function PaymentsPage() {
       const result = await reconcileAdminRouterOperation(commandId, { routerId });
       setNotice(
         result.ok
-          ? `Payment activation reconciled (${plainStatusLabel(result.status)}).`
-          : `Reconciliation checked (${plainStatusLabel(result.status)}). ${result.error ?? ""}`.trim(),
+          ? `Payment activation checked (${plainStatusLabel(result.status)}).`
+          : `Connection checked (${plainStatusLabel(result.status)}). ${result.error ?? ""}`.trim(),
       );
       await load();
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Unable to reconcile this router operation.");
+      setError(cause instanceof Error ? cause.message : "Unable to check this payment connection right now.");
     } finally {
       setBusyId(null);
     }

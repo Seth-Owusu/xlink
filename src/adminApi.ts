@@ -496,6 +496,20 @@ export interface AdminRouterOnboardingStatus {
     available: boolean;
     expiresAt: string | null;
   };
+  connectionSummary?: {
+    stage:
+      | "ready"
+      | "setting_up"
+      | "connecting_securely"
+      | "finishing_setup"
+      | "connected"
+      | "needs_attention";
+    headline: string;
+    message: string;
+    connected: boolean;
+    connectedSince: string | null;
+    canRetry: boolean;
+  };
   missingPrerequisites: string[];
 }
 

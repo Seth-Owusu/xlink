@@ -241,7 +241,7 @@ export async function initializePaystackCheckout(input: {
   phone: string;
   recipientPhone?: string;
   buyingForSomeoneElse: boolean;
-  email: string;
+  email?: string;
   autoConnectToken?: string;
 }): Promise<{ authorizationUrl: string; reference: string }> {
   const response = await fetch(getPublicApiUrl("/api/payments/initialize"), {

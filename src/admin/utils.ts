@@ -117,23 +117,25 @@ export function plainStatusLabel(raw: unknown): string {
     offline: "Offline",
     connected: "Connected",
     disconnected: "Disconnected",
-    unknown: "Not checked",
+    unknown: "Not connected",
     unregistered: "Not connected",
-    registered: "Enrolled",
-    provisioned: "Ready",
-    queued: "Preparing",
-    provisioning: "Setting up",
-    revoked: "Revoked",
-    revocation_pending: "Removing",
-    revocation_failed: "Removal failed",
+    registered: "Connecting securely",
+    provisioned: "Connected",
+    queued: "Setting up",
+    provisioning: "Connecting securely",
+    revoked: "Disconnected",
+    revocation_pending: "Disconnecting",
+    revocation_failed: "Connection needs attention",
     not_requested: "Not started",
-    activation_uncertain: "Needs check",
-    uncertain: "Needs check",
+    not_verified: "Not connected",
+    reconciling: "Checking connection",
+    activation_uncertain: "Connection needs attention",
+    uncertain: "Connection needs attention",
     succeeded: "Done",
     available: "Online",
     unavailable: "Offline",
   };
-  return map[s] ?? (raw ? String(raw).replace(/[_-]+/g, " ") : "Unknown");
+  return map[s] ?? (raw ? String(raw).replace(/[_-]+/g, " ") : "Not connected");
 }
 
 export function downloadCsvFile(

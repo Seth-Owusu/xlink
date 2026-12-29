@@ -765,7 +765,6 @@ function PurchaseNotice({
   hotspotLoginContext: MikroTikLoginContext | null;
 }) {
   const [phone, setPhone] = useState("");
-  const [email, setEmail] = useState("");
   const [recipientPhone, setRecipientPhone] = useState("");
   const [buyingForSomeoneElse, setBuyingForSomeoneElse] = useState(false);
   const [promotionCode, setPromotionCode] = useState("");
@@ -827,7 +826,6 @@ function PurchaseNotice({
         phone,
         ...(buyingForSomeoneElse ? { recipientPhone } : {}),
         buyingForSomeoneElse,
-        email,
         ...(autoConnectToken ? { autoConnectToken } : {}),
       });
       window.location.assign(checkout.authorizationUrl);
@@ -880,13 +878,12 @@ function PurchaseNotice({
           </form>
         ) : (
           <form className="local-checkout-form" onSubmit={handlePaystackPurchase}>
-            <p className="notice-copy">Secure Paystack checkout. Payment is unavailable until hotspot access can be provisioned; no charge will be taken before then.</p>
+            <p className="notice-copy">Choose your package and pay with Mobile Money. No email address required.</p>
             <label>Mobile Money number to pay with<input type="tel" autoComplete="tel" placeholder="024 123 4567" value={phone} onChange={(event) => setPhone(event.target.value)} required /></label>
-            <label>Email address<input type="email" autoComplete="email" value={email} onChange={(event) => setEmail(event.target.value)} maxLength={254} required /></label>
             <label className="purchase-gift-toggle"><input type="checkbox" checked={buyingForSomeoneElse} onChange={(event) => setBuyingForSomeoneElse(event.target.checked)} /> I’m buying this package for someone else</label>
             {buyingForSomeoneElse && <label>Recipient’s mobile number<input type="tel" autoComplete="tel" placeholder="024 123 4567" value={recipientPhone} onChange={(event) => setRecipientPhone(event.target.value)} required /></label>}
             {error && <p className="admin-feedback admin-feedback--error" role="alert">{error}</p>}
-            <button className="purchase-button" type="submit" disabled={saving}>{saving ? "Connecting to checkout…" : "Continue to secure checkout"}</button>
+            <button className="purchase-button" type="submit" disabled={saving}>{saving ? "Connecting to checkout…" : "Pay with Mobile Money"}</button>
           </form>
         )}
       </section>
