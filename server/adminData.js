@@ -58,11 +58,24 @@ function requireManagement(request) {
   }
 }
 
+import {
+  mountAdminSmsAndNotificationRoutes,
+  validateSmsAndLanguageSettings,
+} from "./adminSmsRoutes.js";
+import {
+  DEFAULT_NOTIFICATION_PREFERENCES,
+  DEFAULT_SMS_PERMISSIONS,
+  DEFAULT_SMS_RULES,
+  mergeSmsTemplates,
+  normalizeLanguage,
+} from "./smsTemplates.js";
+
 const allowedSettingsFields = new Set([
   "businessName", "businessContact", "supportPhone", "supportHours", "wifiSsid",
   "currency", "timezone", "logoUrl", "portalName", "heroTitle", "portalMessage",
   "images", "packageDisplayEnabled", "layout", "advertScrollDurationSeconds", "advertisements", "paymentSettings",
   "customerCompensationRatePercent",
+  "defaultLanguage", "supportedLanguages", "smsTemplates", "smsPermissions", "smsRules", "notificationPreferences",
 ]);
 
 const portalSectionOrders = new Set([
@@ -483,12 +496,32 @@ export function createAdminDataRouter({
   },
   credentialEncryptionKey = process.env.ACCESS_CREDENTIAL_ENCRYPTION_KEY,
   liveMonitorService = createLiveNetworkMonitorService({ accessProvisioning }),
+  smsService = null,
+  notificationService = null,
   devStorage = null,
 } = {}) {
   const router = express.Router();
   router.use(requireAdmin(userRepository));
 
   const isDbReady = () => isDatabaseReady();
+
+  async function loadSettingsDoc() {
+    if (!isDbReady() && devStorage?.devData) {
+      return devStorage.devData.getSettings().settings;
+    }
+    const settings = await SiteSettings.findOne({ key: "default" }).lean();
+    return settings || {};
+  }
+
+  mountAdminSmsAndNotificationRoutes({
+    router,
+    isDbReady,
+    devStorage,
+    smsService,
+    notificationService,
+    getSettings: loadSettingsDoc,
+    auditRepository,
+  });
 
   router.get("/gateway-operations", async (request, response, next) => {
     try {
@@ -731,6 +764,8 @@ export function createAdminDataRouter({
         customers: customers.map((customer) => ({
           id: String(customer._id),
           phoneNumber: customer.phoneNumber,
+          name: customer.name || "",
+          preferredLanguage: normalizeLanguage(customer.preferredLanguage),
           status: customer.status,
           createdAt: customer.createdAt,
           purchaseCount: purchaseMap.get(String(customer._id))?.purchaseCount ?? 0,
@@ -762,6 +797,8 @@ export function createAdminDataRouter({
         customer: {
           id: String(customer._id),
           phoneNumber: customer.phoneNumber,
+          name: customer.name || "",
+          preferredLanguage: normalizeLanguage(customer.preferredLanguage),
           status: customer.status,
           createdAt: customer.createdAt,
         },
@@ -783,7 +820,7 @@ export function createAdminDataRouter({
         return;
       }
       if (!mongoose.isValidObjectId(request.params.id)) throw new HttpError(400, "Invalid customer identifier.");
-      if (Object.keys(request.body ?? {}).some((key) => !["status", "phoneNumber"].includes(key))) {
+      if (Object.keys(request.body ?? {}).some((key) => !["status", "phoneNumber", "name", "preferredLanguage"].includes(key))) {
         throw new HttpError(400, "Unsupported customer fields.");
       }
       const update = {};
@@ -796,6 +833,18 @@ export function createAdminDataRouter({
           throw new HttpError(400, "Enter a valid Ghanaian phone number.");
         }
         update.phoneNumber = request.body.phoneNumber;
+      }
+      if (request.body.name !== undefined) {
+        if (typeof request.body.name !== "string" || request.body.name.trim().length > 120) {
+          throw new HttpError(400, "Customer name must be 120 characters or fewer.");
+        }
+        update.name = request.body.name.trim();
+      }
+      if (request.body.preferredLanguage !== undefined) {
+        if (!["en", "fr"].includes(request.body.preferredLanguage)) {
+          throw new HttpError(400, "Preferred language must be 'en' or 'fr'.");
+        }
+        update.preferredLanguage = request.body.preferredLanguage;
       }
       const customer = await Customer.findByIdAndUpdate(
         request.params.id,
@@ -1167,6 +1216,17 @@ export function createAdminDataRouter({
         metadata: { packageId: String(plan._id), quantity },
         ipAddress: request.ip,
       });
+      if (notificationService) {
+        void notificationService.create({
+          type: "voucher_generated",
+          severity: "low",
+          title: "Vouchers generated",
+          message: `${quantity} voucher(s) generated for ${plan.name}.`,
+          link: "/admin/vouchers",
+          metadata: { packageId: String(plan._id), quantity },
+          recipientRoles: ["owner", "administrator"],
+        });
+      }
       response.status(201).json({ vouchers });
     } catch (error) {
       next(error);
@@ -1440,12 +1500,27 @@ export function createAdminDataRouter({
         response.json(devStorage.devData.getSettings());
         return;
       }
-      const settings = await SiteSettings.findOneAndUpdate(
+      const settingsDoc = await SiteSettings.findOneAndUpdate(
         { key: "default" },
         { $setOnInsert: { key: "default" } },
         { returnDocument: "after", upsert: true, setDefaultsOnInsert: true },
       ).lean();
-      response.json({ settings });
+      response.json({
+        settings: {
+          ...settingsDoc,
+          defaultLanguage: normalizeLanguage(settingsDoc?.defaultLanguage),
+          supportedLanguages: Array.isArray(settingsDoc?.supportedLanguages) && settingsDoc.supportedLanguages.length > 0
+            ? settingsDoc.supportedLanguages
+            : ["en", "fr"],
+          smsTemplates: mergeSmsTemplates(settingsDoc?.smsTemplates),
+          smsPermissions: { ...DEFAULT_SMS_PERMISSIONS, ...(settingsDoc?.smsPermissions || {}) },
+          smsRules: { ...DEFAULT_SMS_RULES, ...(settingsDoc?.smsRules || {}) },
+          notificationPreferences: {
+            ...DEFAULT_NOTIFICATION_PREFERENCES,
+            ...(settingsDoc?.notificationPreferences || {}),
+          },
+        },
+      });
     } catch (error) {
       next(error);
     }
@@ -1464,6 +1539,7 @@ export function createAdminDataRouter({
         throw new HttpError(400, "Provide supported settings fields.");
       }
       validatePortalSettings(request.body);
+      validateSmsAndLanguageSettings(request.body);
       if (
         request.body?.customerCompensationRatePercent !== undefined &&
         (typeof request.body.customerCompensationRatePercent !== "number" ||
@@ -1507,21 +1583,76 @@ export function createAdminDataRouter({
     }
   });
 
-  router.get("/notifications", async (_request, response, next) => {
+  router.get("/notifications", async (request, response, next) => {
     try {
+      const filter = typeof request.query.filter === "string" ? request.query.filter : "all";
+      const category = typeof request.query.category === "string" ? request.query.category : "all";
       if (!isDbReady() && devStorage?.devData) {
-        response.json(devStorage.devData.getNotifications());
+        if (notificationService) {
+          const result = await notificationService.listForAdmin(request.admin, { filter, category });
+          response.json({
+            notifications: result.items,
+            unreadCount: result.unreadCount,
+            total: result.total,
+            archivedCount: result.archivedCount,
+          });
+          return;
+        }
+        const raw = devStorage.devData.getNotifications();
+        response.json({
+          notifications: raw.notifications,
+          unreadCount: raw.notifications.filter((n) => !n.read).length,
+          total: raw.notifications.length,
+          archivedCount: 0,
+        });
         return;
       }
+
+      // Check real low voucher stock and persist deduplicated alert if needed
+      if (notificationService) {
+        try {
+          const prefs = await notificationService.resolvePreferences();
+          const lowThreshold = Number(prefs.lowVoucherThreshold) || 10;
+          const unusedVouchers = await Voucher.countDocuments({
+            disabled: false,
+            usageCount: 0,
+            $or: [{ expiresAt: null }, { expiresAt: { $gt: new Date() } }],
+          });
+          const totalVouchers = await Voucher.countDocuments({ disabled: false });
+          if (totalVouchers > 0 && unusedVouchers <= lowThreshold) {
+            await notificationService.create({
+              type: "voucher_low",
+              severity: "medium",
+              title: "Vouchers running low",
+              message: `Only ${unusedVouchers} unused voucher(s) remain (threshold: ${lowThreshold}).`,
+              link: "/admin/vouchers",
+              metadata: { unusedVouchers, lowThreshold },
+              recipientRoles: ["owner", "administrator"],
+              dedupeKey: `voucher-low-${unusedVouchers}`,
+            });
+          }
+        } catch {
+          // Do not fail notifications list if voucher check errors.
+        }
+        const result = await notificationService.listForAdmin(request.admin, { filter, category });
+        response.json({
+          notifications: result.items,
+          unreadCount: result.unreadCount,
+          total: result.total,
+          archivedCount: result.archivedCount,
+        });
+        return;
+      }
+
       const [failedActivations, offlineRouters, failedTransactions] = await Promise.all([
         Transaction.countDocuments({ status: "success", activationStatus: "failed" }),
         Router.countDocuments({ enabled: true, connectionStatus: "offline" }),
         Transaction.countDocuments({ status: "failed", createdAt: { $gte: new Date(Date.now() - 24 * 60 * 60 * 1000) } }),
       ]);
       const notifications = [];
-      if (failedActivations) notifications.push({ id: "activation-failures", type: "activation", severity: "high", title: "Hotspot activation failures", message: `${failedActivations} successful payments have pending or failed hotspot activation.`, read: false, count: failedActivations });
-      if (offlineRouters) notifications.push({ id: "offline-routers", type: "router", severity: "high", title: "Routers offline", message: `${offlineRouters} enabled router profiles are offline.`, read: false, count: offlineRouters });
-      if (failedTransactions) notifications.push({ id: "failed-payments", type: "payment", severity: "medium", title: "Failed payments in the last 24 hours", message: `${failedTransactions} payment transactions failed.`, read: false, count: failedTransactions });
+      if (failedActivations) notifications.push({ id: "activation-failures", type: "activation", severity: "high", title: "Hotspot activation failures", message: `${failedActivations} successful payments have pending or failed hotspot activation.`, read: false, count: failedActivations, link: "/admin/payments" });
+      if (offlineRouters) notifications.push({ id: "offline-routers", type: "router", severity: "high", title: "Routers offline", message: `${offlineRouters} enabled router profiles are offline.`, read: false, count: offlineRouters, link: "/admin/routers" });
+      if (failedTransactions) notifications.push({ id: "failed-payments", type: "payment", severity: "medium", title: "Failed payments in the last 24 hours", message: `${failedTransactions} payment transactions failed.`, read: false, count: failedTransactions, link: "/admin/payments" });
       const stored = await Notification.find().sort({ createdAt: -1 }).limit(500).lean();
       notifications.push(...stored.map((item) => ({
         id: String(item._id),
@@ -1530,10 +1661,14 @@ export function createAdminDataRouter({
         title: item.title,
         message: item.message,
         read: item.read,
+        link: item.link || "",
         count: 1,
         createdAt: item.createdAt,
       })));
-      response.json({ notifications });
+      response.json({
+        notifications,
+        unreadCount: notifications.filter((n) => !n.read).length,
+      });
     } catch (error) {
       next(error);
     }
@@ -1542,14 +1677,25 @@ export function createAdminDataRouter({
   router.post("/notifications", async (request, response, next) => {
     try {
       requireManagement(request);
-      const { type = "system", severity = "medium", title, message } = request.body ?? {};
-      if (!["payment", "router", "activation", "security", "voucher", "system"].includes(type) ||
-          !["low", "medium", "high"].includes(severity) ||
+      const { type = "system", severity = "medium", title, message, link = "" } = request.body ?? {};
+      if (!["low", "medium", "high"].includes(severity) ||
           typeof title !== "string" || title.trim().length < 1 || title.length > 160 ||
           typeof message !== "string" || message.trim().length < 1 || message.length > 1000) {
         throw new HttpError(400, "Provide a valid notification type, severity, title, and message.");
       }
-      const notification = await Notification.create({ type, severity, title: title.trim(), message: message.trim() });
+      if (notificationService) {
+        const created = await notificationService.create({
+          type,
+          severity,
+          title,
+          message,
+          link,
+          respectPreferences: false,
+        });
+        response.status(201).json({ notification: created });
+        return;
+      }
+      const notification = await Notification.create({ type, severity, title: title.trim(), message: message.trim(), link });
       response.status(201).json({ notification: { id: String(notification._id), type, severity, title: notification.title, message: notification.message, read: false, createdAt: notification.createdAt } });
     } catch (error) {
       next(error);
@@ -1558,6 +1704,16 @@ export function createAdminDataRouter({
 
   router.patch("/notifications/:id/read", async (request, response, next) => {
     try {
+      if (notificationService) {
+        const updated = await notificationService.updateReadState(
+          request.params.id,
+          request.admin,
+          request.body?.read !== false,
+        );
+        if (!updated) throw new HttpError(404, "Notification not found.");
+        response.json({ notification: updated });
+        return;
+      }
       requireManagement(request);
       if (!mongoose.isValidObjectId(request.params.id)) throw new HttpError(400, "Invalid notification identifier.");
       const notification = await Notification.findByIdAndUpdate(
@@ -1574,6 +1730,12 @@ export function createAdminDataRouter({
 
   router.delete("/notifications/:id", async (request, response, next) => {
     try {
+      if (notificationService) {
+        const deleted = await notificationService.remove(request.params.id, request.admin);
+        if (!deleted) throw new HttpError(404, "Notification not found.");
+        response.status(204).end();
+        return;
+      }
       requireManagement(request);
       if (!mongoose.isValidObjectId(request.params.id)) throw new HttpError(400, "Invalid notification identifier.");
       const notification = await Notification.findByIdAndDelete(request.params.id);
@@ -1702,6 +1864,29 @@ export function createAdminDataRouter({
         actorId: request.admin.id,
         ipAddress: request.ip,
       });
+      if (smsService && account.customerId) {
+        Customer.findById(account.customerId).lean().then((customer) => {
+          if (!customer?.phoneNumber) return;
+          const lang = normalizeLanguage(customer.preferredLanguage);
+          return smsService.sendAutomated({
+            ruleKey: "accountReactivation",
+            templateKey: "account_reactivation",
+            to: customer.phoneNumber,
+            language: lang,
+            customerId: customer._id,
+            customerName: customer.name || "",
+            variables: {
+              username: account.usernameReference,
+              expiresAt: new Intl.DateTimeFormat(lang === "fr" ? "fr-FR" : "en-GB", {
+                dateStyle: "short",
+                timeStyle: "short",
+                timeZone: "Africa/Accra",
+              }).format(account.expiresAt),
+            },
+            idempotencyKey: `react-${String(account._id)}-${account.expiresAt.getTime()}`,
+          });
+        }).catch(() => {});
+      }
       response.json({ expiresAt: account.expiresAt });
     } catch (error) {
       next(error);
@@ -1724,6 +1909,21 @@ export function createAdminDataRouter({
       await account.save();
       if (account.customerId) {
         await Customer.updateOne({ _id: account.customerId }, { $set: { status: "disabled" } });
+        if (smsService) {
+          Customer.findById(account.customerId).lean().then((customer) => {
+            if (!customer?.phoneNumber) return;
+            return smsService.sendAutomated({
+              ruleKey: "accountSuspension",
+              templateKey: "account_suspension",
+              to: customer.phoneNumber,
+              language: normalizeLanguage(customer.preferredLanguage),
+              customerId: customer._id,
+              customerName: customer.name || "",
+              variables: { username: account.usernameReference },
+              idempotencyKey: `susp-${String(account._id)}-${Date.now()}`,
+            });
+          }).catch(() => {});
+        }
       }
       await AuditLog.create({
         actorId: request.admin.id,

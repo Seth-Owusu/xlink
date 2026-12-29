@@ -14,6 +14,7 @@ import {
   MessageSquare,
   Package,
   Router as RouterIcon,
+  Send,
   Settings,
   ShieldCheck,
   Ticket,
@@ -23,11 +24,11 @@ import {
 } from "lucide-react";
 import {
   AdminApiError,
-  getAdminNotifications,
   logoutAdmin,
   type AdminIdentity,
 } from "../adminApi";
 import { useAdminAuth } from "./AdminAuth";
+import { NotificationBell } from "./NotificationBell";
 
 interface NavItem {
   to: string;
@@ -44,6 +45,7 @@ const primaryNav: NavItem[] = [
   { to: "/admin/packages", label: "Packages", icon: Package },
   { to: "/admin/vouchers", label: "Vouchers", icon: Ticket },
   { to: "/admin/payments", label: "Payments", icon: CreditCard },
+  { to: "/admin/sms", label: "SMS", icon: Send },
   { to: "/admin/portal", label: "Login page", icon: Wifi },
   { to: "/admin/reports", label: "Reports", icon: BarChart3 },
   { to: "/admin/settings", label: "Settings", icon: Settings, adminOnly: true },
@@ -89,33 +91,6 @@ export function AdminShell({ admin }: { admin: AdminIdentity }) {
 
   useEffect(() => {
     setMobileNavOpen(false);
-  }, [location.pathname]);
-
-  useEffect(() => {
-    let active = true;
-    const loadAlerts = () => {
-      getAdminNotifications()
-        .then((res) => {
-          if (!active) return;
-          const unread = (res.notifications ?? []).filter((item) => {
-            const record = item as { read?: boolean; id?: string };
-            if (typeof record.id === "string" && (record.id.startsWith("activation") || record.id.startsWith("offline") || record.id.startsWith("failed"))) {
-              return true;
-            }
-            return record.read !== true;
-          }).length;
-          setAlertCount(unread);
-        })
-        .catch(() => {
-          if (active) setAlertCount(0);
-        });
-    };
-    loadAlerts();
-    const id = window.setInterval(loadAlerts, 60000);
-    return () => {
-      active = false;
-      window.clearInterval(id);
-    };
   }, [location.pathname]);
 
   const activeItem = allNav.find((item) =>
@@ -256,11 +231,7 @@ export function AdminShell({ admin }: { admin: AdminIdentity }) {
             </p>
           </div>
           <div className="xl-topbar-right">
-            <NavLink to="/admin/notifications" className="xl-icon-link" aria-label="View alerts">
-              <Bell size={16} aria-hidden="true" />
-              <span>Alerts</span>
-              {alertCount > 0 && <span className="xl-icon-link-count">{alertCount}</span>}
-            </NavLink>
+            <NotificationBell onUnreadCountChange={setAlertCount} />
           </div>
         </header>
 

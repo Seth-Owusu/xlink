@@ -95,6 +95,19 @@ const transactionSchema = new mongoose.Schema(
       required: true,
     },
     smsErrorCode: { type: String, trim: true, maxlength: 80, default: null },
+    preferredLanguage: {
+      type: String,
+      enum: ["en", "fr"],
+      default: "en",
+      required: true,
+    },
+    smsAttempts: {
+      type: Number,
+      min: 0,
+      default: 0,
+      validate: Number.isSafeInteger,
+    },
+    smsLastAttemptAt: { type: Date, default: null },
     activationAttempts: {
       type: Number,
       min: 0,

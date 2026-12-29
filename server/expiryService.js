@@ -3,11 +3,19 @@ import { AdminUser } from "./models/AdminUser.js";
 import { AuditLog } from "./models/AuditLog.js";
 import { HotspotAccount } from "./models/HotspotAccount.js";
 
+import { Customer } from "./models/Customer.js";
+import { formatSmsDateTime, normalizeLanguage } from "./smsTemplates.js";
+
 const defaultHotspotAccountRepository = {
   findDueAccounts: (now) =>
     HotspotAccount.find({
       accessStatus: "active",
       expiresAt: { $lte: now },
+    }).lean(),
+  findUpcomingExpiring: (now, until) =>
+    HotspotAccount.find({
+      accessStatus: "active",
+      expiresAt: { $gt: now, $lte: until },
     }).lean(),
   markExpired: (id, now) =>
     HotspotAccount.updateOne(
@@ -24,12 +32,22 @@ const defaultAuditRepository = {
   create: (input) => AuditLog.create(input),
 };
 
+const defaultCustomerRepository = {
+  findById: (id) =>
+    id && mongoose.connection?.readyState === 1 && mongoose.isValidObjectId(id)
+      ? Customer.findById(id).lean()
+      : Promise.resolve(null),
+};
+
 export async function runAccountExpiry({
   accessProvisioning,
   now = new Date(),
   hotspotAccountRepository = defaultHotspotAccountRepository,
   adminUserRepository = defaultAdminUserRepository,
   auditRepository = defaultAuditRepository,
+  customerRepository = defaultCustomerRepository,
+  smsService = null,
+  notificationService = null,
 } = {}) {
   const expiredAccounts = await hotspotAccountRepository.findDueAccounts(now);
 
@@ -74,11 +92,77 @@ export async function runAccountExpiry({
           },
         });
       }
+      const customer =
+        account.customerId && (notificationService || smsService)
+          ? await customerRepository.findById(account.customerId).catch(() => null)
+          : null;
+      const language = normalizeLanguage(customer?.preferredLanguage);
+      if (notificationService) {
+        void notificationService.create({
+          type: "subscription_expiry",
+          severity: "low",
+          title: "Subscription expired",
+          message: `Hotspot account ${account.usernameReference}${customer?.phoneNumber ? ` (${customer.phoneNumber})` : ""} expired.`,
+          link: "/admin/customers",
+          metadata: { accountId: String(account._id), customerPhone: customer?.phoneNumber || null },
+          dedupeKey: `expired-${String(account._id)}`,
+        });
+      }
+      if (smsService && customer?.phoneNumber) {
+        void smsService.sendAutomated({
+          ruleKey: "subscriptionExpired",
+          templateKey: "subscription_expired",
+          to: customer.phoneNumber,
+          language,
+          customerId: customer._id ?? customer.id,
+          customerName: customer.name || "",
+          variables: {
+            packageName: account.packageName || "Wi-Fi",
+            username: account.usernameReference || "",
+          },
+          idempotencyKey: `exp-sms-${String(account._id)}`,
+        });
+      }
       expired += 1;
     } catch {
       retried += 1;
     }
   }
+
+  // Send upcoming expiry reminders asynchronously when configured
+  if (smsService && typeof hotspotAccountRepository.findUpcomingExpiring === "function") {
+    try {
+      const prefs = notificationService?.resolvePreferences
+        ? await notificationService.resolvePreferences()
+        : { expiryReminderHours: 2 };
+      const reminderHours = Math.min(Math.max(Number(prefs?.expiryReminderHours) || 2, 1), 168);
+      const until = new Date(now.getTime() + reminderHours * 3600 * 1000);
+      const upcoming = await hotspotAccountRepository.findUpcomingExpiring(now, until);
+      for (const account of upcoming.slice(0, 50)) {
+        if (!account.customerId) continue;
+        const customer = await customerRepository.findById(account.customerId).catch(() => null);
+        if (!customer?.phoneNumber) continue;
+        const language = normalizeLanguage(customer.preferredLanguage);
+        await smsService.sendAutomated({
+          ruleKey: "expiryReminder",
+          templateKey: "expiry_reminder",
+          to: customer.phoneNumber,
+          language,
+          customerId: customer._id ?? customer.id,
+          customerName: customer.name || "",
+          variables: {
+            packageName: account.packageName || "Wi-Fi",
+            username: account.usernameReference || "",
+            expiresAt: formatSmsDateTime(account.expiresAt, language),
+          },
+          idempotencyKey: `rem-sms-${String(account._id)}-${new Date(account.expiresAt).getTime()}`,
+        });
+      }
+    } catch {
+      // Reminder failures never block expiry processing.
+    }
+  }
+
   return { expired, pendingRouterRetry: retried };
 }
 
@@ -88,6 +172,9 @@ export function startAccountExpiryWorker({
   hotspotAccountRepository,
   adminUserRepository,
   auditRepository,
+  customerRepository,
+  smsService,
+  notificationService,
 } = {}) {
   let running = false;
   const run = async () => {
@@ -99,6 +186,9 @@ export function startAccountExpiryWorker({
         hotspotAccountRepository,
         adminUserRepository,
         auditRepository,
+        customerRepository,
+        smsService,
+        notificationService,
       });
     } catch (error) {
       console.error("Account expiry worker failed.", {

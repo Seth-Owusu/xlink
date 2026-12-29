@@ -22,7 +22,6 @@ import {
   Package,
   Plus,
   Router as RouterIcon,
-  Send,
   Settings,
   ShieldCheck,
   Smartphone,
@@ -49,6 +48,7 @@ import {
   ReportsPage,
   SettingsPage,
 } from "./admin/OperationsPages";
+import { SmsPage } from "./admin/SmsPage";
 import {
   exchangeAutoConnectToken,
   fetchPackages,
@@ -94,6 +94,7 @@ import {
 import type { LocalPurchaseResult, LocalWorkspace } from "./localApi";
 import type { HotspotPackage, PortalLayout, PublicSiteSettings } from "./types";
 import type { PaymentStatus } from "./api";
+import { LanguageProvider, LanguageSelector, useLanguage } from "./i18n";
 
 const hotspotLoginContextKey = "xlink-hotspot-login-context";
 const autoConnectTokenKey = "xlink-hotspot-auto-connect-token";
@@ -312,6 +313,7 @@ function Brand({
 function SiteHeader({ settings = null }: { settings?: PublicSiteSettings | null } = {}) {
   const [menuOpen, setMenuOpen] = useState(false);
   const { pathname } = useLocation();
+  const { t } = useLanguage();
 
   return (
     <header className="site-header">
@@ -320,31 +322,35 @@ function SiteHeader({ settings = null }: { settings?: PublicSiteSettings | null 
           name={settings?.portalName?.trim() || undefined}
           logoUrl={safeImageUrl(settings?.logoUrl, "")}
         />
-        <button
-          className="menu-toggle"
-          type="button"
-          aria-label={menuOpen ? "Close navigation" : "Open navigation"}
-          aria-expanded={menuOpen}
-          onClick={() => setMenuOpen((open) => !open)}
-        >
-          {menuOpen ? <X size={21} strokeWidth={1.7} /> : <Menu size={21} strokeWidth={1.7} />}
-        </button>
+        <div className="header-actions-mobile">
+          <LanguageSelector />
+          <button
+            className="menu-toggle"
+            type="button"
+            aria-label={menuOpen ? t("nav.menuClose") : t("nav.menuOpen")}
+            aria-expanded={menuOpen}
+            onClick={() => setMenuOpen((open) => !open)}
+          >
+            {menuOpen ? <X size={21} strokeWidth={1.7} /> : <Menu size={21} strokeWidth={1.7} />}
+          </button>
+        </div>
         <nav className={`main-nav${menuOpen ? " main-nav--open" : ""}`} aria-label="Main navigation">
           <Link className={`nav-link${pathname === "/" ? " nav-link--active" : ""}`} to="/" onClick={() => setMenuOpen(false)}>
-            Home
+            {t("nav.home")}
           </Link>
           <Link className="nav-link" to="/#packages" onClick={() => setMenuOpen(false)}>
-            Packages
+            {t("nav.packages")}
           </Link>
           <Link className={`nav-link${pathname === "/how-it-works" ? " nav-link--active" : ""}`} to="/how-it-works" onClick={() => setMenuOpen(false)}>
-            How It Works
+            {t("how.eyebrow")}
           </Link>
           <Link className={`nav-link${pathname === "/support" ? " nav-link--active" : ""}`} to="/support" onClick={() => setMenuOpen(false)}>
-            Support
+            {t("nav.support")}
           </Link>
+          <LanguageSelector className="lang-selector--desktop" />
           <Link className="login-link" to="/login" onClick={() => setMenuOpen(false)}>
             <LogIn size={18} strokeWidth={1.8} />
-            Login
+            {t("nav.login")}
           </Link>
         </nav>
       </div>
@@ -382,6 +388,7 @@ async function copyTextToClipboard(value: string): Promise<void> {
 }
 
 function CopyableCredential({ label, value }: { label: string; value: string }) {
+  const { t } = useLanguage();
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -392,7 +399,7 @@ function CopyableCredential({ label, value }: { label: string; value: string }) 
       setCopied(true);
       window.setTimeout(() => setCopied(false), 2000);
     } catch {
-      setError("Could not copy the code. Check clipboard permissions and try again.");
+      setError(t("receipt.copyError"));
     }
   }
 
@@ -402,7 +409,7 @@ function CopyableCredential({ label, value }: { label: string; value: string }) 
       <code>{value}</code>
       <button type="button" className="customer-copy-button" onClick={() => void copyCode()}>
         {copied ? <Check size={15} /> : <Copy size={15} />}
-        {copied ? "Copied" : `Copy ${label.toLowerCase()}`}
+        {copied ? t("receipt.copied") : `${t("receipt.copy")} ${label.toLowerCase()}`}
       </button>
       {error && <span className="customer-code-copy-error" role="alert">{error}</span>}
     </div>
@@ -410,17 +417,18 @@ function CopyableCredential({ label, value }: { label: string; value: string }) 
 }
 
 function CopyableLogin({ username, password }: { username: string; password: string }) {
+  const { t } = useLanguage();
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   async function copyLogin() {
     setError(null);
     try {
-      await copyTextToClipboard(`Username: ${username}\nPassword: ${password}`);
+      await copyTextToClipboard(`${t("receipt.username")}: ${username}\n${t("receipt.password")}: ${password}`);
       setCopied(true);
       window.setTimeout(() => setCopied(false), 2000);
     } catch {
-      setError("Could not copy the login. Select the username and password to copy them manually.");
+      setError(t("receipt.copyError"));
     }
   }
 
@@ -428,7 +436,7 @@ function CopyableLogin({ username, password }: { username: string; password: str
     <div className="customer-login-copy">
       <button type="button" className="customer-copy-button" onClick={() => void copyLogin()}>
         {copied ? <Check size={15} /> : <Copy size={15} />}
-        {copied ? "Login copied" : "Copy username and password"}
+        {copied ? t("receipt.copied") : t("receipt.copyLogin")}
       </button>
       {error && <span className="customer-code-copy-error" role="alert">{error}</span>}
     </div>
@@ -436,11 +444,20 @@ function CopyableLogin({ username, password }: { username: string; password: str
 }
 
 function Hero({ title, message }: { title?: string; message?: string }) {
+  const { t } = useLanguage();
+  const displayTitle =
+    !title?.trim() || title.trim() === "Stay Connected for Less."
+      ? t("hero.defaultTitle")
+      : title;
+  const displayMessage =
+    !message?.trim() || message.trim() === "Fast, affordable internet for your devices."
+      ? (message?.trim() ? t("hero.defaultSubtitle") : "")
+      : message;
   return (
     <section className="hero" id="home" aria-label="Xlink Hotspot">
       <div className="page-width hero-content">
-        <h1>{title?.trim() || "Stay Connected for Less."}</h1>
-        {message?.trim() && <p className="hero-description">{message}</p>}
+        <h1>{displayTitle}</h1>
+        {displayMessage && <p className="hero-description">{displayMessage}</p>}
       </div>
     </section>
   );
@@ -453,6 +470,7 @@ function AdvertisementsSection({
   advertisements: NonNullable<PublicSiteSettings["advertisements"]>;
   rotationSeconds: number;
 }) {
+  const { t, language } = useLanguage();
   const [activeIndex, setActiveIndex] = useState(0);
   const [hovered, setHovered] = useState(false);
   const [focused, setFocused] = useState(false);
@@ -487,7 +505,7 @@ function AdvertisementsSection({
   return (
     <section
       className="portal-advertisements"
-      aria-label="Sponsored offers"
+      aria-label={t("adverts.title")}
       aria-roledescription="carousel"
       role="region"
       onMouseEnter={() => setHovered(true)}
@@ -510,15 +528,15 @@ function AdvertisementsSection({
           <div className="portal-advert-controls">
             <button
               type="button"
-              aria-label="Previous advert"
+              aria-label={t("adverts.prev")}
               onClick={() => setActiveIndex((index - 1 + advertisements.length) % advertisements.length)}
             >
               <ChevronRight size={18} aria-hidden="true" />
             </button>
-            <span>{index + 1} of {advertisements.length}</span>
+            <span>{index + 1} {language === "fr" ? "sur" : "of"} {advertisements.length}</span>
             <button
               type="button"
-              aria-label="Next advert"
+              aria-label={t("adverts.next")}
               onClick={() => setActiveIndex((index + 1) % advertisements.length)}
             >
               <ChevronRight size={18} aria-hidden="true" />
@@ -538,10 +556,6 @@ function formatPrice(pricePesewas: number): string {
   return `GH₵${amount}`;
 }
 
-function formatValidity(hours: number): string {
-  return `${hours} ${hours === 1 ? "hour" : "hours"}`;
-}
-
 function PackageCard({
   plan,
   onPurchase,
@@ -549,20 +563,22 @@ function PackageCard({
   plan: HotspotPackage;
   onPurchase: (plan: HotspotPackage) => void;
 }) {
+  const { t, formatCurrency, formatValidity: formatLocalValidity, translateDescription } = useLanguage();
   const benefits = plan.benefits ?? [];
+  const description = translateDescription(plan.description);
 
   return (
     <article className="package-card">
       <div className="package-card-content">
         <div className="package-icon"><CalendarDays size={23} aria-hidden="true" /></div>
         <h3>{plan.name}</h3>
-        {plan.description?.trim() && (
-          <p className="package-description">{plan.description}</p>
+        {description.trim() && (
+          <p className="package-description">{description}</p>
         )}
-        <p className="package-price">{formatPrice(plan.pricePesewas)}</p>
+        <p className="package-price">{formatCurrency(plan.pricePesewas)}</p>
         <p className="package-validity">
           <Clock3 size={18} aria-hidden="true" />
-          {formatValidity(plan.validityHours)} validity
+          {formatLocalValidity(plan.validityHours)} · {t("packages.validityLabel")}
         </p>
         {benefits.length > 0 && (
           <ul className="package-benefits">
@@ -572,13 +588,13 @@ function PackageCard({
           </ul>
         )}
         <button
-          aria-label={`Buy ${plan.name}`}
+          aria-label={`${t("packages.buyNow")} ${plan.name}`}
           className="purchase-button"
           type="button"
           onClick={() => onPurchase(plan)}
         >
-          <span className="purchase-label">Buy {plan.name}</span>
-          <span className="purchase-short-label" aria-hidden="true">Buy</span>
+          <span className="purchase-label">{t("packages.buyNow")} — {plan.name}</span>
+          <span className="purchase-short-label" aria-hidden="true">{t("packages.buyNow")}</span>
           <ArrowRight size={18} aria-hidden="true" />
         </button>
       </div>
@@ -599,6 +615,7 @@ function PackagesSection({
   error: string | null;
   onPurchase: (plan: HotspotPackage) => void;
 }) {
+  const { t } = useLanguage();
   return (
     <section
       className="packages-section"
@@ -612,24 +629,24 @@ function PackagesSection({
       <div className="packages-scrim" aria-hidden="true" />
       <div className="page-width packages-inner">
         <div className="section-heading">
-          <p className="eyebrow"><span /> CHOOSE YOUR PACKAGE</p>
-          <h2>Stay Connected</h2>
-          <p>Choose the package duration that works for you.</p>
+          <p className="eyebrow"><span /> {t("packages.eyebrow").toUpperCase()}</p>
+          <h2>{t("packages.title")}</h2>
+          <p>{t("packages.subtitle")}</p>
         </div>
 
         {loading ? (
-          <div className="packages-message" role="status">Loading available packages…</div>
+          <div className="packages-message" role="status">{t("packages.loading")}</div>
         ) : error ? (
           <div className="packages-message packages-message--error" role="alert">
-            {error}
+            {t("packages.loadError")}
           </div>
         ) : packages.length === 0 ? (
           <div className="packages-message" role="status">
-            No Wi-Fi packages are available right now. Please check back soon.
+            {t("packages.empty")}
           </div>
         ) : (
           <div
-            aria-label="Available Wi-Fi packages"
+            aria-label={t("packages.title")}
             className="package-grid"
             role="region"
             tabIndex={0}
@@ -641,7 +658,7 @@ function PackagesSection({
         )}
 
         <p className="package-note">
-          Package prices and validity are shown as configured.
+          {t("payment.noEmail")}
         </p>
       </div>
     </section>
@@ -649,28 +666,29 @@ function PackagesSection({
 }
 
 function HowItWorks() {
+  const { t } = useLanguage();
   return (
     <section className="how-section" id="how-it-works">
       <div className="page-width">
         <div className="how-heading">
-          <p className="eyebrow"><span /> GET ONLINE IN THREE STEPS</p>
-          <h2>Simple from start to finish.</h2>
+          <p className="eyebrow"><span /> {t("how.eyebrow").toUpperCase()}</p>
+          <h2>{t("how.title")}</h2>
         </div>
         <div className="steps-grid">
           <article className="step-card">
             <span className="step-number">01</span>
-            <h3>Choose a package</h3>
-            <p>Select the plan that fits your day, your week, and your budget.</p>
+            <h3>{t("how.step1.title")}</h3>
+            <p>{t("how.step1.desc")}</p>
           </article>
           <article className="step-card">
             <span className="step-number">02</span>
-            <h3>Pay securely</h3>
-            <p>Complete payment through the channels enabled for Xlink Hotspot.</p>
+            <h3>{t("how.step2.title")}</h3>
+            <p>{t("how.step2.desc")}</p>
           </article>
           <article className="step-card">
             <span className="step-number">03</span>
-            <h3>Connect and go</h3>
-            <p>Once payment is verified, follow the connection instructions to get online.</p>
+            <h3>{t("how.step3.title")}</h3>
+            <p>{t("how.step3.desc")}</p>
           </article>
         </div>
       </div>
@@ -685,28 +703,29 @@ function PaymentPanel({
   settings: PublicSiteSettings | null;
   settingsError: boolean;
 }) {
+  const { t } = useLanguage();
   const methods = settings?.paymentMethods?.filter((method) => method.trim()) ?? [];
 
   return (
-    <section className="payment-panel page-width" aria-label="Payment information">
+    <section className="payment-panel page-width" aria-label={t("payment.title")}>
       <div className="payment-methods">
         <Smartphone className="payment-icon" size={35} aria-hidden="true" />
         <div>
-          <h3>Payment methods</h3>
+          <h3>{t("payment.methodLabel")}</h3>
           {methods.length ? (
             <p>{methods.join("  ·  ")}</p>
           ) : settingsError ? (
-            <p className="muted-copy">Payment availability could not be loaded.</p>
+            <p className="muted-copy">{t("packages.loadError")}</p>
           ) : (
-            <p className="muted-copy">Available channels will appear here when enabled.</p>
+            <p className="muted-copy">MTN MoMo · Telecel Cash · AT Money</p>
           )}
         </div>
       </div>
       <div className="payment-security">
         <ShieldCheck size={35} aria-hidden="true" />
         <div>
-          <h3>Secure checkout</h3>
-          <p className="muted-copy">Payment provider details appear at checkout when available.</p>
+          <h3>{t("payment.title")}</h3>
+          <p className="muted-copy">{t("payment.desc")}</p>
         </div>
       </div>
     </section>
@@ -720,6 +739,7 @@ function SiteFooter({
   settings: PublicSiteSettings | null;
   settingsError: boolean;
 }) {
+  const { t } = useLanguage();
   const phone = settings?.support?.phone?.trim();
   const hours = settings?.support?.hours?.trim();
 
@@ -729,29 +749,29 @@ function SiteFooter({
         <div className="footer-main">
           <div className="footer-brand">
             <Brand compact />
-            <p>Better Connection. A Brighter You.</p>
+            <p>{t("footer.tagline")}</p>
           </div>
           <div className="footer-support">
             <Headphones size={27} aria-hidden="true" />
             <div>
-              <h3>Need help?</h3>
+              <h3>{t("footer.support")}</h3>
               <p>
                 {phone
                   ? <a href={`tel:${phone}`}>{phone}</a>
                   : settingsError
-                    ? "Support details could not be loaded."
-                    : "Support contact will be listed here."}
+                    ? t("support.sendError")
+                    : "—"}
               </p>
               {hours && <p>{hours}</p>}
             </div>
           </div>
           <div className="footer-connect">
             <Wifi size={30} aria-hidden="true" />
-            <p>Stay connected<br />wherever you are.</p>
+            <p>{t("hero.defaultTitle")}</p>
           </div>
         </div>
         <div className="footer-bottom">
-          <span>© {new Date().getFullYear()} Xlink Hotspot</span>
+          <span>© {new Date().getFullYear()} Xlink Hotspot · {t("footer.rights")}</span>
           <span>Ghana</span>
         </div>
       </div>
@@ -770,6 +790,7 @@ function PurchaseNotice({
   localMode: boolean;
   hotspotLoginContext: MikroTikLoginContext | null;
 }) {
+  const { t, language, formatCurrency, formatDateTime, formatValidity: formatLocalValidity } = useLanguage();
   const [phone, setPhone] = useState("");
   const [recipientPhone, setRecipientPhone] = useState("");
   const [buyingForSomeoneElse, setBuyingForSomeoneElse] = useState(false);
@@ -801,9 +822,10 @@ function PurchaseNotice({
         phone,
         promotionCode.trim() || undefined,
         buyingForSomeoneElse ? recipientPhone : undefined,
+        language,
       ));
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Unable to complete local test checkout.");
+      setError(cause instanceof Error ? cause.message : t("purchase.genericError"));
     } finally {
       setSaving(false);
     }
@@ -833,11 +855,12 @@ function PurchaseNotice({
         ...(buyingForSomeoneElse ? { recipientPhone } : {}),
         buyingForSomeoneElse,
         ...(autoConnectToken ? { autoConnectToken } : {}),
+        language,
       });
       window.location.assign(checkout.authorizationUrl);
     } catch (cause) {
       window.sessionStorage.removeItem(autoConnectTokenKey);
-      setError(cause instanceof Error ? cause.message : "Unable to start secure checkout.");
+      setError(cause instanceof Error ? cause.message : t("purchase.genericError"));
     } finally {
       setSaving(false);
     }
@@ -852,44 +875,43 @@ function PurchaseNotice({
         onMouseDown={(event) => event.stopPropagation()}
         role="dialog"
       >
-        <button className="modal-close" type="button" aria-label="Close" onClick={onClose}>
+        <button className="modal-close" type="button" aria-label={t("purchase.close")} onClick={onClose}>
           <X size={20} />
         </button>
         <div className="package-icon"><CalendarDays size={23} aria-hidden="true" /></div>
-        <p className="eyebrow">{purchase ? "LOCAL TEST PURCHASE" : "PACKAGE SELECTED"}</p>
+        <p className="eyebrow">{purchase ? t("receipt.eyebrow").toUpperCase() : t("purchase.eyebrow").toUpperCase()}</p>
         <h2 id="purchase-notice-title">{purchase?.packageName ?? selectedPlan.name}</h2>
-        <p className="notice-price">{formatPrice(purchase?.amountPesewas ?? selectedPlan.pricePesewas)} <span>· {formatValidity(selectedPlan.validityHours)}</span></p>
+        <p className="notice-price">{formatCurrency(purchase?.amountPesewas ?? selectedPlan.pricePesewas)} <span>· {formatLocalValidity(selectedPlan.validityHours)}</span></p>
         {purchase ? (
           <div className="local-purchase-result" role="status">
-            <p>Your local test purchase is complete. No real payment was taken and no router was contacted.</p>
-            <p>Use these to log in to Wi-Fi:</p>
-            <CopyableCredential label="Username" value={purchase.username} />
-            <CopyableCredential label="Password" value={purchase.password} />
+            <p>{t("receipt.subtitle")}</p>
+            <CopyableCredential label={t("receipt.username")} value={purchase.username} />
+            <CopyableCredential label={t("receipt.password")} value={purchase.password} />
             <CopyableLogin username={purchase.username} password={purchase.password} />
-            <p>Phone: {purchase.phoneNumber}</p>
-            <p>Reference: {purchase.reference}</p>
-            <p>Expires: {new Date(purchase.expiresAt).toLocaleString()}</p>
-            <Link to="/login" onClick={onClose}>View access</Link>
-            <button className="purchase-button" type="button" onClick={onClose}>Done</button>
+            <p>{t("purchase.phoneLabel")}: {purchase.phoneNumber}</p>
+            <p>{t("receipt.reference")}: {purchase.reference}</p>
+            <p>{t("receipt.expires")}: {formatDateTime(purchase.expiresAt)}</p>
+            <Link to="/login" onClick={onClose}>{t("receipt.goToLogin")}</Link>
+            <button className="purchase-button" type="button" onClick={onClose}>{t("receipt.done")}</button>
           </div>
         ) : localMode ? (
           <form className="local-checkout-form" onSubmit={handlePurchase}>
-            <p className="notice-copy">Local test mode only. No real money is charged and no router is contacted.</p>
-            <label>Mobile Money number to pay with<input type="tel" autoComplete="tel" placeholder="024 123 4567" value={phone} onChange={(event) => setPhone(event.target.value)} required /></label>
-            <label className="purchase-gift-toggle"><input type="checkbox" checked={buyingForSomeoneElse} onChange={(event) => setBuyingForSomeoneElse(event.target.checked)} /> I’m buying this package for someone else</label>
-            {buyingForSomeoneElse && <label>Recipient’s mobile number<input type="tel" autoComplete="tel" placeholder="024 123 4567" value={recipientPhone} onChange={(event) => setRecipientPhone(event.target.value)} required /></label>}
-            <label>Promotion code (optional)<input value={promotionCode} onChange={(event) => setPromotionCode(event.target.value)} maxLength={20} /></label>
+            <p className="notice-copy">{t("purchase.localMode")}</p>
+            <label>{t("purchase.phoneLabel")}<input type="tel" autoComplete="tel" placeholder={t("purchase.phonePlaceholder")} value={phone} onChange={(event) => setPhone(event.target.value)} required /></label>
+            <label className="purchase-gift-toggle"><input type="checkbox" checked={buyingForSomeoneElse} onChange={(event) => setBuyingForSomeoneElse(event.target.checked)} /> {t("purchase.giftToggle")}</label>
+            {buyingForSomeoneElse && <label>{t("purchase.recipientLabel")}<input type="tel" autoComplete="tel" placeholder={t("purchase.recipientPlaceholder")} value={recipientPhone} onChange={(event) => setRecipientPhone(event.target.value)} required /></label>}
+            <label>{t("purchase.promoLabel")}<input placeholder={t("purchase.promoPlaceholder")} value={promotionCode} onChange={(event) => setPromotionCode(event.target.value)} maxLength={20} /></label>
             {error && <p className="admin-feedback admin-feedback--error" role="alert">{error}</p>}
-            <button className="purchase-button" type="submit" disabled={saving}>{saving ? "Completing test purchase…" : "Complete test purchase"}</button>
+            <button className="purchase-button" type="submit" disabled={saving}>{saving ? t("purchase.processing") : t("purchase.submitLocal")}</button>
           </form>
         ) : (
           <form className="local-checkout-form" onSubmit={handlePaystackPurchase}>
-            <p className="notice-copy">Choose your package and pay with Mobile Money. No email address required.</p>
-            <label>Mobile Money number to pay with<input type="tel" autoComplete="tel" placeholder="024 123 4567" value={phone} onChange={(event) => setPhone(event.target.value)} required /></label>
-            <label className="purchase-gift-toggle"><input type="checkbox" checked={buyingForSomeoneElse} onChange={(event) => setBuyingForSomeoneElse(event.target.checked)} /> I’m buying this package for someone else</label>
-            {buyingForSomeoneElse && <label>Recipient’s mobile number<input type="tel" autoComplete="tel" placeholder="024 123 4567" value={recipientPhone} onChange={(event) => setRecipientPhone(event.target.value)} required /></label>}
+            <p className="notice-copy">{t("purchase.paystackNotice")}</p>
+            <label>{t("purchase.phoneLabel")}<input type="tel" autoComplete="tel" placeholder={t("purchase.phonePlaceholder")} value={phone} onChange={(event) => setPhone(event.target.value)} required /></label>
+            <label className="purchase-gift-toggle"><input type="checkbox" checked={buyingForSomeoneElse} onChange={(event) => setBuyingForSomeoneElse(event.target.checked)} /> {t("purchase.giftToggle")}</label>
+            {buyingForSomeoneElse && <label>{t("purchase.recipientLabel")}<input type="tel" autoComplete="tel" placeholder={t("purchase.recipientPlaceholder")} value={recipientPhone} onChange={(event) => setRecipientPhone(event.target.value)} required /></label>}
             {error && <p className="admin-feedback admin-feedback--error" role="alert">{error}</p>}
-            <button className="purchase-button" type="submit" disabled={saving}>{saving ? "Connecting to checkout…" : "Pay with Mobile Money"}</button>
+            <button className="purchase-button" type="submit" disabled={saving}>{saving ? t("purchase.processing") : t("purchase.submit")}</button>
           </form>
         )}
       </section>
@@ -898,6 +920,7 @@ function PurchaseNotice({
 }
 
 function LoginPage() {
+  const { t, formatDateTime } = useLanguage();
   const [localMode, setLocalMode] = useState(false);
   const [loadingMode, setLoadingMode] = useState(true);
   const [username, setUsername] = useState("");
@@ -909,9 +932,9 @@ function LoginPage() {
   useEffect(() => {
     isLocalSimulationEnabled()
       .then(setLocalMode)
-      .catch((cause) => setError(cause instanceof Error ? cause.message : "Local service is unavailable."))
+      .catch((cause) => setError(cause instanceof Error ? cause.message : t("login.errorFallback")))
       .finally(() => setLoadingMode(false));
-  }, []);
+  }, [t]);
 
   async function handleAccess(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -922,7 +945,7 @@ function LoginPage() {
       const result = await getLocalCustomerAccess(username, password);
       setAccounts(result.accounts);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Unable to retrieve Wi-Fi access.");
+      setError(cause instanceof Error ? cause.message : t("login.errorFallback"));
     } finally {
       setSubmitting(false);
     }
@@ -933,23 +956,31 @@ function LoginPage() {
       <SiteHeader />
       <main className="unavailable-page">
         <div>
-          <p className="eyebrow"><span /> XLINK HOTSPOT</p>
-          <h1>{localMode ? "Your Wi-Fi access" : "Customer access"}</h1>
-          {loadingMode ? <p role="status">Connecting to Xlink…</p> : localMode ? (
+          <p className="eyebrow"><span /> {t("login.eyebrow").toUpperCase()}</p>
+          <h1>{t("login.title")}</h1>
+          {loadingMode ? <p role="status">{t("packages.loading")}</p> : localMode ? (
             <section className="customer-access-panel">
-              <p className="local-mode-notice">Local test mode. Access is simulated; no physical hotspot router is connected.</p>
+              <p className="local-mode-notice">{t("login.localNotice")}</p>
               <form className="local-checkout-form" onSubmit={handleAccess}>
-                <label>Username<input autoComplete="username" value={username} onChange={(event) => setUsername(event.target.value.toUpperCase())} minLength={8} maxLength={8} pattern="[A-Z0-9]{8}" required /></label>
-                <label>Password<input type="password" autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value.toUpperCase())} minLength={8} maxLength={16} pattern="[A-Z0-9]{8,16}" required /></label>
-                <button className="purchase-button" type="submit" disabled={submitting}>{submitting ? "Signing in…" : "Log in"}</button>
-                {accounts.length > 0 && <div role="status">{accounts.map((account) => <p key={`${account.packageName}-${account.expiresAt}`}><strong>{account.packageName}</strong> — active until {new Date(account.expiresAt).toLocaleString()}</p>)}</div>}
+                <label>{t("login.usernameLabel")}<input autoComplete="username" placeholder={t("login.usernamePlaceholder")} value={username} onChange={(event) => setUsername(event.target.value.toUpperCase())} minLength={8} maxLength={8} pattern="[A-Z0-9]{8}" required /></label>
+                <label>{t("login.passwordLabel")}<input type="password" autoComplete="current-password" placeholder={t("login.passwordPlaceholder")} value={password} onChange={(event) => setPassword(event.target.value.toUpperCase())} minLength={8} maxLength={16} pattern="[A-Z0-9]{8,16}" required /></label>
+                <button className="purchase-button" type="submit" disabled={submitting}>{submitting ? t("login.checking") : t("login.submit")}</button>
+                {accounts.length > 0 && (
+                  <div role="status">
+                    {accounts.map((account) => (
+                      <p key={`${account.packageName}-${account.expiresAt}`}>
+                        <strong>{account.packageName}</strong> — {t("login.expiresAt")}: {formatDateTime(account.expiresAt)}
+                      </p>
+                    ))}
+                  </div>
+                )}
               </form>
               {error && <p className="admin-feedback admin-feedback--error" role="alert">{error}</p>}
             </section>
           ) : (
-            <p>{error ?? "Customer access is unavailable until the service is connected."}</p>
+            <p>{error ?? t("login.subtitle")}</p>
           )}
-          <Link className="purchase-button unavailable-back" to="/">Back to home <ArrowRight size={18} /></Link>
+          <Link className="purchase-button unavailable-back" to="/">{t("return.backHome")} <ArrowRight size={18} /></Link>
         </div>
       </main>
     </div>
@@ -1146,8 +1177,8 @@ function AdminRoot() {
         <Route path="staff" element={<Navigate to="/admin/settings/team" replace />} />
         <Route path="settings" element={<SettingsPage admin={admin} />} />
         <Route path="settings/:section" element={<SettingsPage admin={admin} />} />
-        <Route path="sms" element={<AdminSmsHub />} />
-        <Route path="sms/*" element={<AdminSmsHub />} />
+        <Route path="sms" element={<SmsPage admin={admin} />} />
+        <Route path="sms/*" element={<SmsPage admin={admin} />} />
         <Route path="*" element={<LocalAdminPage admin={admin} />} />
       </Route>
     </Routes>
@@ -1553,123 +1584,6 @@ function AdminAdvertisementsModule() {
   );
 }
 
-
-function AdminSmsHub() {
-  const { pathname } = useLocation();
-  const [tab, setTab] = useState<"send"|"log"|"settings">(
-    pathname.includes("bulk") ? "send" : pathname.includes("reminders") ? "settings" : "send"
-  );
-  const [recipient, setRecipient] = useState("");
-  const [message, setMessage] = useState("");
-  const [sending, setSending] = useState(false);
-  const [sent, setSent] = useState<string | null>(null);
-  const [smsError, setSmsError] = useState<string | null>(null);
-  const charCount = message.length;
-  const segments = Math.ceil(charCount / 160) || 1;
-
-  async function handleSend(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    setSending(true); setSent(null); setSmsError(null);
-    try {
-      // SMS provider not configured — show informative message
-      await new Promise((_, reject) => setTimeout(() => reject(new Error("SMS provider is not configured. Connect an SMS gateway in Settings to enable delivery.")), 300));
-    } catch (cause) {
-      setSmsError(cause instanceof Error ? cause.message : "Unable to send.");
-    } finally { setSending(false); }
-  }
-
-  return (
-    <div className="admin-sms-hub">
-      <div className="admin-page-heading">
-        <div><h2>SMS hub</h2><p>Manage outbound messages and notification rules.</p></div>
-      </div>
-
-      <div className="admin-sms-status-bar">
-        <div className="admin-sms-status-item">
-          <span className="admin-status-dot admin-status-dot--inactive" />
-          <span>Gateway</span>
-          <span className="admin-status-label">Not configured</span>
-        </div>
-        <div className="admin-sms-status-item">
-          <MessageSquare size={16} />
-          <span>Credits</span>
-          <span className="admin-status-label">—</span>
-        </div>
-      </div>
-
-      <div className="admin-sms-tabs">
-        <button type="button" className={`admin-sms-tab${tab === "send" ? " admin-sms-tab--active" : ""}`} onClick={() => setTab("send")}>
-          <Send size={15} /> Send message
-        </button>
-        <button type="button" className={`admin-sms-tab${tab === "log" ? " admin-sms-tab--active" : ""}`} onClick={() => setTab("log")}>
-          <FileText size={15} /> Dispatch log
-        </button>
-        <button type="button" className={`admin-sms-tab${tab === "settings" ? " admin-sms-tab--active" : ""}`} onClick={() => setTab("settings")}>
-          <Settings size={15} /> Rules
-        </button>
-      </div>
-
-      {tab === "send" && (
-        <section className="admin-panel">
-          <div className="admin-panel-heading"><h2>Compose message</h2><span>Manual message</span></div>
-          <div className="admin-integration-note" role="status">
-            <Smartphone size={18} />
-            <p>No SMS provider is connected. Configure a gateway in Settings to enable message delivery.</p>
-          </div>
-          {smsError && <p className="admin-feedback admin-feedback--error" role="alert">{smsError}</p>}
-          {sent && <p className="admin-feedback" role="status">{sent}</p>}
-          <form className="admin-sms-form" onSubmit={handleSend}>
-            <label>
-              Recipient phone
-              <input type="tel" placeholder="+233 24 XXX XXXX" value={recipient} onChange={(e) => setRecipient(e.target.value)} required />
-            </label>
-            <label>
-              Message
-              <textarea rows={4} placeholder="Type your message…" value={message} onChange={(e) => setMessage(e.target.value)} maxLength={918} required />
-              <span className="admin-sms-char-count">{charCount} chars · {segments} segment{segments !== 1 ? "s" : ""}</span>
-            </label>
-            <div className="admin-sms-quick-templates">
-              <span>Quick fill:</span>
-              <button type="button" onClick={() => setMessage("Your XLINK hotspot account is active. Username: [user] Password: [pass]")}>Credentials</button>
-              <button type="button" onClick={() => setMessage("Your XLINK hotspot package expires in 24 hours. Renew at [portal].")}>Expiry reminder</button>
-              <button type="button" onClick={() => setMessage("XLINK payment of GH₵[amount] received. Your account is now active.")}>Payment confirm</button>
-            </div>
-            <button className="admin-primary-button" type="submit" disabled={sending}>{sending ? "Sending…" : <><Send size={15} /> Send message</>}</button>
-          </form>
-        </section>
-      )}
-
-      {tab === "log" && (
-        <section className="admin-panel">
-          <div className="admin-panel-heading"><h2>Dispatch log</h2><span>Recent outbound SMS</span></div>
-          <div className="admin-table-empty">No messages have been dispatched. SMS delivery logs will appear here once a gateway is configured.</div>
-        </section>
-      )}
-
-      {tab === "settings" && (
-        <section className="admin-panel">
-          <div className="admin-panel-heading"><h2>Notification rules</h2><span>Automated triggers</span></div>
-          <div className="admin-sms-rules-list">
-            {[
-              { label: "Send credentials on purchase", sub: "Automatically deliver login details after a successful payment." },
-              { label: "Package expiry reminder", sub: "Notify customers 24 hours before their package expires." },
-              { label: "Failed payment alert", sub: "Alert admins when a payment fails to process." },
-              { label: "Account blocked notification", sub: "Notify customer when their account is blocked." },
-            ].map((rule) => (
-              <div className="admin-sms-rule-row" key={rule.label}>
-                <div>
-                  <strong>{rule.label}</strong>
-                  <p>{rule.sub}</p>
-                </div>
-                <span className="admin-status-pill admin-status-pill--inactive">Off — no gateway</span>
-              </div>
-            ))}
-          </div>
-        </section>
-      )}
-    </div>
-  );
-}
 
 function formatGatewayAuditDate(value: string | null | undefined): string {
   if (!value) return "—";
@@ -2235,6 +2149,7 @@ function LocalAdminPage({ admin }: { admin: AdminIdentity }) {
 }
 
 function InfoPage({ page }: { page: "how-it-works" | "support" }) {
+  const { t } = useLanguage();
   const [settings, setSettings] = useState<PublicSiteSettings | null>(null);
   const [settingsError, setSettingsError] = useState(false);
 
@@ -2256,16 +2171,16 @@ function InfoPage({ page }: { page: "how-it-works" | "support" }) {
 
   return (
     <div className="info-page">
-      <SiteHeader />
+      <SiteHeader settings={settings} />
       <main className="info-content">
-        <p className="eyebrow"><span /> XLINK HOTSPOT</p>
-        <h1>{page === "how-it-works" ? "How it works" : "Support and payments"}</h1>
+        <p className="eyebrow"><span /> {page === "how-it-works" ? t("how.eyebrow").toUpperCase() : t("support.eyebrow").toUpperCase()}</p>
+        <h1>{page === "how-it-works" ? t("how.title") : t("support.title")}</h1>
         {page === "how-it-works" ? (
           <HowItWorks />
         ) : (
           <>
             <PaymentPanel settings={settings} settingsError={settingsError} />
-            <p className="support-intro">Need a hand? Reach the Xlink Hotspot support team using the configured contact details below.</p>
+            <p className="support-intro">{t("support.subtitle")}</p>
             <CustomerMessageForm />
           </>
         )}
@@ -2276,6 +2191,7 @@ function InfoPage({ page }: { page: "how-it-works" | "support" }) {
 }
 
 function CustomerMessageForm() {
+  const { t } = useLanguage();
   const [name, setName] = useState("");
   const [phone, setPhone] = useState("");
   const [message, setMessage] = useState("");
@@ -2289,13 +2205,13 @@ function CustomerMessageForm() {
     setError(null);
     setSuccess(null);
     try {
-      const result = await sendCustomerMessage({ name, phone, message });
-      setSuccess(result.message);
+      await sendCustomerMessage({ name, phone, message });
+      setSuccess(t("support.sent"));
       setName("");
       setPhone("");
       setMessage("");
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Unable to send your message.");
+      setError(cause instanceof Error ? cause.message : t("support.sendError"));
     } finally {
       setSending(false);
     }
@@ -2306,27 +2222,27 @@ function CustomerMessageForm() {
       <div className="customer-message-heading">
         <MessageSquare size={22} aria-hidden="true" />
         <div>
-          <h2 id="customer-message-title">Send us a message</h2>
-          <p>Leave your contact number and our team can follow up with you.</p>
+          <h2 id="customer-message-title">{t("support.formTitle")}</h2>
+          <p>{t("support.subtitle")}</p>
         </div>
       </div>
       {success && <p className="customer-message-success" role="status">{success}</p>}
       {error && <p className="admin-feedback admin-feedback--error" role="alert">{error}</p>}
       <form className="customer-message-form" onSubmit={submitMessage}>
         <label>
-          Your name
-          <input value={name} onChange={(event) => setName(event.target.value)} maxLength={80} autoComplete="name" required />
+          {t("support.nameLabel")}
+          <input placeholder={t("support.namePlaceholder")} value={name} onChange={(event) => setName(event.target.value)} maxLength={80} autoComplete="name" required />
         </label>
         <label>
-          Phone number
-          <input value={phone} onChange={(event) => setPhone(event.target.value)} type="tel" maxLength={32} autoComplete="tel" required />
+          {t("support.phoneInputLabel")}
+          <input placeholder={t("support.phoneInputPlaceholder")} value={phone} onChange={(event) => setPhone(event.target.value)} type="tel" maxLength={32} autoComplete="tel" required />
         </label>
         <label>
-          Message
-          <textarea value={message} onChange={(event) => setMessage(event.target.value)} minLength={5} maxLength={1500} rows={5} required />
+          {t("support.messageLabel")}
+          <textarea placeholder={t("support.messagePlaceholder")} value={message} onChange={(event) => setMessage(event.target.value)} minLength={5} maxLength={1500} rows={5} required />
         </label>
         <button className="purchase-button" type="submit" disabled={sending}>
-          {sending ? "Sending…" : "Send message"}
+          {sending ? t("support.sending") : t("support.send")}
         </button>
       </form>
     </section>
@@ -2334,6 +2250,7 @@ function CustomerMessageForm() {
 }
 
 function PaymentReturnPage() {
+  const { t } = useLanguage();
   const { search } = useLocation();
   const reference = new URLSearchParams(search).get("reference")?.trim() ?? "";
   const [status, setStatus] = useState<PaymentStatus | null>(null);
@@ -2348,7 +2265,7 @@ function PaymentReturnPage() {
 
     async function poll() {
       if (!reference) {
-        setError("The payment reference is missing.");
+        setError(t("return.missingRefBody"));
         return;
       }
       try {
@@ -2367,7 +2284,7 @@ function PaymentReturnPage() {
         }
       } catch (cause) {
         if (!active) return;
-        setError(cause instanceof Error ? cause.message : "Unable to check payment status.");
+        setError(cause instanceof Error ? cause.message : t("return.errorBody"));
       }
     }
 
@@ -2376,7 +2293,7 @@ function PaymentReturnPage() {
       active = false;
       if (timer) clearTimeout(timer);
     };
-  }, [reference]);
+  }, [reference, t]);
 
   useEffect(() => {
     if (
@@ -2396,16 +2313,14 @@ function PaymentReturnPage() {
       token = null;
     }
     if (!context || !token || !/^[a-f0-9]{64}$/i.test(token)) {
-      setAutoConnectMessage(
-        "Use the Wi-Fi login details in your purchase SMS once it arrives. If it does not arrive, contact support with your reference.",
-      );
+      setAutoConnectMessage(t("return.autoConnectUnavailable"));
       return;
     }
 
     const loginContext: MikroTikLoginContext = context;
     const autoConnectToken = token;
     let active = true;
-    setAutoConnectMessage("Payment confirmed. Connecting this device to Wi-Fi…");
+    setAutoConnectMessage(t("return.autoConnectPending"));
     async function connect() {
       try {
         const credentials = await exchangeAutoConnectToken(
@@ -2434,9 +2349,7 @@ function PaymentReturnPage() {
         } catch {
           // Session storage cleanup is best-effort; the token is one-time on the server.
         }
-        setAutoConnectMessage(
-          "Automatic sign-in did not complete. Use the Wi-Fi login details in your purchase SMS once it arrives, or contact support with your reference.",
-        );
+        setAutoConnectMessage(t("return.autoConnectUnavailable"));
       }
     }
 
@@ -2444,48 +2357,61 @@ function PaymentReturnPage() {
     return () => {
       active = false;
     };
-  }, [reference, status?.status, status?.activationStatus]);
+  }, [reference, status?.status, status?.activationStatus, t]);
 
-  let message = "Checking your payment with the provider…";
+  let message = t("return.loadingBody");
   if (error) message = error;
   else if (status?.status === "success" && status.activationStatus === "active") {
-    message = `Payment confirmed and ${status.packageName} access is active.`;
+    message = `${t("return.successActiveBody")} (${status.packageName})`;
   } else if (status?.status === "success" && status.activationStatus === "failed") {
-    message = "Payment was confirmed, but hotspot access could not be activated. Please contact support with your reference.";
+    message = t("return.successFailedBody");
   } else if (status?.status === "success") {
-    message = "Payment confirmed. Hotspot access is still being activated.";
-  } else if (status?.status === "failed" || status?.status === "cancelled") {
-    message = "Payment was not completed. No hotspot access was activated.";
+    message = t("return.successPendingBody");
+  } else if (status?.status === "failed") {
+    message = t("return.failedBody");
+  } else if (status?.status === "cancelled") {
+    message = t("return.cancelledBody");
   } else if (status?.status === "pending") {
-    message = "Payment is awaiting confirmation. This page will check again shortly.";
+    message = t("return.pendingBody");
   }
   const smsMessage = status?.smsStatus === "sent"
-    ? "SMS request accepted by the provider; handset delivery is not yet confirmed."
+    ? t("return.smsSent")
     : status?.smsStatus === "failed"
-      ? "SMS delivery failed. Please contact support with your payment reference."
+      ? t("return.smsFailed")
       : status?.smsStatus === "not_configured"
-        ? "SMS delivery is not configured yet."
+        ? t("return.smsNotConfigured")
         : status?.smsStatus === "pending" && status?.status === "success"
-          ? "SMS confirmation is being prepared."
+          ? t("return.smsPending")
           : null;
 
   return (
     <div className="info-page">
       <SiteHeader />
       <main className="info-content">
-        <p className="eyebrow"><span /> XLINK HOTSPOT</p>
-        <h1>Payment status</h1>
+        <p className="eyebrow"><span /> {t("return.eyebrow").toUpperCase()}</p>
+        <h1>
+          {error
+            ? t("return.errorTitle")
+            : status?.status === "success"
+              ? t("return.successTitle")
+              : status?.status === "failed"
+                ? t("return.failedTitle")
+                : status?.status === "cancelled"
+                  ? t("return.cancelledTitle")
+                  : t("return.pendingTitle")}
+        </h1>
         <p role={error ? "alert" : "status"}>{message}</p>
         {autoConnectMessage && <p role="status">{autoConnectMessage}</p>}
         {smsMessage && <p role={status?.smsStatus === "failed" ? "alert" : "status"}>{smsMessage}</p>}
-        {status?.reference && <p>Reference: <code>{status.reference}</code></p>}
-        <Link className="purchase-button" to="/">Return to home</Link>
+        {status?.reference && <p>{t("receipt.reference")}: <code>{status.reference}</code></p>}
+        <Link className="purchase-button" to="/">{t("return.backHome")}</Link>
       </main>
     </div>
   );
 }
 
 function HomePage() {
+  const { t } = useLanguage();
   const { search } = useLocation();
   const [previewSettings] = useState<PublicSiteSettings | null>(() => readPortalPreviewSettings());
   const [packages, setPackages] = useState<HotspotPackage[]>([]);
@@ -2562,8 +2488,8 @@ function HomePage() {
       />
     ),
     packages: settings?.packageDisplayEnabled === false ? (
-      <section className="portal-packages-hidden" aria-label="Packages">
-        Package offers are currently unavailable. Please check back soon.
+      <section className="portal-packages-hidden" aria-label={t("nav.packages")}>
+        {t("packages.disabled")}
       </section>
     ) : (
       <PackagesSection
@@ -2580,7 +2506,7 @@ function HomePage() {
     <div className="home-shell">
       {previewSettings && (
         <div className="portal-preview-banner" role="status">
-          Previewing unsaved portal changes
+          {t("hero.previewMessage")}
         </div>
       )}
       <SiteHeader settings={settings} />
@@ -2620,19 +2546,33 @@ function ScrollToTop() {
 }
 
 export default function App() {
+  const [defaultLanguage, setDefaultLanguage] = useState<"en" | "fr" | undefined>(undefined);
+
+  useEffect(() => {
+    fetchSiteSettings()
+      .then((settings) => {
+        if (settings.defaultLanguage === "fr" || settings.defaultLanguage === "en") {
+          setDefaultLanguage(settings.defaultLanguage);
+        }
+      })
+      .catch(() => {});
+  }, []);
+
   return (
-    <AdminAuthProvider>
-      <ScrollToTop />
-      <Routes>
-        <Route path="/" element={<HomePage />} />
-        <Route path="/how-it-works" element={<InfoPage page="how-it-works" />} />
-        <Route path="/support" element={<InfoPage page="support" />} />
-        <Route path="/payment/return" element={<PaymentReturnPage />} />
-        <Route path="/login" element={<LoginPage />} />
-        <Route path="/admin/login" element={<AdminLoginPage />} />
-        <Route path="/admin/*" element={<AdminRoot />} />
-        <Route path="*" element={<Navigate to="/" replace />} />
-      </Routes>
-    </AdminAuthProvider>
+    <LanguageProvider defaultLanguage={defaultLanguage}>
+      <AdminAuthProvider>
+        <ScrollToTop />
+        <Routes>
+          <Route path="/" element={<HomePage />} />
+          <Route path="/how-it-works" element={<InfoPage page="how-it-works" />} />
+          <Route path="/support" element={<InfoPage page="support" />} />
+          <Route path="/payment/return" element={<PaymentReturnPage />} />
+          <Route path="/login" element={<LoginPage />} />
+          <Route path="/admin/login" element={<AdminLoginPage />} />
+          <Route path="/admin/*" element={<AdminRoot />} />
+          <Route path="*" element={<Navigate to="/" replace />} />
+        </Routes>
+      </AdminAuthProvider>
+    </LanguageProvider>
   );
 }

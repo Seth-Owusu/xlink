@@ -18,6 +18,11 @@ import {
   extractHotspotAccountIdentity,
   syncPaidHotspotAccount,
 } from "./hotspotAccounts.js";
+import {
+  buildAutomatedSms,
+  formatSmsAmount,
+  normalizeLanguage,
+} from "./smsTemplates.js";
 
 const paystackBaseUrl = "https://api.paystack.co";
 
@@ -82,10 +87,12 @@ export function createPaymentRouter({
       Router.findOne({ _id: id, enabled: true, vendor: "mikrotik" }).lean(),
   },
   customerRepository = {
-    findOrCreate: (phoneNumber) =>
+    findOrCreate: (phoneNumber, preferredLanguage = "en") =>
       Customer.findOneAndUpdate(
         { phoneNumber },
-        { $setOnInsert: { phoneNumber, status: "active" } },
+        {
+          $setOnInsert: { phoneNumber, status: "active", preferredLanguage: normalizeLanguage(preferredLanguage) },
+        },
         { returnDocument: "after", upsert: true, setDefaultsOnInsert: true },
       ),
   },
@@ -101,6 +108,9 @@ export function createPaymentRouter({
   },
   accessProvisioning,
   smsSender,
+  smsService = null,
+  notificationService = null,
+  getSettings = null,
   paystackSecretKey = process.env.PAYSTACK_SECRET_KEY,
   credentialEncryptionKey = process.env.ACCESS_CREDENTIAL_ENCRYPTION_KEY,
   callbackUrl = process.env.PAYSTACK_CALLBACK_URL,
@@ -117,11 +127,12 @@ export function createPaymentRouter({
         buyingForSomeoneElse,
         email,
         autoConnectToken,
+        language,
       } = request.body ?? {};
       const suppliedEmail = typeof email === "string" ? email.trim() : "";
       if (
         Object.keys(request.body ?? {}).some((key) =>
-          !["packageId", "phone", "recipientPhone", "buyingForSomeoneElse", "email", "autoConnectToken"].includes(key),
+          !["packageId", "phone", "recipientPhone", "buyingForSomeoneElse", "email", "autoConnectToken", "language"].includes(key),
         ) ||
         typeof packageId !== "string" ||
         !mongoose.isValidObjectId(packageId) ||
@@ -129,6 +140,7 @@ export function createPaymentRouter({
         typeof buyingForSomeoneElse !== "boolean" ||
         (buyingForSomeoneElse && typeof recipientPhone !== "string") ||
         (recipientPhone !== undefined && typeof recipientPhone !== "string") ||
+        (language !== undefined && !["en", "fr"].includes(language)) ||
         (autoConnectToken !== undefined &&
           (typeof autoConnectToken !== "string" || !/^[a-f0-9]{64}$/i.test(autoConnectToken))) ||
         (email !== undefined && email !== null && typeof email !== "string") ||
@@ -137,6 +149,7 @@ export function createPaymentRouter({
       ) {
         throw new HttpError(400, "Provide a valid package, buyer mobile number, and purchase recipient.");
       }
+      const preferredLanguage = normalizeLanguage(language);
 
       const buyerPhone = normalizeGhanaPhone(phone);
       const accessPhone = buyingForSomeoneElse
@@ -199,7 +212,22 @@ export function createPaymentRouter({
         throw new HttpError(500, "Customer compensation settings are invalid.");
       }
 
-      const customer = await customerRepository.findOrCreate(accessPhone);
+      const customer = await customerRepository.findOrCreate(accessPhone, preferredLanguage);
+      if (customer && language && customer.preferredLanguage !== preferredLanguage && typeof customer.save === "function") {
+        customer.preferredLanguage = preferredLanguage;
+        await customer.save().catch(() => {});
+      }
+      if (notificationService && customer?.createdAt && Date.now() - new Date(customer.createdAt).getTime() < 5000) {
+        void notificationService.create({
+          type: "customer_new",
+          severity: "low",
+          title: "New customer registered",
+          message: `Customer ${accessPhone} (${preferredLanguage.toUpperCase()}) initiated a checkout for ${plan.name}.`,
+          link: "/admin/customers",
+          metadata: { customerId: String(customer._id ?? customer.id), phoneNumber: accessPhone, preferredLanguage },
+          dedupeKey: `customer-new-${String(customer._id ?? customer.id)}`,
+        });
+      }
       const reference = `XL-${Date.now()}-${randomBytes(8).toString("hex")}`;
       const transaction = await paymentRepository.create({
         reference,
@@ -216,6 +244,7 @@ export function createPaymentRouter({
         amountPesewas: plan.pricePesewas,
         compensationRatePercent,
         compensationPesewas: 0,
+        preferredLanguage,
         ...(autoConnectToken
           ? {
               autoConnectTokenHash: createHash("sha256")
@@ -250,6 +279,7 @@ export function createPaymentRouter({
               recipientPhone: accessPhone,
               buyingForSomeoneElse,
               packageId: String(plan._id ?? plan.id),
+              language: preferredLanguage,
             },
           }),
           signal: AbortSignal.timeout(10000),
@@ -493,8 +523,11 @@ export function createPaymentRouter({
         const smsStatus = await sendPurchaseSms({
           transaction,
           smsSender,
+          smsService,
           paymentRepository,
           credentialEncryptionKey,
+          notificationService,
+          getSettings,
         });
         response.status(200).json({
           received: true,
@@ -610,9 +643,39 @@ export function createPaymentRouter({
       const smsStatus = await sendPurchaseSms({
         transaction: { ...paidTransaction, activationStatus },
         smsSender,
+        smsService,
         paymentRepository,
         credentialEncryptionKey,
+        notificationService,
+        getSettings,
       });
+      if (notificationService) {
+        const txLang = normalizeLanguage(paidTransaction.preferredLanguage);
+        void notificationService.create({
+          type: "payment_success",
+          severity: "low",
+          title: "Payment confirmed",
+          message: `${paidTransaction.packageSnapshot.name} paid (${formatSmsAmount(paidTransaction.amountPesewas, txLang)}) by ${paidTransaction.buyerPhone}. Ref: ${paidTransaction.reference}.`,
+          link: "/admin/payments",
+          metadata: {
+            reference: paidTransaction.reference,
+            amountPesewas: paidTransaction.amountPesewas,
+            language: txLang,
+          },
+          dedupeKey: `payment-success-${paidTransaction.reference}`,
+        });
+        if (activationStatus !== "active") {
+          void notificationService.create({
+            type: "activation",
+            severity: "high",
+            title: "Hotspot activation failed",
+            message: `Payment ${paidTransaction.reference} succeeded, but router activation needs attention.`,
+            link: "/admin/payments",
+            metadata: { reference: paidTransaction.reference, activationUncertain },
+            dedupeKey: `activation-failed-${paidTransaction.reference}`,
+          });
+        }
+      }
       response.status(200).json({
         received: true,
         activated: activationStatus === "active",
@@ -647,13 +710,17 @@ function isValidPaystackSignature(body, signature, secret) {
   return received.length === expected.length && timingSafeEqual(received, expected);
 }
 
-async function sendPurchaseSms({ transaction, smsSender, paymentRepository, credentialEncryptionKey }) {
+async function sendPurchaseSms({
+  transaction,
+  smsSender,
+  smsService,
+  paymentRepository,
+  credentialEncryptionKey,
+  notificationService,
+  getSettings,
+}) {
   const transactionId = transaction._id ?? transaction.id;
   if (transaction.smsStatus === "sent") return "sent";
-  if (!smsSender || typeof smsSender.send !== "function") {
-    await paymentRepository.markSms(transactionId, "not_configured", "sms_provider_not_configured");
-    return "not_configured";
-  }
 
   const recipientPhone = transaction.recipientPhone ?? transaction.buyerPhone;
   if (typeof recipientPhone !== "string" || !/^\+233\d{9}$/.test(recipientPhone)) {
@@ -661,6 +728,16 @@ async function sendPurchaseSms({ transaction, smsSender, paymentRepository, cred
     return "failed";
   }
 
+  const language = normalizeLanguage(transaction.preferredLanguage);
+  let settings = null;
+  if (typeof getSettings === "function") {
+    try {
+      settings = await getSettings();
+    } catch {
+      settings = null;
+    }
+  }
+  const brand = settings?.portalName || settings?.businessName || "XLINK HOTSPOT";
   const credentials = transaction.accessCredentialsEncrypted
     ? decryptAccessCredentials(
         transaction.accessCredentialsEncrypted,
@@ -668,12 +745,71 @@ async function sendPurchaseSms({ transaction, smsSender, paymentRepository, cred
         transaction.reference,
       )
     : null;
-  const credentialText = credentials
-    ? ` Wi-Fi login: username ${credentials.username}, password ${credentials.password}.`
-    : "";
-  const accessMessage = transaction.activationStatus === "active"
-    ? `${transaction.packageSnapshot.name} purchase confirmed and Wi-Fi access is active.${credentialText} Reference: ${transaction.reference}.`
-    : `Payment for ${transaction.packageSnapshot.name} is confirmed. Wi-Fi access is still being activated.${credentialText} Reference: ${transaction.reference}.`;
+
+  const accessMessage = credentials
+    ? buildAutomatedSms({
+        templates: settings?.smsTemplates,
+        key: "login_credentials",
+        language,
+        variables: {
+          brand,
+          packageName: transaction.packageSnapshot.name,
+          username: credentials.username,
+          password: credentials.password,
+          reference: transaction.reference,
+        },
+      })
+    : buildAutomatedSms({
+        templates: settings?.smsTemplates,
+        key: "payment_success",
+        language,
+        variables: {
+          brand,
+          packageName: transaction.packageSnapshot.name,
+          amount: formatSmsAmount(transaction.amountPesewas, language),
+          reference: transaction.reference,
+        },
+      });
+
+  if (smsService) {
+    try {
+      const outcome = await smsService.sendSingle({
+        to: recipientPhone,
+        message: accessMessage,
+        language,
+        customerId: transaction.customerId ?? null,
+        templateKey: credentials ? "login_credentials" : "payment_success",
+        category: "purchase",
+        source: "automated",
+        reference: transaction.reference,
+        idempotencyKey: transaction.reference,
+      });
+      const status = outcome?.record?.status;
+      if (status === "sent") {
+        await paymentRepository.markSms(transactionId, "sent");
+        return "sent";
+      }
+      if (status === "not_configured") {
+        await paymentRepository.markSms(transactionId, "not_configured", "sms_provider_not_configured");
+        return "not_configured";
+      }
+      await paymentRepository.markSms(transactionId, "failed", "sms_delivery_failed");
+      return "failed";
+    } catch (error) {
+      console.error("Purchase confirmation SMS could not be sent.", {
+        transactionId: String(transactionId),
+        error: error instanceof Error ? error.name : "Error",
+      });
+      await paymentRepository.markSms(transactionId, "failed", "sms_delivery_failed");
+      return "failed";
+    }
+  }
+
+  if (!smsSender || typeof smsSender.send !== "function") {
+    await paymentRepository.markSms(transactionId, "not_configured", "sms_provider_not_configured");
+    return "not_configured";
+  }
+
   try {
     const result = await smsSender.send({
       to: recipientPhone,
@@ -691,6 +827,17 @@ async function sendPurchaseSms({ transaction, smsSender, paymentRepository, cred
       error: error instanceof Error ? error.name : "Error",
     });
     await paymentRepository.markSms(transactionId, "failed", "sms_delivery_failed");
+    if (notificationService) {
+      void notificationService.create({
+        type: "sms_failed",
+        severity: "medium",
+        title: "Purchase SMS failed",
+        message: `Could not send ${language.toUpperCase()} purchase SMS to ${recipientPhone} for ref ${transaction.reference}.`,
+        link: "/admin/sms?tab=history",
+        metadata: { reference: transaction.reference, recipientPhone, language },
+        dedupeKey: `sms-failed-${transaction.reference}`,
+      });
+    }
     return "failed";
   }
 }

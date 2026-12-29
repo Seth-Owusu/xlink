@@ -694,8 +694,74 @@ export async function getAdminStaff(): Promise<{ staff: Array<Record<string, unk
   return adminDataRequest("/staff");
 }
 
-export async function getAdminNotifications(): Promise<{ notifications: Array<{ severity: string; title: string; count: number }> }> {
-  return adminDataRequest("/notifications");
+export interface AdminNotificationItem {
+  id: string;
+  type: string;
+  severity: "low" | "medium" | "high" | "critical" | string;
+  title: string;
+  message?: string;
+  link?: string;
+  read?: boolean;
+  archived?: boolean;
+  count?: number;
+  createdAt?: string;
+  source?: string;
+  metadata?: Record<string, unknown> | null;
+}
+
+export interface AdminNotificationsResponse {
+  notifications: AdminNotificationItem[];
+  unreadCount?: number;
+  total?: number;
+  archivedCount?: number;
+}
+
+export async function getAdminNotifications(params: {
+  filter?: "all" | "unread" | "urgent" | "archived";
+  category?: string;
+  limit?: number;
+} = {}): Promise<AdminNotificationsResponse> {
+  const query = new URLSearchParams();
+  if (params.filter && params.filter !== "all") query.set("filter", params.filter);
+  if (params.category && params.category !== "all") query.set("category", params.category);
+  if (params.limit !== undefined) query.set("limit", String(params.limit));
+  const suffix = query.toString() ? `?${query.toString()}` : "";
+  return adminDataRequest(`/notifications${suffix}`);
+}
+
+export async function markAllAdminNotificationsRead(): Promise<{ updated: number; unreadCount: number }> {
+  return adminDataRequest("/notifications/mark-all-read", { method: "POST" });
+}
+
+export async function archiveAdminNotification(id: string, archived = true): Promise<{ notification: AdminNotificationItem }> {
+  return adminDataRequest(`/notifications/${encodeURIComponent(id)}/archive`, {
+    method: "PATCH",
+    body: JSON.stringify({ archived }),
+  });
+}
+
+export function subscribeAdminNotificationsStream(
+  onUpdate: (payload: { unreadCount: number; timestamp: number }) => void,
+  onError?: () => void,
+): () => void {
+  const url = getPublicApiUrl("/api/admin/data/notifications/stream");
+  const eventSource = new EventSource(url, { withCredentials: true });
+  eventSource.addEventListener("notifications", (event) => {
+    try {
+      const data = JSON.parse(event.data) as { unreadCount?: number; timestamp?: number };
+      if (typeof data.unreadCount === "number") {
+        onUpdate({ unreadCount: data.unreadCount, timestamp: data.timestamp ?? Date.now() });
+      }
+    } catch {
+      // Ignore malformed SSE event payload.
+    }
+  });
+  eventSource.onerror = () => {
+    if (onError) onError();
+  };
+  return () => {
+    eventSource.close();
+  };
 }
 
 export interface AdminNetworkRouterStatus {
@@ -860,6 +926,228 @@ export async function markAdminCustomerMessageRead(id: string): Promise<void> {
     method: "PATCH",
     body: JSON.stringify({ read: true }),
   });
+}
+
+export async function updateAdminCustomer(
+  id: string,
+  patch: {
+    status?: "active" | "disabled";
+    phoneNumber?: string;
+    name?: string;
+    preferredLanguage?: "en" | "fr";
+  },
+): Promise<{ customer: Record<string, unknown> }> {
+  return adminDataRequest(`/customers/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    body: JSON.stringify(patch),
+  });
+}
+
+export interface AdminSmsStatus {
+  provider: string;
+  configured: boolean;
+  status: "configured" | "not_configured" | string;
+  vasKeyConfigured: boolean;
+  senderIdConfigured: boolean;
+  deliveryConfirmationSupported: boolean;
+  balanceCheckSupported: boolean;
+  costReportingSupported: boolean;
+  limitations: string[];
+  permissions: {
+    allowAdministratorSend: boolean;
+    allowSupportSend: boolean;
+    allowBulkSend: boolean;
+    canSendIndividual: boolean;
+    canSendBulk: boolean;
+    canManageTemplates: boolean;
+  };
+  lowSmsBalanceThreshold: number;
+}
+
+export interface AdminSmsUsage {
+  total: number;
+  sent: number;
+  delivered: number;
+  failed: number;
+  queued: number;
+  notConfigured: number;
+  todayCount: number;
+  monthCount: number;
+  estimatedSegments: number;
+  byLanguage: { en: number; fr: number };
+  bySource: { individual: number; bulk: number; automated: number };
+  totalKnownCost: number | null;
+  balanceSupported: boolean;
+  costReportingSupported: boolean;
+}
+
+export interface AdminSmsTemplate {
+  key: string;
+  category: "automated" | "admin" | string;
+  label: string;
+  variables: string[];
+  en: string;
+  fr: string;
+}
+
+export interface AdminSmsCustomer {
+  id: string;
+  phoneNumber: string;
+  name: string;
+  preferredLanguage: "en" | "fr";
+  status: string;
+  activeSessions: number;
+  purchaseCount: number;
+  hasPaid: boolean;
+  hasFailedPayment?: boolean;
+  latestPackageId: string;
+  latestPackageName: string;
+  latestReference: string;
+  latestExpiresAt: string;
+  createdAt?: string;
+}
+
+export interface AdminSmsRecord {
+  id: string;
+  recipientPhone: string;
+  customerId: string | null;
+  customerName: string;
+  message: string;
+  language: "en" | "fr";
+  templateKey: string;
+  category: string;
+  source: "individual" | "bulk" | "automated" | string;
+  batchId: string | null;
+  reference: string | null;
+  status: "queued" | "sent" | "delivered" | "failed" | "not_configured" | string;
+  provider: string;
+  providerReference: string | null;
+  deliveryConfirmationSupported: boolean;
+  failureReason: string;
+  attemptCount: number;
+  costAmount: number | null;
+  costCurrency: string | null;
+  sentByEmail: string;
+  sentAt: string | null;
+  createdAt: string;
+}
+
+export interface AdminSmsBulkPreview {
+  count: number;
+  enCount: number;
+  frCount: number;
+  recipients: AdminSmsCustomer[];
+}
+
+export interface AdminSmsBulkFilters {
+  search?: string;
+  subscription?: "all" | "active" | "expired";
+  packageId?: string;
+  paymentStatus?: "all" | "paid" | "unpaid" | "failed";
+  language?: "all" | "en" | "fr";
+}
+
+export async function getAdminSmsStatus(): Promise<AdminSmsStatus> {
+  return adminDataRequest("/sms/status");
+}
+
+export async function getAdminSmsUsage(): Promise<AdminSmsUsage> {
+  return adminDataRequest("/sms/usage");
+}
+
+export async function getAdminSmsTemplates(): Promise<{ templates: AdminSmsTemplate[] }> {
+  return adminDataRequest("/sms/templates");
+}
+
+export async function updateAdminSmsTemplates(templates: Array<{ key: string; en: string; fr: string; label?: string }>): Promise<{ templates: AdminSmsTemplate[] }> {
+  return adminDataRequest("/sms/templates", {
+    method: "PUT",
+    body: JSON.stringify({ templates }),
+  });
+}
+
+export async function getAdminSmsCustomers(params: AdminSmsBulkFilters = {}): Promise<{ customers: AdminSmsCustomer[]; count: number }> {
+  const query = new URLSearchParams();
+  if (params.search) query.set("search", params.search);
+  if (params.subscription && params.subscription !== "all") query.set("subscription", params.subscription);
+  if (params.packageId && params.packageId !== "all") query.set("packageId", params.packageId);
+  if (params.paymentStatus && params.paymentStatus !== "all") query.set("paymentStatus", params.paymentStatus);
+  if (params.language && params.language !== "all") query.set("language", params.language);
+  const suffix = query.toString() ? `?${query.toString()}` : "";
+  return adminDataRequest(`/sms/customers${suffix}`);
+}
+
+export async function sendAdminSms(input: {
+  customerId?: string | null;
+  phone?: string;
+  customerName?: string;
+  message: string;
+  language: "en" | "fr" | "customer";
+  templateKey?: string;
+  idempotencyKey: string;
+}): Promise<{ duplicate?: boolean; record: AdminSmsRecord }> {
+  return adminDataRequest("/sms/send", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export async function previewAdminBulkSms(input: {
+  filters: AdminSmsBulkFilters;
+  selectedCustomerIds?: string[];
+}): Promise<AdminSmsBulkPreview> {
+  return adminDataRequest("/sms/bulk/preview", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export async function sendAdminBulkSms(input: {
+  filters: AdminSmsBulkFilters;
+  selectedCustomerIds?: string[];
+  selectAllMatching: boolean;
+  languageMode: "customer" | "en" | "fr";
+  templateKey?: string;
+  messageEn: string;
+  messageFr: string;
+  confirmed: true;
+  idempotencyKey: string;
+}): Promise<{
+  duplicate?: boolean;
+  batch: {
+    batchId: string;
+    recipientCount: number;
+    sentCount: number;
+    failedCount: number;
+    queuedCount?: number;
+    notConfiguredCount?: number;
+    status: string;
+  };
+  results?: AdminSmsRecord[];
+}> {
+  return adminDataRequest("/sms/bulk", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export async function getAdminSmsHistory(params: {
+  search?: string;
+  status?: string;
+  language?: string;
+  source?: string;
+  page?: number;
+  limit?: number;
+} = {}): Promise<{ items: AdminSmsRecord[]; total: number; page: number; limit: number; pages: number }> {
+  const query = new URLSearchParams();
+  if (params.search) query.set("search", params.search);
+  if (params.status && params.status !== "all") query.set("status", params.status);
+  if (params.language && params.language !== "all") query.set("language", params.language);
+  if (params.source && params.source !== "all") query.set("source", params.source);
+  if (params.page) query.set("page", String(params.page));
+  if (params.limit) query.set("limit", String(params.limit));
+  const suffix = query.toString() ? `?${query.toString()}` : "";
+  return adminDataRequest(`/sms/history${suffix}`);
 }
 
 export interface LiveDevice {

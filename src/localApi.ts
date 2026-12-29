@@ -181,6 +181,7 @@ export async function createLocalPurchase(
   phone: string,
   promotionCode?: string,
   recipientPhone?: string,
+  language?: "en" | "fr",
 ): Promise<LocalPurchaseResult> {
   return requestJson("/api/local/checkout", {
     method: "POST",
@@ -189,6 +190,7 @@ export async function createLocalPurchase(
       phone,
       ...(promotionCode ? { promotionCode } : {}),
       ...(recipientPhone ? { recipientPhone } : {}),
+      ...(language ? { language } : {}),
     }),
   });
 }

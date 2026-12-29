@@ -80,6 +80,8 @@ export function createApp({
   compensationSettingsRepository,
   accessProvisioning,
   smsSender,
+  smsService = null,
+  notificationService = null,
   paystackSecretKey = process.env.PAYSTACK_SECRET_KEY,
   credentialEncryptionKey = process.env.ACCESS_CREDENTIAL_ENCRYPTION_KEY,
   paystackCallbackUrl = process.env.PAYSTACK_CALLBACK_URL,
@@ -157,7 +159,7 @@ export function createApp({
         callback(null, {
           origin: true,
           credentials: true,
-          methods: ["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+          methods: ["GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"],
           allowedHeaders: ["Accept", "Content-Type"],
         });
         return;
@@ -179,6 +181,9 @@ export function createApp({
       compensationSettingsRepository,
       accessProvisioning,
       smsSender,
+      smsService,
+      notificationService,
+      getSettings: publicSettingsRepository,
       paystackSecretKey,
       credentialEncryptionKey,
       callbackUrl: paystackCallbackUrl,
@@ -301,6 +306,10 @@ export function createApp({
           phone: settings.supportPhone ?? settings.support?.phone ?? "",
           hours: settings.supportHours ?? settings.support?.hours ?? "",
         },
+        defaultLanguage: settings.defaultLanguage === "fr" ? "fr" : "en",
+        supportedLanguages: Array.isArray(settings.supportedLanguages) && settings.supportedLanguages.length > 0
+          ? settings.supportedLanguages.filter((lang) => lang === "en" || lang === "fr")
+          : ["en", "fr"],
         ...(Array.isArray(settings.paymentMethods)
           ? { paymentMethods: settings.paymentMethods }
           : {}),
@@ -393,6 +402,8 @@ export function createApp({
       credentialEncryptionKey,
       liveMonitorService,
       routerGatewayService,
+      smsService,
+      notificationService,
       devStorage: devStorage ?? (developmentData ? { devData: developmentData } : null),
     }),
   );

@@ -23,6 +23,11 @@ import { RouterGatewayAgentStatus } from "./models/RouterGatewayAgentStatus.js";
 import { HotspotAccount } from "./models/HotspotAccount.js";
 import { Transaction } from "./models/Transaction.js";
 import { RouterGatewayJob } from "./models/RouterGatewayJob.js";
+import { Notification } from "./models/Notification.js";
+import { SmsMessage } from "./models/SmsMessage.js";
+import { SmsBatch } from "./models/SmsBatch.js";
+import { createNotificationService } from "./notificationService.js";
+import { createSmsService } from "./smsService.js";
 import {
   createMongoConnectorNonceRepository,
   createMongoRouterCommandRepository,
@@ -314,6 +319,34 @@ try {
     accessProvisioning,
   });
   const smsSender = createMoolreSmsSender();
+  const loadSettingsForServices = storage
+    ? () => storage.localRepository.getWorkspace().then((workspace) => workspace.settings)
+    : () => SiteSettings.findOne({ key: "default" }).lean();
+  const notificationService = createNotificationService({
+    NotificationModel: hasMongoConnection ? Notification : null,
+    devStorage: storage ?? null,
+    getSettings: loadSettingsForServices,
+  });
+  const smsService = createSmsService({
+    smsSender,
+    SmsMessageModel: hasMongoConnection ? SmsMessage : null,
+    SmsBatchModel: hasMongoConnection ? SmsBatch : null,
+    devStorage: storage ?? null,
+    notificationService,
+    getSettings: loadSettingsForServices,
+  });
+
+  if (hasMongoConnection) {
+    await Promise.all([
+      Notification.createIndexes(),
+      SmsMessage.createIndexes(),
+      SmsBatch.createIndexes(),
+    ]).catch((indexErr) => {
+      console.warn("Could not ensure notification/SMS indexes.", {
+        message: indexErr instanceof Error ? indexErr.message : String(indexErr),
+      });
+    });
+  }
 
   const __dirname = path.dirname(fileURLToPath(import.meta.url));
   const staticDir = path.resolve(__dirname, "../dist");
@@ -329,9 +362,7 @@ try {
     ...(storage ?? {}),
     databaseType,
     localRepository: storage?.localRepository,
-    publicSettingsRepository: storage
-      ? () => storage.localRepository.getWorkspace().then((workspace) => workspace.settings)
-      : () => SiteSettings.findOne({ key: "default" }).lean(),
+    publicSettingsRepository: loadSettingsForServices,
     isDatabaseReady: () => storage
       ? true
       : mongoose.connection.readyState === 1,
@@ -340,6 +371,8 @@ try {
     paymentRouterId: config.routerConnectorRouterId,
     accessProvisioning,
     smsSender,
+    smsService,
+    notificationService,
     liveMonitorService,
     routerConnectorRouter,
     routerGatewayAgentRouter,
@@ -354,7 +387,11 @@ try {
   });
   setInterval(() => {}, 1000 * 60 * 60);
   if (hasMongoConnection) {
-    startAccountExpiryWorker({ accessProvisioning });
+    startAccountExpiryWorker({
+      accessProvisioning,
+      smsService,
+      notificationService,
+    });
   }
   if (hasMongoConnection && durableCommandRepository) {
     const leaseSweepTimer = setInterval(() => {

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { Link } from "react-router-dom";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -6,6 +7,7 @@ import {
   Plus,
   Printer,
   Search,
+  Send,
   Ticket,
   Users,
   X,
@@ -23,6 +25,7 @@ import {
   getAdminPackages,
   getAdminTransactions,
   getAdminVouchers,
+  updateAdminCustomer,
   updateAdminPackage,
   type AdminIdentity,
   type AdminPackage,
@@ -79,7 +82,8 @@ export function CustomersPage() {
     const q = search.trim().toLowerCase();
     return customers.filter((row) => {
       const phone = String(row.phoneNumber ?? "").toLowerCase();
-      const matchQuery = !q || phone.includes(q);
+      const name = String(row.name ?? "").toLowerCase();
+      const matchQuery = !q || phone.includes(q) || name.includes(q);
       const matchFilter = filter === "all" || String(row.status) === filter;
       return matchQuery && matchFilter;
     });
@@ -97,6 +101,32 @@ export function CustomersPage() {
       await loadAll();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Unable to update customer access.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function updateCustomerProfile(
+    customerId: string,
+    patch: { preferredLanguage?: "en" | "fr"; name?: string },
+  ) {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const result = await updateAdminCustomer(customerId, patch);
+      const updated = result.customer;
+      setCustomers((current) =>
+        current.map((item) =>
+          String(item.id) === customerId ? { ...item, ...updated } : item,
+        ),
+      );
+      setSelected((current) =>
+        current && String(current.id) === customerId ? { ...current, ...updated } : current,
+      );
+      setNotice("Customer preferences updated.");
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Unable to update customer preferences.");
     } finally {
       setBusy(false);
     }
@@ -137,7 +167,7 @@ export function CustomersPage() {
             className="xl-input xl-input--search"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search by phone number"
+            placeholder="Search by phone number or name"
             aria-label="Search customers"
           />
         </div>
@@ -175,7 +205,8 @@ export function CustomersPage() {
             <table className="xl-table">
               <thead>
                 <tr>
-                  <th>Phone number</th>
+                  <th>Customer</th>
+                  <th>Language</th>
                   <th>Status</th>
                   <th className="xl-num">Orders</th>
                   <th className="xl-num">Total spent</th>
@@ -185,29 +216,46 @@ export function CustomersPage() {
                 </tr>
               </thead>
               <tbody>
-                {filtered.map((row) => (
-                  <tr key={String(row.id)}>
-                    <td><strong>{String(row.phoneNumber ?? "—")}</strong></td>
-                    <td>
-                      <span className={`xl-status xl-status--${statusTone(row.status)}`}>
-                        {plainStatusLabel(row.status)}
-                      </span>
-                    </td>
-                    <td className="xl-num">{String(row.purchaseCount ?? 0)}</td>
-                    <td className="xl-num"><strong>{formatGhs(Number(row.totalPesewas ?? 0))}</strong></td>
-                    <td>
-                      <span className={`xl-status xl-status--${Number(row.activeSessions ?? 0) > 0 ? "ok" : "neutral"}`}>
-                        {Number(row.activeSessions ?? 0)} active
-                      </span>
-                    </td>
-                    <td>{formatDateTime(String(row.createdAt ?? ""))}</td>
-                    <td>
-                      <button type="button" className="xl-btn xl-btn--sm" onClick={() => setSelected(row)}>
-                        View
-                      </button>
-                    </td>
-                  </tr>
-                ))}
+                {filtered.map((row) => {
+                  const lang = String(row.preferredLanguage ?? "en").toLowerCase() === "fr" ? "fr" : "en";
+                  const name = String(row.name ?? "").trim();
+                  return (
+                    <tr key={String(row.id)}>
+                      <td>
+                        <strong>{name || String(row.phoneNumber ?? "—")}</strong>
+                        {name && <span className="xl-cell-sub xl-mono">{String(row.phoneNumber ?? "")}</span>}
+                      </td>
+                      <td>{lang.toUpperCase()}</td>
+                      <td>
+                        <span className={`xl-status xl-status--${statusTone(row.status)}`}>
+                          {plainStatusLabel(row.status)}
+                        </span>
+                      </td>
+                      <td className="xl-num">{String(row.purchaseCount ?? 0)}</td>
+                      <td className="xl-num"><strong>{formatGhs(Number(row.totalPesewas ?? 0))}</strong></td>
+                      <td>
+                        <span className={`xl-status xl-status--${Number(row.activeSessions ?? 0) > 0 ? "ok" : "neutral"}`}>
+                          {Number(row.activeSessions ?? 0)} active
+                        </span>
+                      </td>
+                      <td>{formatDateTime(String(row.createdAt ?? ""))}</td>
+                      <td>
+                        <div className="xl-row-actions">
+                          <button type="button" className="xl-btn xl-btn--sm" onClick={() => setSelected(row)}>
+                            View
+                          </button>
+                          <Link
+                            className="xl-btn xl-btn--sm"
+                            to={`/admin/sms?customerId=${encodeURIComponent(String(row.id))}`}
+                            aria-label={`Send SMS to ${String(row.phoneNumber ?? "customer")}`}
+                          >
+                            <Send size={13} aria-hidden="true" />
+                          </Link>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -229,9 +277,42 @@ export function CustomersPage() {
 
             <dl className="xl-kv-grid">
               <div><dt>Status</dt><dd>{plainStatusLabel(selected.status)}</dd></div>
+              <div>
+                <dt>Preferred language</dt>
+                <dd>
+                  <select
+                    className="xl-select"
+                    style={{ width: "auto", minWidth: 110, marginTop: 4 }}
+                    aria-label="Customer preferred language"
+                    disabled={busy}
+                    value={String(selected.preferredLanguage ?? "en") === "fr" ? "fr" : "en"}
+                    onChange={(e) =>
+                      void updateCustomerProfile(String(selected.id), {
+                        preferredLanguage: e.target.value === "fr" ? "fr" : "en",
+                      })
+                    }
+                  >
+                    <option value="en">English (EN)</option>
+                    <option value="fr">French (FR)</option>
+                  </select>
+                </dd>
+              </div>
               <div><dt>Total orders</dt><dd>{String(selected.purchaseCount ?? 0)}</dd></div>
               <div><dt>Total spent</dt><dd>{formatGhs(Number(selected.totalPesewas ?? 0))}</dd></div>
               <div><dt>Active sessions</dt><dd>{String(selected.activeSessions ?? 0)}</dd></div>
+              <div>
+                <dt>Quick action</dt>
+                <dd>
+                  <Link
+                    className="xl-btn xl-btn--sm"
+                    to={`/admin/sms?customerId=${encodeURIComponent(String(selected.id))}`}
+                    onClick={() => setSelected(null)}
+                  >
+                    <Send size={13} aria-hidden="true" />
+                    Send SMS
+                  </Link>
+                </dd>
+              </div>
             </dl>
 
             <div className="xl-panel xl-panel--flush">

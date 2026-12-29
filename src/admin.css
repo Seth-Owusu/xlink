@@ -1641,3 +1641,309 @@ a.xl-kpi:hover {
     transition: none !important;
   }
 }
+
+/* ---------- Notification Centre Bell Dropdown ---------- */
+.xl-notif-wrap {
+  position: relative;
+}
+
+.xl-notif-trigger {
+  cursor: pointer;
+}
+
+.xl-notif-dropdown {
+  position: fixed;
+  top: 56px;
+  right: 16px;
+  width: min(390px, calc(100vw - 24px));
+  max-height: min(560px, calc(100vh - 80px));
+  display: flex;
+  flex-direction: column;
+  background: var(--xl-surface);
+  border: 1px solid var(--xl-line-strong);
+  border-radius: var(--xl-radius);
+  box-shadow: 0 12px 32px rgba(15, 17, 21, 0.12);
+  z-index: 70;
+  overflow: hidden;
+}
+
+.xl-notif-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--xl-line);
+  background: var(--xl-rail);
+}
+
+.xl-notif-head strong {
+  display: block;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--xl-ink);
+}
+
+.xl-notif-head span {
+  font-size: 12px;
+  color: var(--xl-muted);
+}
+
+.xl-notif-error {
+  padding: 8px 14px;
+  font-size: 12px;
+  color: var(--xl-bad);
+  background: var(--xl-bad-bg);
+  border-bottom: 1px solid var(--xl-bad-line);
+}
+
+.xl-notif-body {
+  overflow-y: auto;
+  flex: 1;
+}
+
+.xl-notif-empty {
+  padding: 28px 18px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--xl-muted);
+}
+
+.xl-notif-empty strong {
+  display: block;
+  color: var(--xl-ink);
+  margin-bottom: 4px;
+}
+
+.xl-notif-empty p {
+  margin: 0;
+}
+
+.xl-notif-item {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--xl-line);
+  background: var(--xl-surface);
+}
+
+.xl-notif-item:last-child {
+  border-bottom: 0;
+}
+
+.xl-notif-item--unread {
+  background: var(--xl-rail);
+}
+
+.xl-notif-item-main {
+  min-width: 0;
+  flex: 1;
+  display: grid;
+  gap: 2px;
+}
+
+.xl-notif-item-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--xl-muted);
+}
+
+.xl-notif-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--xl-muted);
+  flex-shrink: 0;
+}
+
+.xl-notif-dot--bad {
+  background: var(--xl-bad);
+}
+
+.xl-notif-dot--warn {
+  background: var(--xl-warn);
+}
+
+.xl-notif-dot--ok {
+  background: var(--xl-ok);
+}
+
+.xl-notif-dot--info {
+  background: var(--xl-info);
+}
+
+.xl-notif-category {
+  font-weight: 600;
+  color: var(--xl-ink-2);
+}
+
+.xl-notif-time {
+  margin-left: auto;
+  white-space: nowrap;
+}
+
+.xl-notif-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--xl-ink);
+  line-height: 1.35;
+}
+
+.xl-notif-msg {
+  margin: 0;
+  font-size: 12px;
+  color: var(--xl-muted);
+  line-height: 1.4;
+}
+
+.xl-notif-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.xl-notif-action-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border: 1px solid var(--xl-line);
+  border-radius: 6px;
+  background: var(--xl-surface);
+  color: var(--xl-ink-2);
+  cursor: pointer;
+}
+
+.xl-notif-action-btn:hover {
+  border-color: var(--xl-line-strong);
+  color: var(--xl-ink);
+}
+
+.xl-notif-action-btn--danger:hover {
+  color: var(--xl-bad);
+  border-color: var(--xl-bad-line);
+  background: var(--xl-bad-bg);
+}
+
+.xl-notif-foot {
+  border-top: 1px solid var(--xl-line);
+  padding: 10px 14px;
+  text-align: center;
+  background: var(--xl-rail);
+}
+
+.xl-notif-foot a {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--xl-ink);
+}
+
+.xl-notif-foot a:hover {
+  text-decoration: underline;
+}
+
+/* ---------- SMS Hub & Settings Checklists ---------- */
+.xl-sms-picker {
+  margin-top: 8px;
+  max-height: 210px;
+  overflow-y: auto;
+  border: 1px solid var(--xl-line);
+  border-radius: var(--xl-radius-sm);
+  background: var(--xl-surface);
+  display: flex;
+  flex-direction: column;
+}
+
+.xl-sms-picker-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  border: 0;
+  border-bottom: 1px solid var(--xl-line);
+  background: var(--xl-surface);
+  text-align: left;
+  cursor: pointer;
+}
+
+.xl-sms-picker-item:last-child {
+  border-bottom: 0;
+}
+
+.xl-sms-picker-item:hover,
+.xl-sms-picker-item--selected {
+  background: var(--xl-rail);
+}
+
+.xl-sms-picker-item strong {
+  display: block;
+  font-size: 13px;
+  color: var(--xl-ink);
+}
+
+.xl-sms-picker-item span {
+  font-size: 12px;
+  color: var(--xl-muted);
+}
+
+.xl-sms-preview-box {
+  padding: 14px 16px;
+  border: 1px solid var(--xl-line);
+  border-radius: var(--xl-radius-sm);
+  background: var(--xl-rail);
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--xl-ink);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.xl-sms-template-list {
+  display: grid;
+  gap: 14px;
+}
+
+.xl-sms-template-card {
+  border: 1px solid var(--xl-line);
+  border-radius: var(--xl-radius-sm);
+  padding: 14px 16px;
+  background: var(--xl-rail);
+}
+
+.xl-sms-template-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.xl-settings-checks {
+  display: grid;
+  gap: 12px;
+}
+
+.xl-settings-checks--grid {
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+}
+
+@media (max-width: 600px) {
+  .xl-notif-label {
+    display: none;
+  }
+
+  .xl-notif-dropdown {
+    left: 12px;
+    right: 12px;
+    width: auto;
+  }
+}
+

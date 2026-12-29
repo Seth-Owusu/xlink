@@ -7660,3 +7660,59 @@ a:focus-visible {
     padding: 0.8rem;
   }
 }
+
+/* Bilingual Language Selector */
+.header-actions-mobile {
+  display: none;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.lang-selector {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid rgba(20, 23, 27, 0.22);
+  border-radius: 6px;
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.92);
+}
+
+.lang-selector-btn {
+  min-width: 2.2rem;
+  height: 1.85rem;
+  padding: 0 0.5rem;
+  border: 0;
+  background: transparent;
+  color: #343a40;
+  font: inherit;
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.lang-selector-btn + .lang-selector-btn {
+  border-left: 1px solid rgba(20, 23, 27, 0.14);
+}
+
+.lang-selector-btn:hover {
+  background: rgba(20, 23, 27, 0.06);
+  color: #111315;
+}
+
+.lang-selector-btn.is-active {
+  background: #111315;
+  color: #ffffff;
+}
+
+@media (max-width: 900px) {
+  .header-actions-mobile {
+    display: inline-flex;
+  }
+
+  .lang-selector--desktop {
+    display: none;
+  }
+}
+

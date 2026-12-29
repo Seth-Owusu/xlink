@@ -136,7 +136,13 @@ export function parsePublicSiteSettings(value: unknown): PublicSiteSettings {
           typeof advert.description === "string" &&
           isHttpOrEmpty(advert.imageUrl) &&
           isHttpOrEmpty(advert.linkUrl),
-        )))
+        ))) ||
+    (value.defaultLanguage !== undefined &&
+      value.defaultLanguage !== "en" &&
+      value.defaultLanguage !== "fr") ||
+    (value.supportedLanguages !== undefined &&
+      (!Array.isArray(value.supportedLanguages) ||
+        !value.supportedLanguages.every((lang) => lang === "en" || lang === "fr")))
   ) {
     throw new Error("Invalid public site settings response");
   }
@@ -174,6 +180,8 @@ export function parsePublicSiteSettings(value: unknown): PublicSiteSettings {
           hours: support.hours as string | undefined,
         }
       : undefined,
+    defaultLanguage: (value.defaultLanguage as "en" | "fr" | undefined) ?? "en",
+    supportedLanguages: (value.supportedLanguages as Array<"en" | "fr"> | undefined) ?? ["en", "fr"],
   };
 }
 
@@ -243,6 +251,7 @@ export async function initializePaystackCheckout(input: {
   buyingForSomeoneElse: boolean;
   email?: string;
   autoConnectToken?: string;
+  language?: "en" | "fr";
 }): Promise<{ authorizationUrl: string; reference: string }> {
   const response = await fetch(getPublicApiUrl("/api/payments/initialize"), {
     method: "POST",

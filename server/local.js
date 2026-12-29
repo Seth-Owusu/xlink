@@ -9,19 +9,20 @@ export function createLocalRouter({ localRepository, userRepository }) {
 
   router.post("/checkout", async (request, response, next) => {
     try {
-      const { packageId, phone, recipientPhone, promotionCode } = request.body ?? {};
+      const { packageId, phone, recipientPhone, promotionCode, language } = request.body ?? {};
       if (
         typeof packageId !== "string" ||
         typeof phone !== "string" ||
         (recipientPhone !== undefined && typeof recipientPhone !== "string") ||
         (promotionCode !== undefined && typeof promotionCode !== "string") ||
+        (language !== undefined && !["en", "fr"].includes(language)) ||
         Object.keys(request.body ?? {}).some(
-          (key) => !["packageId", "phone", "recipientPhone", "promotionCode"].includes(key),
+          (key) => !["packageId", "phone", "recipientPhone", "promotionCode", "language"].includes(key),
         )
       ) {
         throw new HttpError(400, "Choose a package and enter a valid Mobile Money number and recipient.");
       }
-      const result = await localRepository.createPurchase({ packageId, phone, recipientPhone, promotionCode });
+      const result = await localRepository.createPurchase({ packageId, phone, recipientPhone, promotionCode, language });
       response.status(201).json({ ...result, mode: "local-simulation" });
     } catch (error) {
       next(asClientError(error));

@@ -12,3 +12,5 @@ export { RouterGatewayNonce } from "./RouterGatewayNonce.js";
 export { RouterGatewayRegistration } from "./RouterGatewayRegistration.js";
 export { RouterGatewayAgentStatus } from "./RouterGatewayAgentStatus.js";
 export { RouterGatewayJob } from "./RouterGatewayJob.js";
+export { SmsMessage } from "./SmsMessage.js";
+export { SmsBatch } from "./SmsBatch.js";

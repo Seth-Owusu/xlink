@@ -8,6 +8,18 @@ const customerSchema = new mongoose.Schema(
       match: /^\+233\d{9}$/,
       sparse: true,
     },
+    name: {
+      type: String,
+      trim: true,
+      maxlength: 120,
+      default: "",
+    },
+    preferredLanguage: {
+      type: String,
+      enum: ["en", "fr"],
+      default: "en",
+      required: true,
+    },
     status: {
       type: String,
       enum: ["active", "disabled"],

@@ -51,4 +51,6 @@ export interface PublicSiteSettings {
     phone?: string;
     hours?: string;
   };
+  defaultLanguage?: "en" | "fr";
+  supportedLanguages?: Array<"en" | "fr">;
 }

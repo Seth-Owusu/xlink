@@ -1,6 +1,14 @@
 import { createHash, randomBytes } from "node:crypto";
 import { createAccessCredentials } from "./accessCredentials.js";
 import { initialPackages } from "./initialPackageSeed.js";
+import {
+  DEFAULT_NOTIFICATION_PREFERENCES,
+  DEFAULT_SMS_PERMISSIONS,
+  DEFAULT_SMS_RULES,
+  getDefaultSmsTemplates,
+  mergeSmsTemplates,
+  normalizeLanguage,
+} from "./smsTemplates.js";
 
 function copy(value) {
   return structuredClone(value);
@@ -34,6 +42,9 @@ export function createDevelopmentStorage({ email, passwordHash }) {
   const routerRecords = new Map();
   const customerMessages = [];
   const auditEvents = [];
+  const notifications = [];
+  const smsMessages = [];
+  const smsBatches = [];
   const settings = {
     images: {},
     support: { phone: "", hours: "" },
@@ -56,6 +67,12 @@ export function createDevelopmentStorage({ email, passwordHash }) {
     },
     advertScrollDurationSeconds: 5,
     advertisements: [],
+    defaultLanguage: "en",
+    supportedLanguages: ["en", "fr"],
+    smsTemplates: getDefaultSmsTemplates(),
+    smsPermissions: { ...DEFAULT_SMS_PERMISSIONS },
+    smsRules: { ...DEFAULT_SMS_RULES },
+    notificationPreferences: { ...DEFAULT_NOTIFICATION_PREFERENCES },
   };
   const ownerId = randomBytes(12).toString("hex");
 
@@ -105,19 +122,69 @@ export function createDevelopmentStorage({ email, passwordHash }) {
     return credentials;
   }
 
-  function issueAccess({ phoneNumber = null, plan, paymentMethod, amountPesewas, credentials }) {
+  function pushNotification({
+    type = "system",
+    severity = "medium",
+    title,
+    message,
+    link = "",
+    metadata = null,
+    recipientRoles = ["owner", "administrator", "support"],
+    dedupeKey = undefined,
+  }) {
+    if (dedupeKey && notifications.some((item) => item.dedupeKey === dedupeKey)) {
+      return null;
+    }
+    const entry = {
+      id: `notif-${randomBytes(8).toString("hex")}`,
+      type,
+      severity,
+      title,
+      message,
+      link,
+      metadata,
+      read: false,
+      readBy: [],
+      archivedBy: [],
+      deletedBy: [],
+      recipientRoles,
+      recipientAdminId: null,
+      dedupeKey,
+      createdAt: new Date().toISOString(),
+      source: "stored",
+    };
+    notifications.unshift(entry);
+    if (notifications.length > 500) notifications.length = 500;
+    return entry;
+  }
+
+  function issueAccess({
+    phoneNumber = null,
+    plan,
+    paymentMethod,
+    amountPesewas,
+    credentials,
+    language = "en",
+  }) {
+    const preferredLanguage = normalizeLanguage(language, settings.defaultLanguage || "en");
     const loginCredentials = credentials ?? generateUniqueCredentials();
     let customer = phoneNumber
       ? [...customers.values()].find((item) => item.phoneNumber === phoneNumber)
       : null;
+    let isNewCustomer = false;
     if (phoneNumber && !customer) {
       customer = {
         _id: randomBytes(12).toString("hex"),
         phoneNumber,
+        name: "",
+        preferredLanguage,
         status: "active",
         createdAt: new Date(),
       };
       customers.set(customer._id, customer);
+      isNewCustomer = true;
+    } else if (customer && language) {
+      customer.preferredLanguage = preferredLanguage;
     }
 
     const now = new Date();
@@ -160,6 +227,7 @@ export function createDevelopmentStorage({ email, passwordHash }) {
       accessStatus: "active",
     };
 
+    transaction.preferredLanguage = preferredLanguage;
     transactions.push(transaction);
     accounts.push(account);
     recordAudit(
@@ -167,6 +235,28 @@ export function createDevelopmentStorage({ email, passwordHash }) {
       paymentMethod === "local-voucher" ? "voucher-access" : "transaction",
       reference,
     );
+    if (isNewCustomer && phoneNumber && settings.notificationPreferences?.customerNew !== false) {
+      pushNotification({
+        type: "customer_new",
+        severity: "low",
+        title: "New customer registered",
+        message: `Customer ${phoneNumber} (${preferredLanguage.toUpperCase()}) joined via ${plan.name}.`,
+        link: "/admin/customers",
+        metadata: { customerId: customer._id, phoneNumber, preferredLanguage },
+        dedupeKey: `customer-new-${customer._id}`,
+      });
+    }
+    if (paymentMethod === "local-simulation" && settings.notificationPreferences?.paymentSuccess !== false) {
+      pushNotification({
+        type: "payment_success",
+        severity: "low",
+        title: "Payment confirmed",
+        message: `${plan.name} purchased (${(amountPesewas / 100).toFixed(2)} GHS). Ref: ${reference}.`,
+        link: "/admin/payments",
+        metadata: { reference, phoneNumber, amountPesewas, language: preferredLanguage },
+        dedupeKey: `payment-success-${reference}`,
+      });
+    }
     return {
       username: loginCredentials.username,
       password: loginCredentials.password,
@@ -176,11 +266,15 @@ export function createDevelopmentStorage({ email, passwordHash }) {
       originalAmountPesewas: plan.pricePesewas,
       expiresAt,
       phoneNumber,
+      preferredLanguage,
     };
   }
 
   return {
     auditEvents,
+    notifications,
+    smsMessages,
+    smsBatches,
     routerEnrollmentRepository: {
       async findRouterById(id) {
         const router = routerRecords.get(id);
@@ -387,7 +481,7 @@ export function createDevelopmentStorage({ email, passwordHash }) {
       },
     },
     localRepository: {
-      async createPurchase({ packageId, phone, recipientPhone, promotionCode }) {
+      async createPurchase({ packageId, phone, recipientPhone, promotionCode, language }) {
         const plan = packages.get(packageId);
         if (!plan || !plan.enabled) {
           throw new Error("This package is not available.");
@@ -408,6 +502,7 @@ export function createDevelopmentStorage({ email, passwordHash }) {
           plan,
           paymentMethod: "local-simulation",
           amountPesewas,
+          language,
         });
         if (promotion) {
           promotion.redemptions += 1;
@@ -890,11 +985,18 @@ export function createDevelopmentStorage({ email, passwordHash }) {
             return {
               id: String(c._id),
               phoneNumber: c.phoneNumber,
+              name: c.name || "",
+              preferredLanguage: normalizeLanguage(c.preferredLanguage),
               status: c.status,
               createdAt: c.createdAt,
               purchaseCount: customerTx.length,
               totalPesewas: customerTx.reduce((sum, t) => sum + (t.amountPesewas || 0), 0),
               activeSessions: customerAcc.length,
+              latestPackageName: customerTx[customerTx.length - 1]?.packageSnapshot?.name || "",
+              latestReference: customerTx[customerTx.length - 1]?.reference || "",
+              latestExpiresAt: customerAcc[customerAcc.length - 1]?.expiresAt || null,
+              hasPaid: customerTx.length > 0,
+              latestPackageId: customerTx[customerTx.length - 1]?.packageId || "",
             };
           }),
         };
@@ -906,6 +1008,8 @@ export function createDevelopmentStorage({ email, passwordHash }) {
           customer: {
             id: String(c._id),
             phoneNumber: c.phoneNumber,
+            name: c.name || "",
+            preferredLanguage: normalizeLanguage(c.preferredLanguage),
             status: c.status,
             createdAt: c.createdAt,
           },
@@ -918,6 +1022,10 @@ export function createDevelopmentStorage({ email, passwordHash }) {
         if (!c) return null;
         if (data.status !== undefined) c.status = data.status;
         if (data.phoneNumber !== undefined) c.phoneNumber = data.phoneNumber;
+        if (data.name !== undefined && typeof data.name === "string") c.name = data.name.trim().slice(0, 120);
+        if (data.preferredLanguage !== undefined && ["en", "fr"].includes(data.preferredLanguage)) {
+          c.preferredLanguage = data.preferredLanguage;
+        }
         return copy(c);
       },
       getConnections(liveConnections = []) {
@@ -1009,6 +1117,17 @@ export function createDevelopmentStorage({ email, passwordHash }) {
           });
         }
         recordAudit("voucher.generate", "voucher", `${quantity}-vouchers`, actorId);
+        if (settings.notificationPreferences?.voucherGenerated !== false) {
+          pushNotification({
+            type: "voucher_generated",
+            severity: "low",
+            title: "Vouchers generated",
+            message: `${quantity} voucher(s) generated for ${plan.name}.`,
+            link: "/admin/vouchers",
+            metadata: { packageId, quantity },
+            recipientRoles: ["owner", "administrator"],
+          });
+        }
         return { vouchers: generated };
       },
       disableVoucher(id, actorId) {
@@ -1135,6 +1254,17 @@ export function createDevelopmentStorage({ email, passwordHash }) {
               callbackUrl: settings.paymentSettings?.callbackUrl || "",
               publicEnabled: true,
             },
+            defaultLanguage: normalizeLanguage(settings.defaultLanguage),
+            supportedLanguages: Array.isArray(settings.supportedLanguages)
+              ? settings.supportedLanguages.filter((l) => ["en", "fr"].includes(l))
+              : ["en", "fr"],
+            smsTemplates: mergeSmsTemplates(settings.smsTemplates),
+            smsPermissions: { ...DEFAULT_SMS_PERMISSIONS, ...(settings.smsPermissions || {}) },
+            smsRules: { ...DEFAULT_SMS_RULES, ...(settings.smsRules || {}) },
+            notificationPreferences: {
+              ...DEFAULT_NOTIFICATION_PREFERENCES,
+              ...(settings.notificationPreferences || {}),
+            },
           },
         };
       },
@@ -1148,24 +1278,34 @@ export function createDevelopmentStorage({ email, passwordHash }) {
         ) {
           throw new Error("Customer compensation rate must be a number between 0 and 100.");
         }
-        Object.assign(settings, input);
+        if (input.smsTemplates !== undefined) {
+          settings.smsTemplates = mergeSmsTemplates(input.smsTemplates);
+        }
+        if (input.smsPermissions !== undefined && typeof input.smsPermissions === "object" && input.smsPermissions !== null) {
+          settings.smsPermissions = { ...DEFAULT_SMS_PERMISSIONS, ...(settings.smsPermissions || {}), ...input.smsPermissions };
+        }
+        if (input.smsRules !== undefined && typeof input.smsRules === "object" && input.smsRules !== null) {
+          settings.smsRules = { ...DEFAULT_SMS_RULES, ...(settings.smsRules || {}), ...input.smsRules };
+        }
+        if (input.notificationPreferences !== undefined && typeof input.notificationPreferences === "object" && input.notificationPreferences !== null) {
+          settings.notificationPreferences = {
+            ...DEFAULT_NOTIFICATION_PREFERENCES,
+            ...(settings.notificationPreferences || {}),
+            ...input.notificationPreferences,
+          };
+        }
+        const rest = { ...input };
+        delete rest.smsTemplates;
+        delete rest.smsPermissions;
+        delete rest.smsRules;
+        delete rest.notificationPreferences;
+        Object.assign(settings, rest);
         recordAudit("settings.update", "settings", "default", actorId);
-        return { settings };
+        return this.getSettings();
       },
       getNotifications() {
         return {
-          notifications: [
-            {
-              id: "system-status",
-              type: "system",
-              severity: "low",
-              title: "System operational",
-              message: "Hotspot gateway and services are running smoothly.",
-              read: true,
-              count: 1,
-              createdAt: new Date().toISOString(),
-            },
-          ],
+          notifications: copy(notifications),
         };
       },
       createCustomerMessage(input) {
@@ -1179,6 +1319,14 @@ export function createDevelopmentStorage({ email, passwordHash }) {
           createdAt: new Date(),
         };
         customerMessages.unshift(message);
+        pushNotification({
+          type: "customer_new",
+          severity: "low",
+          title: "New customer support message",
+          message: `${input.name} (${input.phone}) sent a message.`,
+          link: "/admin/messages",
+          metadata: { messageId: message.id },
+        });
         return copy(message);
       },
       getCustomerMessages() {

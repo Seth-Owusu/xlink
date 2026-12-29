@@ -3,16 +3,20 @@ import type { FormEvent } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import {
   AlertTriangle,
+  Archive,
+  CheckCheck,
   CheckCircle2,
   Download,
   ExternalLink,
   Eye,
+  Info,
   Monitor,
   Plus,
   RefreshCw,
   RotateCcw,
   Save,
   Search,
+  Send,
   ShieldCheck,
   Smartphone,
   Tablet,
@@ -20,6 +24,7 @@ import {
   X,
 } from "lucide-react";
 import {
+  archiveAdminNotification,
   createAdminStaff,
   deleteAdminNotification,
   deleteAdminStaff,
@@ -28,15 +33,24 @@ import {
   getAdminNotifications,
   getAdminReports,
   getAdminSettings,
+  getAdminSmsStatus,
+  getAdminSmsUsage,
   getAdminStaff,
   getAdminTransactions,
   markAdminNotificationRead,
+  markAllAdminNotificationsRead,
   reconcileAdminRouterOperation,
   retryAdminActivation,
+  subscribeAdminNotificationsStream,
   updateAdminSettings,
   updateAdminStaff,
 } from "../adminApi";
-import type { AdminGatewayReadiness, AdminIdentity } from "../adminApi";
+import type {
+  AdminGatewayReadiness,
+  AdminIdentity,
+  AdminSmsStatus,
+  AdminSmsUsage,
+} from "../adminApi";
 import {
   downloadCsvFile,
   formatDateTime,
@@ -51,10 +65,6 @@ import {
 /* ------------------------------------------------------------------ */
 /* Shared helpers                                                     */
 /* ------------------------------------------------------------------ */
-
-function isObjectId(id: string): boolean {
-  return /^[0-9a-f]{24}$/i.test(id);
-}
 
 function asString(value: unknown, fallback = ""): string {
   return typeof value === "string" ? value : fallback;
@@ -1305,18 +1315,32 @@ export function ReportsPage() {
 /* 4. NotificationsPage                                               */
 /* ------------------------------------------------------------------ */
 
-type AlertFilter = "all" | "unread" | "high";
+type AlertFilter = "all" | "unread" | "high" | "archived";
 
 function suggestedAlertAction(type: string): string {
   switch (type.toLowerCase()) {
     case "activation":
-      return "Open Payments and retry activation for affected paid orders.";
-    case "router":
-      return "Open Routers to check power, internet, and gateway status.";
+    case "payment_failed":
+      return "Open Payments to inspect or retry failed orders.";
     case "payment":
-      return "Open Payments to inspect failed customer attempts.";
+    case "payment_success":
+      return "Payment confirmed. Review receipt in Payments if needed.";
+    case "router":
+    case "router_offline":
+    case "router_connection_failed":
+    case "gateway_disconnected":
+      return "Open Routers to check power, internet, and gateway status.";
+    case "router_online":
+      return "Router is back online.";
     case "voucher":
-      return "Open Vouchers to generate a fresh batch before running out.";
+    case "voucher_low":
+    case "voucher_generated":
+      return "Open Vouchers to review or generate codes.";
+    case "customer_new":
+    case "subscription_expiry":
+      return "Open Customers to review subscriber status.";
+    case "sms_failed":
+      return "Open SMS History to check provider error and retry if appropriate.";
     case "security":
       return "Open Settings → Team & permissions to review access activity.";
     default:
@@ -1324,29 +1348,87 @@ function suggestedAlertAction(type: string): string {
   }
 }
 
+function defaultAlertLink(type: string): string {
+  const key = type.toLowerCase();
+  if (key.startsWith("payment") || key === "activation") return "/admin/payments";
+  if (key.startsWith("router") || key.startsWith("gateway")) return "/admin/routers";
+  if (key.startsWith("voucher")) return "/admin/vouchers";
+  if (key === "customer_new" || key === "subscription_expiry") return "/admin/customers";
+  if (key === "sms_failed") return "/admin/sms?tab=history";
+  if (key === "security") return "/admin/settings/team";
+  return "";
+}
+
+function isEditableAlert(item: Record<string, unknown>): boolean {
+  const id = asString(item.id);
+  if (item.source === "live") return false;
+  return !["activation-failures", "offline-routers", "failed-payments"].includes(id);
+}
+
 export function NotificationsPage() {
   const [items, setItems] = useState<Array<Record<string, unknown>>>([]);
+  const [unreadCount, setUnreadCount] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState<AlertFilter>("all");
+  const [category, setCategory] = useState("all");
   const [query, setQuery] = useState("");
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [markingAll, setMarkingAll] = useState(false);
 
-  const load = useCallback(async () => {
-    setLoading(true);
+  const load = useCallback(async (silent = false) => {
+    if (!silent) setLoading(true);
     setError(null);
     try {
-      const data = await getAdminNotifications();
-      setItems(Array.isArray(data.notifications) ? (data.notifications as Array<Record<string, unknown>>) : []);
+      const apiFilter = filter === "high" ? "urgent" : filter;
+      const data = await getAdminNotifications({ filter: apiFilter, category, limit: 150 });
+      const list = Array.isArray(data.notifications)
+        ? (data.notifications as unknown as Array<Record<string, unknown>>)
+        : [];
+      setItems(list);
+      setUnreadCount(
+        typeof data.unreadCount === "number"
+          ? data.unreadCount
+          : list.filter((entry) => !entry.read && !entry.archived).length,
+      );
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Unable to load alerts.");
+      if (!silent) setError(cause instanceof Error ? cause.message : "Unable to load alerts.");
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
-  }, []);
+  }, [filter, category]);
 
   useEffect(() => {
     void load();
+  }, [load]);
+
+  // Live refresh via SSE with polling fallback
+  useEffect(() => {
+    let fallbackTimer: number | null = null;
+    const startPolling = () => {
+      if (fallbackTimer !== null) return;
+      fallbackTimer = window.setInterval(() => {
+        void load(true);
+      }, 30_000);
+    };
+
+    let unsubscribe = () => {};
+    try {
+      unsubscribe = subscribeAdminNotificationsStream(
+        () => {
+          void load(true);
+        },
+        () => {
+          startPolling();
+        },
+      );
+    } catch {
+      startPolling();
+    }
+    return () => {
+      unsubscribe();
+      if (fallbackTimer !== null) window.clearInterval(fallbackTimer);
+    };
   }, [load]);
 
   const filtered = useMemo(() => {
@@ -1366,9 +1448,35 @@ export function NotificationsPage() {
     setError(null);
     try {
       await markAdminNotificationRead(id, nextRead);
-      await load();
+      await load(true);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Unable to update alert.");
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleMarkAllRead() {
+    setMarkingAll(true);
+    setError(null);
+    try {
+      await markAllAdminNotificationsRead();
+      await load(true);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Unable to mark all alerts as read.");
+    } finally {
+      setMarkingAll(false);
+    }
+  }
+
+  async function handleArchive(id: string, nextArchived: boolean) {
+    setBusyId(id);
+    setError(null);
+    try {
+      await archiveAdminNotification(id, nextArchived);
+      await load(true);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Unable to archive alert.");
     } finally {
       setBusyId(null);
     }
@@ -1379,7 +1487,7 @@ export function NotificationsPage() {
     setError(null);
     try {
       await deleteAdminNotification(id);
-      await load();
+      await load(true);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Unable to delete alert.");
     } finally {
@@ -1391,10 +1499,24 @@ export function NotificationsPage() {
     <div>
       <div className="xl-page-head">
         <div>
-          <h1>Alerts & notifications</h1>
-          <p>See issues that need your attention and clear resolved notices.</p>
+          <h1>Alerts &amp; notifications</h1>
+          <p>
+            {unreadCount > 0 ? `${unreadCount} unread notification${unreadCount === 1 ? "" : "s"}. ` : ""}
+            Live events from payments, vouchers, routers, subscriptions, and SMS delivery.
+          </p>
         </div>
         <div className="xl-page-actions">
+          {unreadCount > 0 && (
+            <button
+              type="button"
+              className="xl-btn"
+              onClick={() => void handleMarkAllRead()}
+              disabled={markingAll}
+            >
+              <CheckCheck size={15} />
+              Mark all read
+            </button>
+          )}
           <button type="button" className="xl-btn" onClick={() => void load()} disabled={loading}>
             <RefreshCw size={15} />
             Refresh
@@ -1421,12 +1543,29 @@ export function NotificationsPage() {
               onChange={(event) => setQuery(event.target.value)}
             />
           </div>
+          <select
+            className="xl-select"
+            style={{ width: "auto" }}
+            aria-label="Filter by category"
+            value={category}
+            onChange={(event) => setCategory(event.target.value)}
+          >
+            <option value="all">All categories</option>
+            <option value="payment">Payments</option>
+            <option value="customer">New customers</option>
+            <option value="voucher">Vouchers</option>
+            <option value="router">Routers &amp; gateway</option>
+            <option value="subscription">Subscriptions</option>
+            <option value="sms">SMS failures</option>
+            <option value="system">System</option>
+          </select>
           <div className="xl-tabs" role="tablist" aria-label="Filter alerts">
             {(
               [
                 ["all", "All"],
                 ["unread", "Unread"],
                 ["high", "Urgent"],
+                ["archived", "Archived"],
               ] as Array<[AlertFilter, string]>
             ).map(([key, label]) => (
               <button
@@ -1456,10 +1595,14 @@ export function NotificationsPage() {
           <div className="xl-list">
             {filtered.map((item, idx) => {
               const id = asString(item.id, `alert-${idx}`);
-              const editable = isObjectId(id);
+              const editable = isEditableAlert(item);
               const read = Boolean(item.read);
+              const archived = Boolean(item.archived);
               const type = asString(item.type, "system");
               const severity = asString(item.severity, "medium");
+              const link = asString(item.link).startsWith("/admin")
+                ? asString(item.link)
+                : defaultAlertLink(type);
               return (
                 <div key={id} className="xl-list-row">
                   <div className="xl-list-main">
@@ -1468,7 +1611,8 @@ export function NotificationsPage() {
                       <span className={`xl-status xl-status--${statusTone(severity)}`}>
                         {severity === "high" ? "Urgent" : severity === "medium" ? "Attention" : "Info"}
                       </span>
-                      {!read && <span className="xl-status xl-status--info">Unread</span>}
+                      {!read && !archived && <span className="xl-status xl-status--info">Unread</span>}
+                      {archived && <span className="xl-status xl-status--neutral">Archived</span>}
                       {!editable && <span className="xl-cell-sub">Live system check</span>}
                     </div>
                     <p style={{ margin: "4px 0 0", color: "#374151" }}>{asString(item.message)}</p>
@@ -1478,37 +1622,44 @@ export function NotificationsPage() {
                     </p>
                   </div>
                   <div className="xl-list-side">
-                    {editable && (
-                      <div className="xl-row-actions">
-                        <button
-                          type="button"
-                          className="xl-btn xl-btn--sm"
-                          disabled={busyId === id}
-                          onClick={() => void toggleRead(id, !read)}
-                        >
-                          {read ? "Mark unread" : "Mark read"}
-                        </button>
-                        <button
-                          type="button"
-                          className="xl-btn xl-btn--sm xl-btn--danger"
-                          disabled={busyId === id}
-                          onClick={() => void removeItem(id)}
-                          aria-label="Delete alert"
-                        >
-                          <Trash2 size={14} />
-                        </button>
-                      </div>
-                    )}
-                    {!editable && type === "router" && (
-                      <Link className="xl-btn xl-btn--sm" to="/admin/routers">
-                        Open routers
-                      </Link>
-                    )}
-                    {!editable && (type === "activation" || type === "payment") && (
-                      <Link className="xl-btn xl-btn--sm" to="/admin/payments">
-                        Open payments
-                      </Link>
-                    )}
+                    <div className="xl-row-actions">
+                      {link && (
+                        <Link className="xl-btn xl-btn--sm" to={link}>
+                          Open
+                        </Link>
+                      )}
+                      {editable && (
+                        <>
+                          <button
+                            type="button"
+                            className="xl-btn xl-btn--sm"
+                            disabled={busyId === id}
+                            onClick={() => void toggleRead(id, !read)}
+                          >
+                            {read ? "Mark unread" : "Mark read"}
+                          </button>
+                          <button
+                            type="button"
+                            className="xl-btn xl-btn--sm"
+                            disabled={busyId === id}
+                            onClick={() => void handleArchive(id, !archived)}
+                            title={archived ? "Restore" : "Archive"}
+                            aria-label={archived ? "Restore alert" : "Archive alert"}
+                          >
+                            <Archive size={14} />
+                          </button>
+                          <button
+                            type="button"
+                            className="xl-btn xl-btn--sm xl-btn--danger"
+                            disabled={busyId === id}
+                            onClick={() => void removeItem(id)}
+                            aria-label="Delete alert"
+                          >
+                            <Trash2 size={14} />
+                          </button>
+                        </>
+                      )}
+                    </div>
                   </div>
                 </div>
               );
@@ -1524,9 +1675,12 @@ export function NotificationsPage() {
 /* 5. SettingsPage                                                    */
 /* ------------------------------------------------------------------ */
 
-type SettingsTab = "business" | "network" | "team" | "support";
+type SettingsTab = "business" | "communications" | "network" | "team" | "support";
 
 function normalizeSettingsTab(section: string | undefined): SettingsTab {
+  if (section === "communications" || section === "sms" || section === "language" || section === "notifications") {
+    return "communications";
+  }
   if (section === "network" || section === "gateway") return "network";
   if (section === "team" || section === "staff") return "team";
   if (section === "support" || section === "security" || section === "audit") return "support";
@@ -1542,6 +1696,8 @@ export function SettingsPage({ admin }: { admin: AdminIdentity }) {
 
   const [settings, setSettings] = useState<Record<string, unknown> | null>(null);
   const [gateway, setGateway] = useState<AdminGatewayReadiness | null>(null);
+  const [smsStatus, setSmsStatus] = useState<AdminSmsStatus | null>(null);
+  const [smsUsage, setSmsUsage] = useState<AdminSmsUsage | null>(null);
   const [staff, setStaff] = useState<Array<Record<string, unknown>>>([]);
   const [audit, setAudit] = useState<Array<Record<string, unknown>>>([]);
   const [loading, setLoading] = useState(true);
@@ -1563,14 +1719,18 @@ export function SettingsPage({ admin }: { admin: AdminIdentity }) {
     setLoading(true);
     setError(null);
     try {
-      const [settingsRes, gatewayRes, staffRes, auditRes] = await Promise.all([
+      const [settingsRes, gatewayRes, smsStatusRes, smsUsageRes, staffRes, auditRes] = await Promise.all([
         getAdminSettings(),
         getAdminGatewayReadiness().catch(() => null),
+        getAdminSmsStatus().catch(() => null),
+        getAdminSmsUsage().catch(() => null),
         getAdminStaff().catch(() => ({ staff: [] })),
         getAdminAudit().catch(() => ({ events: [] })),
       ]);
       setSettings(settingsRes.settings);
       setGateway(gatewayRes);
+      setSmsStatus(smsStatusRes);
+      setSmsUsage(smsUsageRes);
       setStaff(Array.isArray(staffRes.staff) ? staffRes.staff : []);
       setAudit(Array.isArray(auditRes.events) ? auditRes.events : []);
     } catch (cause) {
@@ -1702,14 +1862,89 @@ export function SettingsPage({ admin }: { admin: AdminIdentity }) {
     }
   }
 
+  async function saveCommunicationSettings(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!canManage) return;
+    const values = new FormData(event.currentTarget);
+    const supportEn = values.get("lang_en") === "on";
+    const supportFr = values.get("lang_fr") === "on";
+    const supportedLanguages: string[] = [];
+    if (supportEn) supportedLanguages.push("en");
+    if (supportFr) supportedLanguages.push("fr");
+    if (supportedLanguages.length === 0) {
+      setError("Keep at least one customer language enabled.");
+      return;
+    }
+    const defaultLangRaw = String(values.get("defaultLanguage") ?? "en");
+    const defaultLanguage = supportedLanguages.includes(defaultLangRaw)
+      ? defaultLangRaw
+      : supportedLanguages[0];
+
+    setSaving(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const payload: Record<string, unknown> = {
+        defaultLanguage,
+        supportedLanguages,
+        smsPermissions: {
+          allowAdministratorSend: values.get("perm_allowAdministratorSend") === "on",
+          allowSupportSend: values.get("perm_allowSupportSend") === "on",
+          allowBulkSend: values.get("perm_allowBulkSend") === "on",
+        },
+        smsRules: {
+          paymentSuccess: values.get("rule_paymentSuccess") === "on",
+          voucherPurchase: values.get("rule_voucherPurchase") === "on",
+          loginCredentials: values.get("rule_loginCredentials") === "on",
+          subscriptionActivation: values.get("rule_subscriptionActivation") === "on",
+          expiryReminder: values.get("rule_expiryReminder") === "on",
+          subscriptionExpired: values.get("rule_subscriptionExpired") === "on",
+          paymentFailure: values.get("rule_paymentFailure") === "on",
+          accountSuspension: values.get("rule_accountSuspension") === "on",
+          accountReactivation: values.get("rule_accountReactivation") === "on",
+        },
+        notificationPreferences: {
+          paymentSuccess: values.get("notif_paymentSuccess") === "on",
+          paymentFailed: values.get("notif_paymentFailed") === "on",
+          customerNew: values.get("notif_customerNew") === "on",
+          voucherGenerated: values.get("notif_voucherGenerated") === "on",
+          voucherLow: values.get("notif_voucherLow") === "on",
+          routerOnline: values.get("notif_routerOnline") === "on",
+          routerOffline: values.get("notif_routerOffline") === "on",
+          gatewayDisconnected: values.get("notif_gatewayDisconnected") === "on",
+          routerConnectionFailed: values.get("notif_routerConnectionFailed") === "on",
+          subscriptionExpiry: values.get("notif_subscriptionExpiry") === "on",
+          smsFailed: values.get("notif_smsFailed") === "on",
+          systemErrors: values.get("notif_systemErrors") === "on",
+          lowVoucherThreshold: Math.max(1, Math.min(1000, Math.round(Number(values.get("lowVoucherThreshold") ?? 10)))),
+          lowSmsBalanceThreshold: Math.max(0, Math.min(100000, Math.round(Number(values.get("lowSmsBalanceThreshold") ?? 100)))),
+          expiryReminderHours: Math.max(1, Math.min(168, Math.round(Number(values.get("expiryReminderHours") ?? 2)))),
+        },
+      };
+      const result = await updateAdminSettings(payload);
+      setSettings(result.settings);
+      setNotice("Language, SMS, and notification settings saved.");
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Unable to save communication settings.");
+    } finally {
+      setSaving(false);
+    }
+  }
+
   const paymentSettings = isRecord(settings?.paymentSettings) ? settings.paymentSettings : {};
+  const supportedLangs = Array.isArray(settings?.supportedLanguages)
+    ? (settings.supportedLanguages as string[])
+    : ["en", "fr"];
+  const smsPermissions = isRecord(settings?.smsPermissions) ? settings.smsPermissions : {};
+  const smsRules = isRecord(settings?.smsRules) ? settings.smsRules : {};
+  const notifPrefs = isRecord(settings?.notificationPreferences) ? settings.notificationPreferences : {};
 
   return (
     <div>
       <div className="xl-page-head">
         <div>
           <h1>Settings</h1>
-          <p>Manage your business details, gateway health, team access, and support records.</p>
+          <p>Manage your business details, languages, SMS, notifications, team access, and gateway health.</p>
         </div>
         <div className="xl-page-actions">
           <button type="button" className="xl-btn" onClick={() => void loadAll()} disabled={loading}>
@@ -1745,11 +1980,20 @@ export function SettingsPage({ admin }: { admin: AdminIdentity }) {
         <button
           type="button"
           role="tab"
+          aria-selected={activeTab === "communications"}
+          className={`xl-tab ${activeTab === "communications" ? "xl-tab--active" : ""}`}
+          onClick={() => switchTab("communications")}
+        >
+          Language, SMS &amp; Alerts
+        </button>
+        <button
+          type="button"
+          role="tab"
           aria-selected={activeTab === "network"}
           className={`xl-tab ${activeTab === "network" ? "xl-tab--active" : ""}`}
           onClick={() => switchTab("network")}
         >
-          Network & gateway
+          Network &amp; gateway
         </button>
         <button
           type="button"
@@ -1758,7 +2002,7 @@ export function SettingsPage({ admin }: { admin: AdminIdentity }) {
           className={`xl-tab ${activeTab === "team" ? "xl-tab--active" : ""}`}
           onClick={() => switchTab("team")}
         >
-          Team & permissions
+          Team &amp; permissions
         </button>
         <button
           type="button"
@@ -1767,7 +2011,7 @@ export function SettingsPage({ admin }: { admin: AdminIdentity }) {
           className={`xl-tab ${activeTab === "support" ? "xl-tab--active" : ""}`}
           onClick={() => switchTab("support")}
         >
-          Support & security
+          Support &amp; security
         </button>
       </div>
 
@@ -1904,6 +2148,248 @@ export function SettingsPage({ admin }: { admin: AdminIdentity }) {
               </button>
             </div>
           )}
+        </form>
+      ) : activeTab === "communications" ? (
+        <form onSubmit={saveCommunicationSettings} style={{ display: "grid", gap: 16 }}>
+          <section className="xl-panel">
+            <div className="xl-panel-head">
+              <h2>SMS provider status &amp; usage</h2>
+              <Link className="xl-btn xl-btn--sm" to="/admin/sms?tab=templates">
+                <Send size={14} aria-hidden="true" />
+                Manage SMS &amp; templates
+              </Link>
+            </div>
+            <div className="xl-kv-grid">
+              <div>
+                <div className="xl-kpi-label">Moolre SMS adapter</div>
+                <span className={`xl-status xl-status--${smsStatus?.configured ? "ok" : "warn"}`}>
+                  {smsStatus?.configured ? "Configured" : "Not configured"}
+                </span>
+              </div>
+              <div>
+                <div className="xl-kpi-label">Sent today / month</div>
+                <div style={{ fontWeight: 600 }}>
+                  {smsUsage ? `${smsUsage.todayCount} / ${smsUsage.monthCount}` : "—"}
+                </div>
+              </div>
+              <div>
+                <div className="xl-kpi-label">Accepted / Failed</div>
+                <div style={{ fontWeight: 600 }}>
+                  {smsUsage ? `${smsUsage.sent} / ${smsUsage.failed}` : "—"}
+                </div>
+              </div>
+              <div>
+                <div className="xl-kpi-label">Language split</div>
+                <div style={{ fontWeight: 600 }}>
+                  {smsUsage ? `EN ${smsUsage.byLanguage.en} · FR ${smsUsage.byLanguage.fr}` : "—"}
+                </div>
+              </div>
+            </div>
+            <div className="xl-notice" role="note" style={{ marginTop: 14 }}>
+              <Info size={16} aria-hidden="true" />
+              <div className="xl-notice-body">
+                {smsStatus?.limitations?.length
+                  ? smsStatus.limitations.join(" ")
+                  : "Credentials are stored strictly on the server (MOOLRE_SMS_VAS_KEY and MOOLRE_SMS_SENDER_ID)."}
+              </div>
+            </div>
+          </section>
+
+          <section className="xl-panel">
+            <div className="xl-panel-head">
+              <h2>Customer portal languages</h2>
+              {!canManage && <span className="xl-status xl-status--neutral">Read-only</span>}
+            </div>
+            <div className="xl-form-grid">
+              <label className="xl-field">
+                <span className="xl-field-label">Default customer language</span>
+                <select
+                  className="xl-select"
+                  name="defaultLanguage"
+                  defaultValue={asString(settings?.defaultLanguage, "en")}
+                  disabled={!canManage}
+                >
+                  <option value="en">English (EN)</option>
+                  <option value="fr">French (FR)</option>
+                </select>
+              </label>
+              <div className="xl-field">
+                <span className="xl-field-label">Supported languages</span>
+                <div style={{ display: "flex", gap: 16, paddingTop: 8 }}>
+                  <label className="xl-check">
+                    <input
+                      type="checkbox"
+                      name="lang_en"
+                      defaultChecked={supportedLangs.includes("en")}
+                      disabled={!canManage}
+                    />
+                    <span>English</span>
+                  </label>
+                  <label className="xl-check">
+                    <input
+                      type="checkbox"
+                      name="lang_fr"
+                      defaultChecked={supportedLangs.includes("fr")}
+                      disabled={!canManage}
+                    />
+                    <span>French</span>
+                  </label>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section className="xl-panel">
+            <div className="xl-panel-head">
+              <h2>SMS sending permissions</h2>
+            </div>
+            <div className="xl-settings-checks">
+              <label className="xl-check">
+                <input
+                  type="checkbox"
+                  name="perm_allowAdministratorSend"
+                  defaultChecked={smsPermissions.allowAdministratorSend !== false}
+                  disabled={!canManage}
+                />
+                <span className="xl-check-text">
+                  <strong>Allow administrators to send SMS</strong>
+                  <span>Owners can always send SMS regardless of this setting.</span>
+                </span>
+              </label>
+              <label className="xl-check">
+                <input
+                  type="checkbox"
+                  name="perm_allowSupportSend"
+                  defaultChecked={Boolean(smsPermissions.allowSupportSend)}
+                  disabled={!canManage}
+                />
+                <span className="xl-check-text">
+                  <strong>Allow support staff to send SMS</strong>
+                  <span>Enable only if support accounts should contact customers via SMS.</span>
+                </span>
+              </label>
+              <label className="xl-check">
+                <input
+                  type="checkbox"
+                  name="perm_allowBulkSend"
+                  defaultChecked={smsPermissions.allowBulkSend !== false}
+                  disabled={!canManage}
+                />
+                <span className="xl-check-text">
+                  <strong>Allow non-owner bulk SMS campaigns</strong>
+                  <span>When unchecked, only owners can send bulk SMS batches.</span>
+                </span>
+              </label>
+            </div>
+          </section>
+
+          <section className="xl-panel">
+            <div className="xl-panel-head">
+              <h2>Automated EN/FR SMS triggers</h2>
+            </div>
+            <div className="xl-settings-checks xl-settings-checks--grid">
+              {[
+                ["paymentSuccess", "Successful payment", true],
+                ["voucherPurchase", "Voucher purchase", true],
+                ["loginCredentials", "Login credentials", true],
+                ["subscriptionActivation", "Subscription activation", true],
+                ["expiryReminder", "Expiry reminder", true],
+                ["subscriptionExpired", "Subscription expired", true],
+                ["paymentFailure", "Payment failure", false],
+                ["accountSuspension", "Account suspension", true],
+                ["accountReactivation", "Account reactivation", true],
+              ].map(([key, label, def]) => (
+                <label key={String(key)} className="xl-check">
+                  <input
+                    type="checkbox"
+                    name={`rule_${key}`}
+                    defaultChecked={smsRules[String(key)] !== undefined ? Boolean(smsRules[String(key)]) : Boolean(def)}
+                    disabled={!canManage}
+                  />
+                  <span>{String(label)}</span>
+                </label>
+              ))}
+            </div>
+          </section>
+
+          <section className="xl-panel">
+            <div className="xl-panel-head">
+              <h2>Admin notification preferences &amp; thresholds</h2>
+            </div>
+            <div className="xl-form-grid xl-form-grid--3" style={{ marginBottom: 16 }}>
+              <label className="xl-field">
+                <span className="xl-field-label">Low voucher alert threshold</span>
+                <input
+                  className="xl-input xl-tabular"
+                  type="number"
+                  min={1}
+                  max={1000}
+                  name="lowVoucherThreshold"
+                  defaultValue={asNumber(notifPrefs.lowVoucherThreshold, 10)}
+                  disabled={!canManage}
+                />
+              </label>
+              <label className="xl-field">
+                <span className="xl-field-label">Low SMS balance threshold (note)</span>
+                <input
+                  className="xl-input xl-tabular"
+                  type="number"
+                  min={0}
+                  max={100000}
+                  name="lowSmsBalanceThreshold"
+                  defaultValue={asNumber(notifPrefs.lowSmsBalanceThreshold, 100)}
+                  disabled={!canManage}
+                />
+                <span className="xl-help">Saved for reference; live balance is not exposed by Moolre send API.</span>
+              </label>
+              <label className="xl-field">
+                <span className="xl-field-label">Expiry reminder lead time (hours)</span>
+                <input
+                  className="xl-input xl-tabular"
+                  type="number"
+                  min={1}
+                  max={168}
+                  name="expiryReminderHours"
+                  defaultValue={asNumber(notifPrefs.expiryReminderHours, 2)}
+                  disabled={!canManage}
+                />
+              </label>
+            </div>
+            <div className="xl-settings-checks xl-settings-checks--grid">
+              {[
+                ["paymentSuccess", "Successful payment"],
+                ["paymentFailed", "Failed payment"],
+                ["customerNew", "New customer"],
+                ["voucherGenerated", "Vouchers generated"],
+                ["voucherLow", "Vouchers running low"],
+                ["routerOnline", "Router online"],
+                ["routerOffline", "Router offline"],
+                ["gatewayDisconnected", "Gateway disconnected"],
+                ["routerConnectionFailed", "Router connection failure"],
+                ["subscriptionExpiry", "Subscription expiry"],
+                ["smsFailed", "SMS delivery failure"],
+                ["systemErrors", "System errors"],
+              ].map(([key, label]) => (
+                <label key={key} className="xl-check">
+                  <input
+                    type="checkbox"
+                    name={`notif_${key}`}
+                    defaultChecked={notifPrefs[key] !== false}
+                    disabled={!canManage}
+                  />
+                  <span>{label}</span>
+                </label>
+              ))}
+            </div>
+            {canManage && (
+              <div className="xl-form-actions">
+                <button type="submit" className="xl-btn xl-btn--primary" disabled={saving}>
+                  <Save size={15} />
+                  {saving ? "Saving…" : "Save language, SMS & alert settings"}
+                </button>
+              </div>
+            )}
+          </section>
         </form>
       ) : activeTab === "network" ? (
         <div className="xl-panel">
