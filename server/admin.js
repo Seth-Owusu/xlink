@@ -747,10 +747,25 @@ export function createAdminRouter({
     },
   );
 
-  router.post(
-    "/routers/:id/installation-script",
+  router.get(
+    "/routers/:id/onboarding-status",
     requireAdmin(userRepository),
-    requireRole(rolesAllowedToManagePackages, "You do not have permission to generate router installation scripts."),
+    async (request, response, next) => {
+      try {
+        response.json(await routerEnrollmentService.getOnboardingStatus({
+          routerId: request.params.id,
+          actor: request.admin,
+        }));
+      } catch (error) {
+        next(error);
+      }
+    },
+  );
+
+  router.post(
+    "/routers/:id/api-credential-handoff/claim",
+    requireAdmin(userRepository),
+    requireRole(rolesAllowedToManagePackages, "You do not have permission to claim router API credentials."),
     async (request, response, next) => {
       try {
         if (
@@ -762,12 +777,51 @@ export function createAdminRouter({
             Object.keys(request.body).length > 0
           )
         ) {
-          throw new HttpError(400, "Router installation script generation does not accept a request body.");
+          throw new HttpError(400, "Credential handoff claim does not accept a request body.");
+        }
+        const claimed = await routerEnrollmentService.claimApiCredentialHandoff({
+          routerId: request.params.id,
+          actor: request.admin,
+          ipAddress: request.ip,
+        });
+        response
+          .set("Cache-Control", "no-store")
+          .set("Pragma", "no-cache")
+          .json(claimed);
+      } catch (error) {
+        next(error);
+      }
+    },
+  );
+
+  router.post(
+    "/routers/:id/installation-script",
+    requireAdmin(userRepository),
+    requireRole(rolesAllowedToManagePackages, "You do not have permission to generate router installation scripts."),
+    async (request, response, next) => {
+      try {
+        let mode = "preserve-existing";
+        if (request.body !== undefined) {
+          if (
+            typeof request.body !== "object" ||
+            request.body === null ||
+            Array.isArray(request.body) ||
+            Object.keys(request.body).some((key) => key !== "mode")
+          ) {
+            throw new HttpError(400, "Router installation script generation only accepts an optional mode field.");
+          }
+          if (request.body.mode !== undefined) {
+            if (!["preserve-existing", "fresh-xlink"].includes(request.body.mode)) {
+              throw new HttpError(400, "Select a valid onboarding mode.");
+            }
+            mode = request.body.mode;
+          }
         }
         response.status(201).json(await routerEnrollmentService.createInstallationScript({
           routerId: request.params.id,
           actor: request.admin,
           ipAddress: request.ip,
+          mode,
         }));
       } catch (error) {
         next(error);

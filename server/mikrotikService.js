@@ -191,21 +191,43 @@ export function createMikroTikService({
         return false;
       }
     },
+    async probeHealth() {
+      const [resource, identity] = await Promise.all([
+        request("/rest/system/resource"),
+        request("/rest/system/identity"),
+      ]);
+      return {
+        connected: true,
+        identity: identity?.name ?? null,
+        managementAddress: host,
+        routerOsVersion: resource?.version ?? null,
+        uptime: resource?.uptime ?? null,
+        boardName: resource?.["board-name"] ?? null,
+      };
+    },
     async getRouterStatus() {
       const [resource, identity, interfacesResult, hotspotServersResult] = await Promise.all([
         request("/rest/system/resource"),
         request("/rest/system/identity"),
         request("/rest/interface"),
-        request("/rest/ip/hotspot"),
+        request("/rest/ip/hotspot").catch((error) => {
+          if (error?.diagnosticCode === "REST_NOT_FOUND") {
+            return { __notConfigured: true };
+          }
+          throw error;
+        }),
       ]);
       const interfaces = Array.isArray(interfacesResult) ? interfacesResult : [];
+      const hotspotNotConfigured = Boolean(hotspotServersResult?.__notConfigured);
       const hotspotServers = Array.isArray(hotspotServersResult) ? hotspotServersResult : [];
       const server = hotspotServers.find((item) => item?.name === hotspotServer);
-      const hotspotServerStatus = !server
-        ? "not-found"
-        : routerOsEnabled(server.disabled) || routerOsEnabled(server.invalid)
-          ? "disabled"
-          : "enabled";
+      const hotspotServerStatus = hotspotNotConfigured
+        ? "not-configured"
+        : !server
+          ? "not-found"
+          : routerOsEnabled(server.disabled) || routerOsEnabled(server.invalid)
+            ? "disabled"
+            : "enabled";
       return {
         connected: true,
         identity: identity?.name ?? null,

@@ -46,10 +46,12 @@ import {
   sendCustomerMessage,
 } from "./api";
 import {
+  claimAdminRouterApiCredentialHandoff,
   createAdminPackage,
   createAdminRouter,
   createAdminRouterEnrollment,
   createAdminRouterInstallationScript,
+  type ClaimedRouterApiCredentials,
   disableAdminRouter,
   disableAdminPackage,
   getAdminDashboard,
@@ -64,6 +66,7 @@ import {
   getAdminNotifications,
   getAdminNetwork,
   getAdminSettings,
+  reconcileAdminRouterOperation,
   retryAdminActivation,
   disconnectAdminConnection,
   extendAdminConnection,
@@ -84,6 +87,7 @@ import {
   getAdminGatewayRegistrations,
   getAdminRouterEnrollment,
   getAdminRouterGatewayRegistration,
+  getAdminRouterOnboardingStatus,
   provisionAdminRouterGateway,
   registerAdminRouterGateway,
   revokeAdminRouterGateway,
@@ -107,6 +111,8 @@ import type {
   AdminRouterInstallationScript,
   AdminRouterInput,
   AdminRouterMapping,
+  AdminRouterOnboardingStatus,
+  RouterOnboardingMode,
 } from "./adminApi";
 import { defaultImages, safeImageUrl } from "./config";
 import {
@@ -1065,7 +1071,7 @@ function statusPillVariant(status: unknown): "active" | "inactive" | "warning" |
   if (["unused", "info", "medium", "payment", "router"].includes(s)) {
     return "info";
   }
-  if (["pending", "expired", "warning", "unverified", "not_configured", "activation"].includes(s)) {
+  if (["pending", "expired", "warning", "unverified", "not_configured", "activation", "uncertain", "activation_uncertain"].includes(s)) {
     return "warning";
   }
   if (["failed", "disabled", "blocked", "offline", "disconnected", "high", "critical", "inactive", "security", "cancelled", "false"].includes(s)) {
@@ -1380,28 +1386,38 @@ function AdminOverview() {
         {network && (
           <>
             <div className="admin-router-summary">
-              <span className="admin-router-chip admin-router-chip--online"><strong>{network.routers.filter((router) => router.status === "online").length}</strong> Connected</span>
-              <span className="admin-router-chip admin-router-chip--offline"><strong>{network.routers.filter((router) => router.status === "offline").length}</strong> Disconnected</span>
-              <span className="admin-router-chip admin-router-chip--unknown"><strong>{network.routers.filter((router) => router.status === "unknown").length}</strong> Not verified</span>
+              <span className="admin-router-chip admin-router-chip--online"><strong>{network.routers.filter((router) => router.manageable === true && router.status === "online").length}</strong> Manageable</span>
+              <span className="admin-router-chip admin-router-chip--offline"><strong>{network.routers.filter((router) => !(router.manageable === true && router.status === "online") && router.status === "offline").length}</strong> Disconnected</span>
+              <span className="admin-router-chip admin-router-chip--unknown"><strong>{network.routers.filter((router) => !(router.manageable === true && router.status === "online") && router.status !== "offline").length}</strong> Not verified</span>
             </div>
             {network.routers.length ? (
               <div className="admin-table-wrap">
                 <table className="admin-table">
                   <thead><tr><th>Router</th><th>Vendor / model</th><th>Address</th><th>Live connection</th><th>Last health check</th><th>Management</th></tr></thead>
-                  <tbody>{network.routers.map((router) => (
+                  <tbody>{network.routers.map((router) => {
+                    const isManageable = router.manageable === true && router.status === "online";
+                    const label = isManageable
+                      ? (router.simulated ? "RouterOS manageable (simulated)" : "RouterOS manageable")
+                      : router.tunnelStatus === "connected"
+                        ? "Tunnel connected · not manageable"
+                        : router.status === "offline"
+                          ? "Management offline"
+                          : "Not verified";
+                    const pill = isManageable ? "active" : router.status === "offline" ? "inactive" : "neutral";
+                    return (
                     <tr key={router.id}>
                       <td><strong>{router.name}</strong></td>
                       <td>{router.vendor === "mikrotik" ? "MikroTik" : router.vendor ?? "—"}<small>{router.model ?? "Model not specified"}</small></td>
                       <td><code>{router.address}</code></td>
                       <td>
-                        <span className={`admin-status-pill admin-status-pill--${router.status === "online" ? "active" : router.status === "offline" ? "inactive" : "neutral"}`}>
-                          {router.status === "online" ? "Connected" : router.status === "offline" ? "Disconnected" : "Not verified"}
-                        </span>
+                        <span className={`admin-status-pill admin-status-pill--${pill}`}>{label}</span>
+                        {!isManageable && router.managementReason && <small>{router.managementReason}</small>}
                       </td>
                       <td>{router.lastHealthCheckAt ? new Date(router.lastHealthCheckAt).toLocaleString() : "No live check recorded"}</td>
                       <td><Link className="admin-table-link" to="/admin/routers">Open router management</Link></td>
                     </tr>
-                  ))}</tbody>
+                  );
+                  })}</tbody>
                 </table>
               </div>
             ) : <p className="admin-table-empty">No enabled router profiles are registered.</p>}
@@ -2006,6 +2022,27 @@ function AdminDataModule() {
         setActionBusy(false);
       }
     }
+    async function reconcileOperation(commandId: string) {
+      setActionBusy(true);
+      setError(null);
+      setActionMessage(null);
+      try {
+        const result = await reconcileAdminRouterOperation(commandId);
+        if (result.outcome === "found_succeeded") {
+          setActionMessage("Operation confirmed on router — user exists.");
+        } else if (result.outcome === "not_found_retryable") {
+          setActionMessage("User not found on router — safe to retry activation.");
+        } else {
+          setActionMessage(`Reconciliation status: ${result.reconciliationStatus ?? result.status}.`);
+        }
+        const refreshed = await getAdminTransactions();
+        setData(refreshed);
+      } catch (cause) {
+        setError(cause instanceof Error ? cause.message : "Unable to reconcile router operation.");
+      } finally {
+        setActionBusy(false);
+      }
+    }
     return <>
       <div className="admin-page-heading">
         <div><h2>Payments & revenue</h2><p>Track checkout transactions, confirmations, and hotspot activations.</p></div>
@@ -2024,17 +2061,39 @@ function AdminDataModule() {
         <div className="admin-panel-heading"><h2>Transactions</h2><span>{filtered.length} records</span></div>
         {filtered.length ? (
           <div className="admin-table-wrap"><table className="admin-table"><thead><tr><th>Reference</th><th>Customer</th><th>Router</th><th>Package</th><th>Amount</th><th>Status</th><th>Activation</th><th>Date</th><th>Action</th></tr></thead><tbody>
-            {filtered.map((row) => <tr key={String(row.id)}>
-              <td><code>{String(row.reference)}</code></td>
-              <td>{String(row.customerPhone ?? "—")}</td>
-              <td>{String(row.routerName ?? "Legacy / unassigned")}</td>
-              <td>{String(row.packageName ?? "—")}</td>
-              <td><strong>{formatPrice(Number(row.amountPesewas))}</strong></td>
-              <td><span className={`admin-status-pill admin-status-pill--${statusPillVariant(row.status)}`}>{String(row.status)}</span></td>
-              <td><span className={`admin-status-pill admin-status-pill--${statusPillVariant(row.activationStatus)}`}>{String(row.activationStatus)}</span></td>
-              <td>{new Date(String(row.createdAt)).toLocaleString()}</td>
-              <td>{row.status === "success" && row.activationStatus === "failed" ? <button type="button" className="admin-table-action-button admin-table-action-button--primary" disabled={actionBusy} onClick={() => void retryActivation(String(row.id))}>{actionBusy ? "Retrying…" : "Retry activation"}</button> : "—"}</td>
-            </tr>)}
+            {filtered.map((row) => {
+              const isUncertain = row.errorCode === "activation_uncertain" && row.activationStatus === "failed";
+              const lastCommandId = typeof row.lastCommandId === "string" && row.lastCommandId.trim() ? row.lastCommandId.trim() : null;
+              return <tr key={String(row.id)}>
+                <td><code>{String(row.reference)}</code></td>
+                <td>{String(row.customerPhone ?? "—")}</td>
+                <td>{String(row.routerName ?? "Legacy / unassigned")}</td>
+                <td>{String(row.packageName ?? "—")}</td>
+                <td><strong>{formatPrice(Number(row.amountPesewas))}</strong></td>
+                <td><span className={`admin-status-pill admin-status-pill--${statusPillVariant(row.status)}`}>{String(row.status)}</span></td>
+                <td>
+                  <span className={`admin-status-pill admin-status-pill--${statusPillVariant(isUncertain ? "uncertain" : row.activationStatus)}`}>
+                    {isUncertain ? "uncertain" : String(row.activationStatus)}
+                  </span>
+                  {lastCommandId && <div><small><code>{lastCommandId}</code></small></div>}
+                </td>
+                <td>{new Date(String(row.createdAt)).toLocaleString()}</td>
+                <td>
+                  {row.status === "success" && row.activationStatus === "failed" ? (
+                    <div className="admin-table-actions">
+                      {isUncertain && lastCommandId && (
+                        <button type="button" className="admin-table-action-button" disabled={actionBusy} onClick={() => void reconcileOperation(lastCommandId)}>
+                          {actionBusy ? "Checking…" : "Reconcile"}
+                        </button>
+                      )}
+                      <button type="button" className="admin-table-action-button admin-table-action-button--primary" disabled={actionBusy} onClick={() => void retryActivation(String(row.id))}>
+                        {actionBusy ? "Retrying…" : "Retry activation"}
+                      </button>
+                    </div>
+                  ) : "—"}
+                </td>
+              </tr>;
+            })}
           </tbody></table></div>
         ) : <div className="admin-table-empty">No transactions match the current filter.</div>}
       </section>
@@ -3345,6 +3404,11 @@ function AdminRouters({ admin }: { admin: AdminIdentity }) {
   const [enrollment, setEnrollment] = useState<AdminRouterEnrollment | null>(null);
   const [enrollmentToken, setEnrollmentToken] = useState<string | null>(null);
   const [installationScript, setInstallationScript] = useState<AdminRouterInstallationScript | null>(null);
+  const [onboardingMode, setOnboardingMode] = useState<RouterOnboardingMode>("fresh-xlink");
+  const [onboardingStatus, setOnboardingStatus] = useState<AdminRouterOnboardingStatus | null>(null);
+  const [onboardingRefreshing, setOnboardingRefreshing] = useState(false);
+  const [claimedCredentials, setClaimedCredentials] = useState<ClaimedRouterApiCredentials | null>(null);
+  const [claimingCredentials, setClaimingCredentials] = useState(false);
   const [installationDialogOpen, setInstallationDialogOpen] = useState(false);
   const [installationSaving, setInstallationSaving] = useState(false);
   const [installationCopied, setInstallationCopied] = useState(false);
@@ -3364,6 +3428,13 @@ function AdminRouters({ admin }: { admin: AdminIdentity }) {
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [connectionStatuses, setConnectionStatuses] = useState<Record<string, "unknown" | "online" | "offline">>({});
+  const [networkRouters, setNetworkRouters] = useState<Record<string, {
+    managementConnectionStatus?: string;
+    routerOsStatus?: string;
+    manageable?: boolean;
+    simulated?: boolean;
+    managementReason?: string | null;
+  }>>({});
   const [connectionStatusMessage, setConnectionStatusMessage] = useState<string | null>(null);
   const canManage = admin.role !== "support";
 
@@ -3434,11 +3505,33 @@ function AdminRouters({ admin }: { admin: AdminIdentity }) {
       try {
         const network = await getAdminNetwork();
         if (!active) return;
-        setConnectionStatuses(Object.fromEntries(network.routers.map((router) => [router.id, router.status])));
+        setConnectionStatuses(
+          Object.fromEntries(
+            network.routers.map((router) => [
+              router.id,
+              router.manageable === true && router.status === "online" ? "online" : router.status === "offline" ? "offline" : "unknown",
+            ]),
+          ),
+        );
+        setNetworkRouters(
+          Object.fromEntries(
+            network.routers.map((router) => [
+              router.id,
+              {
+                managementConnectionStatus: router.managementConnectionStatus,
+                routerOsStatus: router.routerOsStatus,
+                manageable: router.manageable,
+                simulated: router.simulated,
+                managementReason: router.managementReason,
+              },
+            ]),
+          ),
+        );
         setConnectionStatusMessage(network.unavailableReason || null);
       } catch (cause) {
         if (active) {
           setConnectionStatuses({});
+          setNetworkRouters({});
           setConnectionStatusMessage(cause instanceof Error ? cause.message : "Unable to retrieve live router status.");
         }
       }
@@ -3572,9 +3665,10 @@ function AdminRouters({ admin }: { admin: AdminIdentity }) {
     setEnrollmentError(null);
     setInstallationCopied(false);
     try {
-      const generated = await createAdminRouterInstallationScript(targetRouter.id);
+      const generated = await createAdminRouterInstallationScript(targetRouter.id, { mode: onboardingMode });
       setInstallationScript(generated);
       setInstallationDialogOpen(true);
+      void refreshOnboardingStatus(targetRouter.id);
       const registered = routerOverride
         ? routerOverride.registrationStatus === "registered"
         : enrollment?.status === "registered";
@@ -3602,6 +3696,18 @@ function AdminRouters({ admin }: { admin: AdminIdentity }) {
       setEnrollmentError(cause instanceof Error ? cause.message : "Unable to generate the RouterOS installation script.");
     } finally {
       setInstallationSaving(false);
+    }
+  }
+
+  async function refreshOnboardingStatus(routerId: string) {
+    setOnboardingRefreshing(true);
+    try {
+      const status = await getAdminRouterOnboardingStatus(routerId);
+      setOnboardingStatus(status);
+    } catch {
+      setOnboardingStatus(null);
+    } finally {
+      setOnboardingRefreshing(false);
     }
   }
 
@@ -3887,30 +3993,142 @@ function AdminRouters({ admin }: { admin: AdminIdentity }) {
               )}
               <div className="router-install-command">
                 <strong>One-command MikroTik installation</strong>
-                <p>Generate one command for WinBox Terminal. It checks the existing internet route, downloads this router's personalized configuration over verified HTTPS, and installs only XLINK-owned WireGuard resources. It does not replace or reset the existing configuration.</p>
+                <p>Generate a one-time command for WinBox Terminal. It downloads this router's personalized configuration over verified HTTPS and registers the router's WireGuard public key.</p>
+                <fieldset className="router-setup-fieldset">
+                  <legend>Onboarding mode</legend>
+                  <label className="router-choice">
+                    <input
+                      type="radio"
+                      name="onboardingMode"
+                      value="fresh-xlink"
+                      checked={onboardingMode === "fresh-xlink"}
+                      onChange={() => setOnboardingMode("fresh-xlink")}
+                    />
+                    <span>
+                      <strong>Fresh XLINK-only (RB760iGS / RouterOS 7.25.2)</strong>
+                      <small>No SityLink dependency. Configures xlink-wg, least-privilege xlink-api user, www-ssl:8443, scoped firewall input rule, and bootstrap self-verification callback.</small>
+                    </span>
+                  </label>
+                  <label className="router-choice">
+                    <input
+                      type="radio"
+                      name="onboardingMode"
+                      value="preserve-existing"
+                      checked={onboardingMode === "preserve-existing"}
+                      onChange={() => setOnboardingMode("preserve-existing")}
+                    />
+                    <span>
+                      <strong>Preserve existing config</strong>
+                      <small>Adds only XLINK-owned WireGuard resources without changing firewall, API users, or existing hotspot rules.</small>
+                    </span>
+                  </label>
+                </fieldset>
                 <p><strong>Router:</strong> {enrollmentRouter.displayName} · <strong>Location:</strong> {enrollmentRouter.location || "Not specified"}</p>
                 <p><strong>Router management connector:</strong> {connectionStatuses[enrollmentRouter.id] === "online" ? "Online." : connectionStatuses[enrollmentRouter.id] === "offline" ? "Offline." : "Not verified."} This is separate from WireGuard status.</p>
                 {canManage && (
-                  <button
-                    type="button"
-                    className="admin-primary-button"
-                    disabled={
-                      installationSaving ||
-                      !enrollmentRouter.enabled ||
-                      enrollmentRouter.vendor !== "mikrotik" ||
-                      (enrollment.status === "registered" && gatewayRegistration?.active === false) ||
-                      gatewayReadiness.status !== "available"
-                    }
-                    onClick={() => void handleGenerateInstallationScript(
-                      enrollment.status === "pending" || enrollment.status === "registered",
+                  <div className="router-wizard-actions">
+                    <button
+                      type="button"
+                      className="admin-primary-button"
+                      disabled={
+                        installationSaving ||
+                        !enrollmentRouter.enabled ||
+                        enrollmentRouter.vendor !== "mikrotik" ||
+                        (enrollment.status === "registered" && gatewayRegistration?.active === false) ||
+                        gatewayReadiness.status !== "available"
+                      }
+                      onClick={() => void handleGenerateInstallationScript(
+                        enrollment.status === "pending" || enrollment.status === "registered",
+                      )}
+                    >
+                      {installationSaving
+                        ? "Generating…"
+                        : installationScript || enrollment.status === "pending"
+                          ? "Generate / Regenerate Installation Command"
+                          : "Generate Installation Command"}
+                    </button>
+                    <button
+                      type="button"
+                      className="admin-secondary-button"
+                      disabled={onboardingRefreshing}
+                      onClick={() => void refreshOnboardingStatus(enrollmentRouter.id)}
+                    >
+                      {onboardingRefreshing ? "Checking…" : "Verify Connection Status"}
+                    </button>
+                  </div>
+                )}
+                {onboardingStatus && (
+                  <>
+                    <dl className="router-installation-details">
+                      <div><dt>Overall state</dt><dd><strong>{onboardingStatus.overallState}</strong></dd></div>
+                      <div><dt>1. Profile</dt><dd>{onboardingStatus.stages.profile.ready ? "Ready" : "Disabled / invalid"}</dd></div>
+                      <div><dt>2. VPS gateway agent</dt><dd>{onboardingStatus.stages.gatewayAgent.status}</dd></div>
+                      <div><dt>3. Enrollment</dt><dd>{onboardingStatus.stages.enrollment.status}</dd></div>
+                      <div><dt>4. WireGuard tunnel</dt><dd>{onboardingStatus.stages.wireguardTunnel.status}{onboardingStatus.stages.wireguardTunnel.tunnelAddress ? ` (${onboardingStatus.stages.wireguardTunnel.tunnelAddress})` : ""}</dd></div>
+                      <div><dt>5. RouterOS bootstrap</dt><dd>{onboardingStatus.stages.routerBootstrap.reported ? `Reported (${onboardingStatus.stages.routerBootstrap.report?.routerOsVersion || "RouterOS 7.x"})` : "Not reported"}</dd></div>
+                      <div><dt>6. Management proxy</dt><dd>{onboardingStatus.stages.managementProxy.proxyOnline ? onboardingStatus.stages.managementProxy.routerOsStatus : "Offline / not installed"}</dd></div>
+                      <div><dt>Hardware verified</dt><dd>{onboardingStatus.hardwareVerified ? "Yes" : "No"}</dd></div>
+                    </dl>
+                    {canManage && onboardingStatus.apiCredentialHandoff?.available && !claimedCredentials && (
+                      <div className="router-wizard-actions">
+                        <button
+                          type="button"
+                          className="admin-secondary-button"
+                          disabled={claimingCredentials}
+                          onClick={async () => {
+                            setClaimingCredentials(true);
+                            setEnrollmentError(null);
+                            try {
+                              const claimed = await claimAdminRouterApiCredentialHandoff(enrollmentRouter.id);
+                              setClaimedCredentials(claimed);
+                              await refreshOnboardingStatus(enrollmentRouter.id);
+                            } catch (claimErr) {
+                              setEnrollmentError(claimErr instanceof Error ? claimErr.message : "Could not claim API credentials.");
+                            } finally {
+                              setClaimingCredentials(false);
+                            }
+                          }}
+                        >
+                          {claimingCredentials ? "Claiming…" : "Claim One-Time API Credentials"}
+                        </button>
+                      </div>
                     )}
-                  >
-                    {installationSaving
-                      ? "Generating…"
-                      : installationScript || enrollment.status === "pending"
-                        ? "Generate / Regenerate Installation Command"
-                        : "Generate Installation Command"}
-                  </button>
+                    {claimedCredentials && claimedCredentials.routerId === enrollmentRouter.id && (
+                      <div className="router-installation-details">
+                        <p className="router-installation-warning">Save this entry into {claimedCredentials.credentialsFilePath} (mode {claimedCredentials.requiredMode}) on the London VPS now. It is held only in memory and cannot be retrieved again.</p>
+                        <textarea
+                          className="router-installation-script"
+                          readOnly
+                          spellCheck={false}
+                          value={JSON.stringify({
+                            routers: {
+                              [claimedCredentials.routerId]: {
+                                username: claimedCredentials.username,
+                                password: claimedCredentials.password,
+                                port: claimedCredentials.port,
+                              },
+                            },
+                          }, null, 2)}
+                        />
+                        <div className="router-wizard-actions">
+                          <button type="button" className="admin-secondary-button" onClick={() => setClaimedCredentials(null)}>
+                            Clear Credentials from Screen
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                    {onboardingStatus.stages.routerBootstrap.tlsActivation && (
+                      <div className="router-installation-details">
+                        <p><strong>TLS Activation Required ({onboardingStatus.stages.routerBootstrap.tlsActivation.sanExtension})</strong></p>
+                        <textarea
+                          className="router-installation-script"
+                          readOnly
+                          spellCheck={false}
+                          value={onboardingStatus.stages.routerBootstrap.tlsActivation.routerOsCommands.join("\n")}
+                        />
+                      </div>
+                    )}
+                  </>
                 )}
                 {gatewayReadiness.status !== "available" && <small>{gatewayReadiness.reason}</small>}
                 {enrollment.status === "registered" && gatewayRegistration?.active === false && <small>This WireGuard registration is revoked. Re-enrollment requires a new router key; the previous installation authorization cannot restore it.</small>}
@@ -4130,11 +4348,25 @@ function AdminRouters({ admin }: { admin: AdminIdentity }) {
                               : registrationStatus === "registered"
                                 ? "Router enrolled"
                                 : "Not enrolled";
-                const connectorLabel = connectorStatus === "online"
-                  ? "Site connector online"
-                  : connectorStatus === "offline"
-                    ? "Site connector offline"
-                    : "Site connector not verified";
+                const networkRouter = networkRouters[router.id];
+                const isManageable = networkRouter?.manageable === true && connectorStatus === "online";
+                const connectorLabel = isManageable
+                  ? (networkRouter?.simulated ? "RouterOS manageable (simulated)" : "RouterOS manageable")
+                  : networkRouter?.managementConnectionStatus === "connected" &&
+                      networkRouter?.routerOsStatus === "authentication_failed"
+                    ? "Connector up · RouterOS auth failed"
+                    : networkRouter?.managementConnectionStatus === "connected" &&
+                        networkRouter?.routerOsStatus === "certificate_error"
+                      ? "Connector up · TLS error"
+                      : networkRouter?.managementConnectionStatus === "connected" &&
+                          networkRouter?.routerOsStatus === "timeout"
+                        ? "Connector up · RouterOS timed out"
+                        : networkRouter?.managementConnectionStatus === "connected" &&
+                            networkRouter?.routerOsStatus !== "authenticated"
+                          ? "Connector up · RouterOS unverified"
+                          : connectorStatus === "offline"
+                            ? "Management offline"
+                            : "Management not verified";
                 const registrationPill = isGatewayConnected
                   ? "active"
                   : gatewayRegistration?.status === "revoked"
@@ -4142,9 +4374,9 @@ function AdminRouters({ admin }: { admin: AdminIdentity }) {
                     : gatewayRegistration || registrationStatus === "pending"
                     ? "warning"
                     : "inactive";
-                const connectorPill = connectorStatus === "online"
+                const connectorPill = isManageable
                   ? "active"
-                  : connectorStatus === "offline"
+                  : connectorStatus === "offline" || networkRouter?.managementConnectionStatus === "connected"
                     ? "inactive"
                     : "neutral";
                 return (
@@ -4158,6 +4390,7 @@ function AdminRouters({ admin }: { admin: AdminIdentity }) {
                       <span className={`admin-status-pill admin-status-pill--${registrationPill}`}>{registrationLabel}</span>
                       {gatewayRegistration && <small>{gatewayRegistration.tunnelAddress} · {gatewayRegistration.lastHandshakeAt ? `handshake ${new Date(gatewayRegistration.lastHandshakeAt).toLocaleString()}` : "no handshake"}</small>}
                       <span className={`admin-status-pill admin-status-pill--${connectorPill}`}>{connectorLabel}</span>
+                      {!isManageable && networkRouter?.managementReason && <small>{networkRouter.managementReason}</small>}
                     </div>
                   </td>
                   <td><div className="admin-table-actions">

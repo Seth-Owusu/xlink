@@ -1116,6 +1116,8 @@ test("Paystack checkout stays disabled until access credentials can be encrypted
 
 test("Paystack webhook verifies signature and provider transaction before recording success", async () => {
   const routerId = "607f1f77bcf86cd799439012";
+  const customerId = "507f1f77bcf86cd799439011";
+  const packageId = "607f1f77bcf86cd799439013";
   const transaction = {
     _id: "607f191e810c19729de860ea",
     reference: "XL-test-reference",
@@ -1123,12 +1125,15 @@ test("Paystack webhook verifies signature and provider transaction before record
     status: "pending",
     amountPesewas: 700,
     routerId,
+    customerId,
+    packageId,
     compensationRatePercent: 5,
     recipientPhone: "+233209876543",
     activationStatus: "pending",
     smsStatus: "pending",
-    packageSnapshot: { name: "Daily Pass" },
+    packageSnapshot: { name: "Daily Pass", durationSeconds: 86400 },
   };
+  const hotspotAccounts = [];
   const activationUpdates = [];
   const smsUpdates = [];
   let activations = 0;
@@ -1143,6 +1148,23 @@ test("Paystack webhook verifies signature and provider transaction before record
       },
       async markActivation(_id, status) { activationUpdates.push(status); },
       async markSms(_id, status) { smsUpdates.push(status); transaction.smsStatus = status; },
+    },
+    hotspotAccountRepository: {
+      async findForTransaction({ transactionId, routerId: targetRouterId, usernameReference }) {
+        return hotspotAccounts.find(
+          (account) =>
+            (transactionId && String(account.transactionId) === String(transactionId)) ||
+            (String(account.routerId) === String(targetRouterId) &&
+              account.usernameReference === usernameReference),
+        ) ?? null;
+      },
+      async create(input) {
+        const account = { _id: "707f191e810c19729de860eb", ...input };
+        hotspotAccounts.push(account);
+        return account;
+      },
+      async updateIfStatusIn() { return null; },
+      async backfillTransactionId() { return null; },
     },
     accessProvisioning: {
       async isReady() { return true; },
@@ -1188,6 +1210,17 @@ test("Paystack webhook verifies signature and provider transaction before record
   assert.equal(transaction.compensationPesewas, 35);
   assert.equal(transaction.accessUsername, activationCredentials.username);
   assert.equal(activations, 1);
+  assert.equal(hotspotAccounts.length, 1);
+  assert.equal(String(hotspotAccounts[0].transactionId), transaction._id);
+  assert.equal(String(hotspotAccounts[0].customerId), customerId);
+  assert.equal(String(hotspotAccounts[0].packageId), packageId);
+  assert.equal(String(hotspotAccounts[0].routerId), routerId);
+  assert.equal(hotspotAccounts[0].usernameReference, activationCredentials.username);
+  assert.equal(hotspotAccounts[0].accessStatus, "active");
+  assert.equal(
+    hotspotAccounts[0].expiresAt.getTime() - hotspotAccounts[0].activatedAt.getTime(),
+    86400 * 1000,
+  );
   assert.deepEqual(activationUpdates, ["active"]);
   assert.equal(smsMessage.to, "+233209876543");
   assert.equal(smsMessage.idempotencyKey, transaction.reference);
@@ -1205,12 +1238,15 @@ test("failed SMS delivery is reported in the webhook and payment status", async 
     status: "pending",
     amountPesewas: 700,
     routerId: "607f1f77bcf86cd799439012",
+    customerId: "507f1f77bcf86cd799439011",
+    packageId: "607f1f77bcf86cd799439013",
     compensationRatePercent: 0,
     recipientPhone: "+233209876543",
     activationStatus: "pending",
     smsStatus: "pending",
-    packageSnapshot: { name: "Daily Pass" },
+    packageSnapshot: { name: "Daily Pass", durationSeconds: 86400 },
   };
+  const hotspotAccounts = [];
   const app = createApp({
     paymentRepository: {
       async findByReference(value) {
@@ -1226,6 +1262,16 @@ test("failed SMS delivery is reported in the webhook and payment status", async 
       async markSms(_id, status, errorCode) {
         Object.assign(transaction, { smsStatus: status, smsErrorCode: errorCode });
       },
+    },
+    hotspotAccountRepository: {
+      async findForTransaction() { return null; },
+      async create(input) {
+        const account = { _id: "707f191e810c19729de860eb", ...input };
+        hotspotAccounts.push(account);
+        return account;
+      },
+      async updateIfStatusIn() { return null; },
+      async backfillTransactionId() { return null; },
     },
     accessProvisioning: {
       async activate() { return { active: true }; },
@@ -1259,6 +1305,8 @@ test("failed SMS delivery is reported in the webhook and payment status", async 
   assert.equal(transaction.status, "success");
   assert.equal(transaction.activationStatus, "active");
   assert.equal(transaction.smsStatus, "failed");
+  assert.equal(hotspotAccounts.length, 1);
+  assert.equal(hotspotAccounts[0].accessStatus, "active");
 
   const statusResponse = await request(app).get(`/api/payments/status/${reference}`);
   assert.equal(statusResponse.status, 200);

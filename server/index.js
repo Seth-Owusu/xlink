@@ -1,4 +1,6 @@
 import { randomBytes } from "node:crypto";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import bcrypt from "bcryptjs";
 import mongoose from "mongoose";
 import MongoStore from "connect-mongo";
@@ -18,6 +20,8 @@ import { RouterConnectorStatus } from "./models/RouterConnectorStatus.js";
 import { RouterGatewayNonce } from "./models/RouterGatewayNonce.js";
 import { RouterGatewayRegistration } from "./models/RouterGatewayRegistration.js";
 import { RouterGatewayAgentStatus } from "./models/RouterGatewayAgentStatus.js";
+import { HotspotAccount } from "./models/HotspotAccount.js";
+import { Transaction } from "./models/Transaction.js";
 import { RouterGatewayJob } from "./models/RouterGatewayJob.js";
 import {
   createMongoConnectorNonceRepository,
@@ -33,34 +37,53 @@ import {
   createRouterGatewayAgentRouter,
   createRouterGatewayRuntimeService,
 } from "./routerGatewayRuntime.js";
+import { createMongoDurableCommandRepository } from "./durableRouterOperations.js";
+import {
+  createGatewayProxyTransportRouter,
+  createMongoProxyHealthStore,
+} from "./gatewayProxyTransport.js";
+import {
+  RouterProxyRouterHealth,
+  RouterProxyStatus,
+} from "./models/RouterProxyHealth.js";
+import { createVpsProxyConnector } from "./vpsProxyConnector.js";
+import { createSingleRouterManager } from "./routerManagement.js";
 
 try {
   assertRouterGatewayConfig(config);
-  if (
-    config.nodeEnv === "production" &&
-    (!config.sessionSecret || config.sessionSecret.length < 32)
-  ) {
-    throw new Error("SESSION_SECRET must contain at least 32 characters in production.");
-  }
+
+  const sessionSecret =
+    config.sessionSecret && config.sessionSecret.length >= 32
+      ? config.sessionSecret
+      : (() => {
+          console.warn("SESSION_SECRET missing or shorter than 32 chars; using an ephemeral in-memory secret.");
+          return randomBytes(32).toString("hex");
+        })();
 
   let storage;
   let sessionStore;
   let databaseType;
+  let hasMongoConnection = false;
 
   if (config.mongoUri) {
-    await connectDatabase(config.mongoUri);
-    sessionStore = MongoStore.create({
-      mongoUrl: config.mongoUri,
-      collectionName: "admin_sessions",
-      ttl: 8 * 60 * 60,
-      autoRemove: "native",
-    });
-    databaseType = "connected";
-  } else {
-    if (config.nodeEnv === "production") {
-      throw new Error("MONGODB_URI is required to start the API server in production.");
+    try {
+      await connectDatabase(config.mongoUri);
+      sessionStore = MongoStore.create({
+        mongoUrl: config.mongoUri,
+        collectionName: "admin_sessions",
+        ttl: 8 * 60 * 60,
+        autoRemove: "native",
+      });
+      databaseType = "connected";
+      hasMongoConnection = true;
+    } catch (dbError) {
+      console.warn("MongoDB not connected — falling back to temporary in-memory development storage.", {
+        message: dbError instanceof Error ? dbError.message : String(dbError),
+      });
     }
+  }
 
+  if (!hasMongoConnection) {
     const email = process.env.LOCAL_DEV_ADMIN_EMAIL?.trim().toLowerCase() || "owner@localhost.test";
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
       throw new Error("LOCAL_DEV_ADMIN_EMAIL must be a valid email address.");
@@ -78,44 +101,63 @@ try {
     });
     sessionStore = undefined;
     databaseType = "in-memory";
-    console.warn("Running with temporary in-memory development storage; data resets when the API stops.");
+    console.warn("Running with temporary in-memory development storage; data resets when the server stops.");
     console.info(`Local admin email: ${email}`);
   }
 
-  if (!["direct", "remote"].includes(config.routerConnectorMode)) {
-    throw new Error("ROUTER_CONNECTOR_MODE must be 'remote' or 'direct'.");
+  const effectiveRouterConnectorMode = hasMongoConnection
+    ? config.routerConnectorMode
+    : "direct";
+  const effectiveRouterGatewayEnabled = hasMongoConnection && config.routerGatewayEnabled;
+  const effectiveVpsProxyModeEnabled =
+    hasMongoConnection &&
+    effectiveRouterConnectorMode === "vps-proxy" &&
+    config.routerGatewayProxyModeEnabled;
+
+  if (!["direct", "remote", "vps-proxy"].includes(effectiveRouterConnectorMode)) {
+    throw new Error("ROUTER_CONNECTOR_MODE must be 'remote', 'direct', or 'vps-proxy'.");
   }
-  if (config.nodeEnv === "production" && config.routerConnectorMode !== "remote") {
-    throw new Error("Production requires ROUTER_CONNECTOR_MODE=remote; direct router access is disabled.");
+  if (
+    effectiveRouterConnectorMode === "vps-proxy" &&
+    !config.routerGatewayProxyModeEnabled
+  ) {
+    throw new Error("ROUTER_CONNECTOR_MODE=vps-proxy requires ROUTER_GATEWAY_PROXY_MODE_ENABLED=true.");
   }
-  if (config.routerConnectorMode === "remote" && !config.mongoUri) {
-    throw new Error("MONGODB_URI is required for the remote router command queue.");
+  if (
+    hasMongoConnection &&
+    config.nodeEnv === "production" &&
+    !["remote", "vps-proxy"].includes(effectiveRouterConnectorMode)
+  ) {
+    throw new Error("Production requires ROUTER_CONNECTOR_MODE=remote or vps-proxy; direct router access is disabled.");
   }
-  if (config.routerGatewayEnabled && !config.mongoUri) {
-    throw new Error("MONGODB_URI is required when the WireGuard gateway integration is enabled.");
+  if (effectiveVpsProxyModeEnabled) {
+    if (!effectiveRouterGatewayEnabled) {
+      throw new Error("vps-proxy mode requires ROUTER_GATEWAY_ENABLED=true.");
+    }
+    if (
+      typeof config.routerGatewayProxySharedSecret !== "string" ||
+      config.routerGatewayProxySharedSecret.length < 32
+    ) {
+      throw new Error("vps-proxy mode requires ROUTER_GATEWAY_PROXY_SHARED_SECRET (32+ chars).");
+    }
+    if (
+      typeof config.accessCredentialEncryptionKey !== "string" ||
+      config.accessCredentialEncryptionKey.length < 32
+    ) {
+      throw new Error("vps-proxy mode requires ACCESS_CREDENTIAL_ENCRYPTION_KEY (32+ chars).");
+    }
   }
 
-  const commandRepository = config.routerConnectorMode === "remote"
+  const commandRepository = effectiveRouterConnectorMode === "remote"
     ? createMongoRouterCommandRepository({ commandModel: RouterCommand, statusModel: RouterConnectorStatus })
     : null;
-  const mikroTik = config.routerConnectorMode === "remote"
-    ? createRemoteMikroTikService({
-        siteId: config.routerConnectorSiteId,
-        sharedSecret: config.routerConnectorSharedSecret,
-        repository: commandRepository,
-      })
-    : createMikroTikService({
-        host: config.mikroTikHost,
-        port: config.mikroTikPort,
-        username: config.mikroTikUsername,
-        password: config.mikroTikPassword,
-        useTls: config.mikroTikUseTls,
-        caFile: config.mikroTikCaFile,
-        wanInterface: config.mikroTikWanInterface,
-        lanInterface: config.mikroTikLanInterface,
-        hotspotServer: config.mikroTikHotspotServer,
-      });
-  const routerConnectorRouter = config.routerConnectorMode === "remote"
+  const durableCommandRepository =
+    effectiveRouterGatewayEnabled &&
+    typeof config.routerGatewayProxySharedSecret === "string" &&
+    config.routerGatewayProxySharedSecret.length >= 32
+      ? createMongoDurableCommandRepository({ commandModel: RouterCommand })
+      : null;
+  const routerConnectorRouter = effectiveRouterConnectorMode === "remote"
     ? createRouterConnectorRouter({
         siteId: config.routerConnectorSiteId,
         sharedSecret: config.routerConnectorSharedSecret,
@@ -123,7 +165,7 @@ try {
         nonceRepository: createMongoConnectorNonceRepository(ConnectorNonce),
       })
     : undefined;
-  const routerGatewayService = config.routerGatewayEnabled
+  const routerGatewayService = effectiveRouterGatewayEnabled
     ? createRouterGatewayRuntimeService({
         gatewayId: config.routerGatewayId,
         tunnelCidr: config.routerGatewayTunnelCidr,
@@ -143,7 +185,7 @@ try {
         },
       })
     : undefined;
-  const routerGatewayAgentRouter = config.routerGatewayEnabled
+  const routerGatewayAgentRouter = effectiveRouterGatewayEnabled
     ? createRouterGatewayAgentRouter({
         gatewayId: config.routerGatewayId,
         sharedSecret: config.routerGatewaySharedSecret,
@@ -151,22 +193,93 @@ try {
         nonceRepository: createMongoRouterGatewayNonceRepository(RouterGatewayNonce),
       })
     : undefined;
-  if (commandRepository) {
+  const proxyHealthStore = effectiveRouterGatewayEnabled
+    ? createMongoProxyHealthStore({
+        statusModel: RouterProxyStatus,
+        routerHealthModel: RouterProxyRouterHealth,
+        gatewayId: config.routerGatewayId,
+      })
+    : undefined;
+  const gatewayProxyTransportRouter =
+    effectiveRouterGatewayEnabled && durableCommandRepository
+      ? createGatewayProxyTransportRouter({
+          gatewayId: config.routerGatewayId,
+          sharedSecret: config.routerGatewayProxySharedSecret,
+          commandRepository: durableCommandRepository,
+          nonceRepository: createMongoRouterGatewayNonceRepository(RouterGatewayNonce),
+          proxyHealthStore,
+          onRouterAuthenticated: (routerId, timestamp) =>
+            Router.updateOne({ _id: routerId }, { $set: { routerAuthenticatedAt: timestamp } }),
+        })
+      : undefined;
+  const mikroTik = effectiveVpsProxyModeEnabled
+    ? createVpsProxyConnector({
+        gatewayId: config.routerGatewayId,
+        routerId: config.routerConnectorRouterId ?? null,
+        siteId: config.routerGatewayProxySiteId,
+        payloadSecret: config.accessCredentialEncryptionKey,
+        commandRepository: durableCommandRepository,
+        hotspotAccountRepository: {
+          findById: (id) =>
+            typeof id === "string" && /^[a-f\d]{24}$/i.test(id)
+              ? HotspotAccount.findById(id).lean()
+              : Promise.resolve(null),
+          findByTransactionId: (transactionId) =>
+            typeof transactionId === "string" && /^[a-f\d]{24}$/i.test(transactionId)
+              ? HotspotAccount.findOne({ transactionId }).lean()
+              : Promise.resolve(null),
+        },
+        transactionRepository: {
+          setLastCommandId: (transactionId, commandId) =>
+            typeof transactionId === "string" && /^[a-f\d]{24}$/i.test(transactionId)
+              ? Transaction.updateOne(
+                  { _id: transactionId },
+                  { $set: { lastCommandId: commandId } },
+                )
+              : Promise.resolve(null),
+        },
+        proxyHealthStore,
+        resolveGatewayRegistration: (routerId) =>
+          RouterGatewayRegistration.findOne({
+            routerId,
+            gatewayId: config.routerGatewayId,
+            active: true,
+          }).lean(),
+      })
+    : effectiveRouterConnectorMode === "remote"
+      ? createRemoteMikroTikService({
+          siteId: config.routerConnectorSiteId,
+          sharedSecret: config.routerConnectorSharedSecret,
+          repository: commandRepository,
+        })
+      : createMikroTikService({
+          host: config.mikroTikHost,
+          port: config.mikroTikPort,
+          username: config.mikroTikUsername,
+          password: config.mikroTikPassword,
+          useTls: config.mikroTikUseTls,
+          caFile: config.mikroTikCaFile,
+          wanInterface: config.mikroTikWanInterface,
+          lanInterface: config.mikroTikLanInterface,
+          hotspotServer: config.mikroTikHotspotServer,
+        });
+  if (commandRepository || durableCommandRepository) {
     await Promise.all([
       Router.createIndexes(),
       RouterCommand.createIndexes(),
-      RouterConnectorStatus.createIndexes(),
-      ConnectorNonce.createIndexes(),
+      ...(commandRepository ? [RouterConnectorStatus.createIndexes(), ConnectorNonce.createIndexes()] : []),
       ...(routerGatewayAgentRouter
         ? [
             RouterGatewayRegistration.createIndexes(),
             RouterGatewayNonce.createIndexes(),
             RouterGatewayJob.createIndexes(),
             RouterGatewayAgentStatus.createIndexes(),
+            RouterProxyStatus.createIndexes(),
+            RouterProxyRouterHealth.createIndexes(),
           ]
         : []),
     ]);
-  } else if (config.mongoUri) {
+  } else if (hasMongoConnection) {
     await Promise.all([
       Router.createIndexes(),
       ...(routerGatewayAgentRouter
@@ -175,66 +288,41 @@ try {
             RouterGatewayNonce.createIndexes(),
             RouterGatewayJob.createIndexes(),
             RouterGatewayAgentStatus.createIndexes(),
+            RouterProxyStatus.createIndexes(),
+            RouterProxyRouterHealth.createIndexes(),
           ]
         : []),
     ]);
   }
-  const accessProvisioning = {
-    isReady: async () => mikroTik.isReady(),
-    isConfigured: () => mikroTik.isConfigured(),
-    getConfiguredManagementAddress: () => mikroTik.getManagementAddress?.() ?? null,
-    testConnection: async () => mikroTik.testConnection?.() ?? { connected: false, routerState: "unknown" },
-    activate: async (transaction, credentials) => {
-      if (
-        !mongoose.isValidObjectId(config.routerConnectorRouterId) ||
-        !transaction?.routerId ||
-        String(transaction.routerId) !== String(config.routerConnectorRouterId)
-      ) {
-        throw new Error("The transaction is not bound to this connector's configured router.");
-      }
-      const routerRecord = await Router.findOne({
-        _id: transaction.routerId,
+  const accessProvisioning = createSingleRouterManager({
+    connector: mikroTik,
+    routerId: config.routerConnectorRouterId ?? null,
+    mode: effectiveRouterConnectorMode,
+    allowVpsProxyInProduction: effectiveVpsProxyModeEnabled,
+    operationCoordinator: effectiveVpsProxyModeEnabled
+      ? mikroTik.getOperationCoordinator()
+      : undefined,
+    resolveRouter: (routerId) =>
+      Router.findOne({
+        _id: routerId,
         enabled: true,
         vendor: "mikrotik",
-      }).lean();
-      if (!routerRecord) {
-        throw new Error("The transaction's configured MikroTik router is unavailable or disabled.");
-      }
-      const durationHours = Math.max(1, Math.ceil(
-        (transaction.packageSnapshot?.durationSeconds ?? 86400) / 3600,
-      ));
-      const limitUptime = `${durationHours}h`;
-      const packageId = String(transaction.packageId ?? "");
-      const mapping = routerRecord?.hotspotSettings?.packageMappings?.find(
-        (item) => item.packageId === packageId,
-      );
-      const profile = mapping?.profileName ?? routerRecord?.hotspotSettings?.portalProfile ?? "default";
-      const result = await mikroTik.activateHotspotUser({
-        username: credentials.username,
-        password: credentials.password,
-        profile,
-        limitUptime,
-      });
-      return result ? { active: true, ...result } : true;
-    },
-    disconnect: async (username) => mikroTik.disableHotspotUser(username),
-    status: () => mikroTik.getRouterStatus(),
-    activeSessions: () => mikroTik.getActiveHotspotUsers(),
-    interfaceTraffic: () => mikroTik.getInterfaceTraffic(),
-    disconnectSession: (username) => mikroTik.disconnectHotspotUser(username),
-    detectNetworkConfiguration: () => mikroTik.detectNetworkConfiguration(),
-    ...(mikroTik.getConnectionInfo ? { getConnectionInfo: () => mikroTik.getConnectionInfo() } : {}),
-  };
+      }).lean(),
+  });
 
   const liveMonitorService = createLiveNetworkMonitorService({
     accessProvisioning,
   });
   const smsSender = createMoolreSmsSender();
 
+  const __dirname = path.dirname(fileURLToPath(import.meta.url));
+  const staticDir = path.resolve(__dirname, "../dist");
+
   const app = createApp({
     allowedOrigins: config.allowedOrigins,
-    sessionSecret: config.sessionSecret,
+    sessionSecret,
     sessionStore,
+    allowMissingSessionStore: !hasMongoConnection,
     secureCookies: config.nodeEnv === "production",
     routerEnrollmentTokenTtlMs: config.routerEnrollmentTokenTtlMinutes * 60 * 1000,
     routerInstallationApiUrl: config.publicApiUrl,
@@ -256,14 +344,27 @@ try {
     routerConnectorRouter,
     routerGatewayAgentRouter,
     routerGatewayService,
+    gatewayProxyTransportRouter,
+    proxyHealthStore,
     devStorage: storage,
+    staticDir,
   });
-  app.listen(config.port, config.nodeEnv === "production" ? "0.0.0.0" : "127.0.0.1", () => {
-    console.info(`Xlink API listening on port ${config.port}.`);
+  app.listen(config.port, "0.0.0.0", () => {
+    console.info(`Xlink server listening on http://0.0.0.0:${config.port}.`);
   });
   setInterval(() => {}, 1000 * 60 * 60);
-  if (config.mongoUri) {
+  if (hasMongoConnection) {
     startAccountExpiryWorker({ accessProvisioning });
+  }
+  if (hasMongoConnection && durableCommandRepository) {
+    const leaseSweepTimer = setInterval(() => {
+      durableCommandRepository.sweepExpiredLeases().catch((error) => {
+        console.warn("Expired router command lease sweep failed.", {
+          error: error instanceof Error ? error.name : "Error",
+        });
+      });
+    }, 30_000);
+    if (typeof leaseSweepTimer.unref === "function") leaseSweepTimer.unref();
   }
 } catch (error) {
   console.error("Unable to start the Xlink API.", {

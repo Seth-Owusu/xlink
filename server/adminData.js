@@ -20,6 +20,13 @@ import { requireAdmin } from "./admin.js";
 import { decryptAccessCredentials } from "./accessCredentials.js";
 import { createLiveNetworkMonitorService } from "./liveMonitorService.js";
 import { sanitizeRouterCommandResult } from "./routerCommands.js";
+import {
+  assertHotspotAccountIdentity,
+  createMongoHotspotAccountRepository,
+  extractHotspotAccountIdentity,
+  syncPaidHotspotAccount,
+} from "./hotspotAccounts.js";
+import { classifyRouterConnectivity } from "./routerConnectivity.js";
 
 function dateStart(value) {
   const date = new Date(value);
@@ -458,9 +465,22 @@ export function createAdminDataRouter({
   userRepository = {
     findActiveById: (id) => AdminUser.findOne({ _id: id, active: true }),
   },
+  hotspotAccountRepository = createMongoHotspotAccountRepository(),
+  transactionRepository = {
+    findByIdWithCredentials: (id) =>
+      Transaction.findById(id).select("+accessCredentialsEncrypted"),
+    save: (transaction) => transaction.save(),
+  },
+  auditRepository = {
+    create: (input) => AuditLog.create(input),
+  },
   gatewayOperationsAuditRepository = createGatewayOperationsAuditRepository(),
   isDatabaseReady = () => mongoose.connection?.readyState === 1,
   accessProvisioning,
+  routerGatewayService,
+  routerRepository = {
+    listEnabled: () => Router.find({ enabled: true }).sort({ createdAt: -1 }).lean(),
+  },
   credentialEncryptionKey = process.env.ACCESS_CREDENTIAL_ENCRYPTION_KEY,
   liveMonitorService = createLiveNetworkMonitorService({ accessProvisioning }),
   devStorage = null,
@@ -879,6 +899,8 @@ export function createAdminDataRouter({
           provider: transaction.provider,
           status: transaction.status,
           activationStatus: transaction.activationStatus,
+          errorCode: transaction.errorCode ?? null,
+          lastCommandId: transaction.lastCommandId ?? null,
           smsStatus: transaction.smsStatus,
           createdAt: transaction.createdAt,
           verifiedAt: transaction.verifiedAt,
@@ -894,29 +916,176 @@ export function createAdminDataRouter({
       requireManagement(request);
       if (!mongoose.isValidObjectId(request.params.id)) throw new HttpError(400, "Invalid transaction identifier.");
       if (!accessProvisioning?.activate) throw new HttpError(503, "Hotspot provisioning is not configured.");
-      const transaction = await Transaction.findById(request.params.id).select("+accessCredentialsEncrypted");
+      const transaction = await transactionRepository.findByIdWithCredentials(request.params.id);
       if (!transaction) throw new HttpError(404, "Transaction not found.");
       if (transaction.status !== "success") throw new HttpError(409, "Only successful payments can be retried.");
       const credentials = transaction.accessCredentialsEncrypted
         ? decryptAccessCredentials(transaction.accessCredentialsEncrypted, credentialEncryptionKey, transaction.reference)
         : null;
       if (!credentials) throw new HttpError(409, "This transaction has no reusable access credentials.");
-      const activation = await accessProvisioning.activate(transaction, credentials);
-      if (activation !== true && (typeof activation !== "object" || activation === null || activation.active !== true)) {
-        throw new HttpError(502, "Hotspot activation failed.");
+
+      const identity = extractHotspotAccountIdentity(transaction, credentials);
+      assertHotspotAccountIdentity(identity, { requireDuration: true });
+
+      const existingAccount = await hotspotAccountRepository.findForTransaction(identity);
+      if (
+        existingAccount?.transactionId &&
+        String(existingAccount.transactionId) !== String(identity.transactionId)
+      ) {
+        throw new HttpError(
+          409,
+          "A hotspot account for this router and username is already linked to another transaction.",
+        );
       }
+      if (existingAccount && ["expired", "revoked"].includes(existingAccount.accessStatus)) {
+        throw new HttpError(
+          409,
+          "This hotspot account is already expired or revoked and cannot be reactivated by retry.",
+        );
+      }
+      if (existingAccount?.accessStatus === "active") {
+        const reconciled = await syncPaidHotspotAccount({
+          transaction,
+          credentials,
+          status: "active",
+          hotspotAccountRepository,
+        });
+        if (transaction.activationStatus !== "active" || transaction.errorCode) {
+          transaction.activationStatus = "active";
+          transaction.errorCode = null;
+          await transactionRepository.save(transaction);
+        }
+        response.json({
+          activationStatus: "active",
+          alreadyActive: true,
+          hotspotAccountId: String(reconciled.account._id ?? reconciled.account.id),
+          expiresAt: reconciled.account.expiresAt,
+        });
+        return;
+      }
+      if (transaction.activationStatus === "active") {
+        const reconciled = await syncPaidHotspotAccount({
+          transaction,
+          credentials,
+          status: "active",
+          activatedAt: transaction.verifiedAt ? new Date(transaction.verifiedAt) : new Date(),
+          hotspotAccountRepository,
+        });
+        await auditRepository.create({
+          actorId: request.admin.id,
+          action: "payment.activation-retry",
+          resourceType: "transaction",
+          resourceId: String(transaction._id ?? transaction.id),
+          metadata: {
+            hotspotAccountId: String(reconciled.account._id ?? reconciled.account.id),
+            routerId: String(reconciled.account.routerId),
+            reconciledWithoutRouterCall: true,
+          },
+          ipAddress: request.ip,
+        });
+        response.json({
+          activationStatus: "active",
+          alreadyActive: true,
+          hotspotAccountId: String(reconciled.account._id ?? reconciled.account.id),
+          expiresAt: reconciled.account.expiresAt,
+        });
+        return;
+      }
+
+      let activation;
+      let activationError = null;
+      try {
+        activation = await accessProvisioning.activate(transaction, credentials);
+      } catch (error) {
+        activation = null;
+        activationError = error;
+      }
+      if (activation !== true && (typeof activation !== "object" || activation === null || activation.active !== true)) {
+        const isUncertain =
+          activationError?.uncertain === true ||
+          activationError?.errorCode === "activation_uncertain";
+        try {
+          await syncPaidHotspotAccount({
+            transaction,
+            credentials,
+            status: "failed",
+            hotspotAccountRepository,
+          });
+        } catch (accountError) {
+          console.error("Failed hotspot account record could not be saved during retry.", {
+            transactionId: String(transaction._id ?? transaction.id),
+            error: accountError instanceof Error ? accountError.name : "Error",
+          });
+        }
+        transaction.activationStatus = "failed";
+        transaction.errorCode = isUncertain ? "activation_uncertain" : "activation_failed";
+        if (activationError?.commandId) {
+          transaction.lastCommandId = activationError.commandId;
+        }
+        transaction.activationAttempts = (transaction.activationAttempts ?? 0) + 1;
+        await transactionRepository.save(transaction);
+        throw new HttpError(
+          isUncertain ? 504 : 502,
+          isUncertain
+            ? "Hotspot activation outcome is uncertain and requires reconciliation before retrying."
+            : "Hotspot activation failed.",
+        );
+      }
+
+      let synced;
+      try {
+        synced = await syncPaidHotspotAccount({
+          transaction,
+          credentials,
+          status: "active",
+          activatedAt: new Date(),
+          hotspotAccountRepository,
+        });
+      } catch (accountError) {
+        transaction.activationStatus = "failed";
+        transaction.errorCode = "account_record_failed";
+        if (typeof activation === "object" && activation?.commandId) {
+          transaction.lastCommandId = activation.commandId;
+        }
+        transaction.activationAttempts = (transaction.activationAttempts ?? 0) + 1;
+        await transactionRepository.save(transaction);
+        throw accountError;
+      }
+
+      if (["expired", "revoked"].includes(synced.account.accessStatus)) {
+        throw new HttpError(
+          409,
+          "This hotspot account is already expired or revoked and cannot be reactivated by retry.",
+        );
+      }
+
       transaction.activationStatus = "active";
       transaction.errorCode = null;
+      if (typeof activation === "object" && activation?.commandId) {
+        transaction.lastCommandId = activation.commandId;
+      }
       transaction.activationAttempts = (transaction.activationAttempts ?? 0) + 1;
-      await transaction.save();
-      await AuditLog.create({
+      await transactionRepository.save(transaction);
+      await auditRepository.create({
         actorId: request.admin.id,
         action: "payment.activation-retry",
         resourceType: "transaction",
-        resourceId: String(transaction._id),
+        resourceId: String(transaction._id ?? transaction.id),
+        metadata: {
+          hotspotAccountId: String(synced.account._id ?? synced.account.id),
+          routerId: String(synced.account.routerId),
+          ...(typeof activation === "object" && activation?.commandId ? { commandId: activation.commandId } : {}),
+          ...(typeof activation === "object" && activation?.reconciled ? { reconciledByCoordinator: true } : {}),
+        },
         ipAddress: request.ip,
       });
-      response.json({ activationStatus: "active" });
+      response.json({
+        activationStatus: "active",
+        hotspotAccountId: String(synced.account._id ?? synced.account.id),
+        expiresAt: synced.account.expiresAt,
+        ...(typeof activation === "object" && activation?.commandId ? { commandId: activation.commandId } : {}),
+        ...(typeof activation === "object" && activation?.reconciled ? { reconciled: true } : {}),
+      });
     } catch (error) {
       next(error);
     }
@@ -1474,7 +1643,11 @@ export function createAdminDataRouter({
       if (!accessProvisioning?.disconnect) throw new HttpError(503, "Live router disconnection is not configured.");
       const account = await HotspotAccount.findById(request.params.id);
       if (!account) throw new HttpError(404, "Hotspot account not found.");
-      await accessProvisioning.disconnect(account.usernameReference);
+      await accessProvisioning.disconnect(account.usernameReference, {
+        routerId: account.routerId,
+        sourceType: "hotspot-account",
+        sourceId: String(account._id),
+      });
       account.accessStatus = "revoked";
       await account.save();
       await AuditLog.create({
@@ -1542,7 +1715,11 @@ export function createAdminDataRouter({
       if (!accessProvisioning?.disconnect) throw new HttpError(503, "Live router blocking is not configured.");
       const account = await HotspotAccount.findById(request.params.id);
       if (!account) throw new HttpError(404, "Hotspot account not found.");
-      await accessProvisioning.disconnect(account.usernameReference);
+      await accessProvisioning.disconnect(account.usernameReference, {
+        routerId: account.routerId,
+        sourceType: "hotspot-account",
+        sourceId: String(account._id),
+      });
       account.accessStatus = "revoked";
       await account.save();
       if (account.customerId) {
@@ -1656,10 +1833,13 @@ export function createAdminDataRouter({
 
   router.get("/network", async (_request, response, next) => {
     try {
-      const routers = await Router.find({ enabled: true }).sort({ createdAt: -1 }).lean();
+      const routers = await routerRepository.listEnabled();
       let liveStatus = null;
+      let statusError = null;
+      let connectionInfo = null;
       let interfaceTraffic = null;
       let activeSessions = null;
+      let gatewayRegistrations = [];
       const connectorConfigured = Boolean(accessProvisioning?.isConfigured?.());
       const configuredAddress = normalizeManagementAddress(
         accessProvisioning?.getConfiguredManagementAddress?.(),
@@ -1667,6 +1847,24 @@ export function createAdminDataRouter({
       let unavailableReason = connectorConfigured
         ? "Unable to retrieve live router status."
         : "MikroTik connector is not configured; set the protected MIKROTIK_* settings.";
+      if (accessProvisioning?.getConnectionInfo) {
+        try {
+          connectionInfo = await accessProvisioning.getConnectionInfo();
+        } catch {
+          connectionInfo = null;
+        }
+      }
+      if (routerGatewayService?.listRouterRegistrations) {
+        try {
+          const registrations = await routerGatewayService.listRouterRegistrations();
+          gatewayRegistrations = Array.isArray(registrations) ? registrations : [];
+        } catch {
+          gatewayRegistrations = [];
+        }
+      }
+      const gatewayByRouterId = new Map(
+        gatewayRegistrations.map((registration) => [String(registration.routerId), registration]),
+      );
       if (accessProvisioning?.status && accessProvisioning?.interfaceTraffic && accessProvisioning?.activeSessions) {
         const [statusResult, trafficResult, sessionsResult] = await Promise.allSettled([
             accessProvisioning.status(),
@@ -1678,8 +1876,11 @@ export function createAdminDataRouter({
           unavailableReason = liveStatus?.connected === false
             ? "The configured MikroTik router is disconnected."
             : "AP inventory is not configured.";
-        } else if (statusResult.reason instanceof Error) {
-          unavailableReason = statusResult.reason.message;
+        } else {
+          statusError = statusResult.reason;
+          if (statusResult.reason instanceof Error) {
+            unavailableReason = statusResult.reason.message;
+          }
         }
         if (trafficResult.status === "fulfilled") {
           interfaceTraffic = trafficResult.value;
@@ -1687,32 +1888,61 @@ export function createAdminDataRouter({
         if (sessionsResult.status === "fulfilled") {
           activeSessions = sessionsResult.value;
         }
+      } else if (accessProvisioning?.status) {
+        try {
+          liveStatus = await accessProvisioning.status();
+          unavailableReason = liveStatus?.connected === false
+            ? "The configured MikroTik router is disconnected."
+            : "AP inventory is not configured.";
+        } catch (error) {
+          statusError = error;
+          if (error instanceof Error) {
+            unavailableReason = error.message;
+          }
+        }
       }
       response.json({
         routers: routers.map((routerRecord) => {
+          const routerId = String(routerRecord._id ?? routerRecord.id);
           const profileAddress = normalizeManagementAddress(routerRecord.managementAddress);
           const reportedAddress = normalizeManagementAddress(liveStatus?.managementAddress);
-          const configuredTargetMatches =
-            (reportedAddress && reportedAddress === profileAddress) ||
-            (configuredAddress && configuredAddress === profileAddress);
-          const connected = liveStatus?.connected === true && configuredTargetMatches;
-          const status = connected
-            ? "online"
-            : connectorConfigured && configuredTargetMatches
-              ? "offline"
-              : "unknown";
+          const configuredRouterId = accessProvisioning?.getConfiguredRouterId?.() ?? null;
+          const configuredTargetMatches = configuredRouterId
+            ? String(configuredRouterId) === routerId
+            : Boolean(
+                (reportedAddress && reportedAddress === profileAddress) ||
+                (configuredAddress && configuredAddress === profileAddress),
+              );
+          const connectivity = classifyRouterConnectivity({
+            routerRecord,
+            configuredTargetMatches,
+            connectorConfigured,
+            gatewayRegistration: gatewayByRouterId.get(routerId) ?? null,
+            connectionInfo: configuredTargetMatches ? connectionInfo : null,
+            liveStatus: configuredTargetMatches ? liveStatus : null,
+            statusError: configuredTargetMatches ? statusError : null,
+          });
           return {
-            id: String(routerRecord._id),
+            id: routerId,
             name: routerRecord.displayName,
             vendor: routerRecord.vendor,
             model: routerRecord.deviceModel,
             address: routerRecord.managementAddress,
-            status,
-            lastHealthCheckAt: connected ? new Date().toISOString() : routerRecord.lastHealthCheckAt,
-            liveMetricsAvailable: liveStatus !== null,
-            liveStatus,
-            interfaceTraffic,
-            activeSessions,
+            status: connectivity.status,
+            profileSaved: connectivity.profileSaved,
+            tunnelStatus: connectivity.tunnelStatus,
+            managementConnectionStatus: connectivity.managementConnectionStatus,
+            routerOsStatus: connectivity.routerOsStatus,
+            manageable: connectivity.manageable,
+            simulated: connectivity.simulated,
+            managementReason: connectivity.managementReason,
+            lastHealthCheckAt: connectivity.manageable
+              ? new Date().toISOString()
+              : routerRecord.lastHealthCheckAt ?? null,
+            liveMetricsAvailable: configuredTargetMatches && liveStatus !== null,
+            liveStatus: configuredTargetMatches ? liveStatus : null,
+            interfaceTraffic: configuredTargetMatches ? interfaceTraffic : null,
+            activeSessions: configuredTargetMatches ? activeSessions : null,
           };
         }),
         accessPoints: [],
@@ -1825,6 +2055,77 @@ export function createAdminDataRouter({
         actorId: request.admin.id,
         ipAddress: request.ip,
       });
+      response.json(result);
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.get("/router-operations", async (request, response, next) => {
+    try {
+      requireManagement(request);
+      const coordinator = accessProvisioning?.getOperationCoordinator?.() ?? null;
+      if (!coordinator?.listOperations) {
+        throw new HttpError(503, "Durable router operation tracking is not configured.");
+      }
+      const allowedStatuses = new Set(["queued", "running", "succeeded", "failed", "expired", "uncertain"]);
+      const status = typeof request.query.status === "string" ? request.query.status.trim() : null;
+      if (status && !allowedStatuses.has(status)) {
+        throw new HttpError(400, "Select a valid router operation status filter.");
+      }
+      const routerId = typeof request.query.routerId === "string" && request.query.routerId.trim()
+        ? request.query.routerId.trim()
+        : null;
+      const limit = request.query.limit !== undefined ? Number(request.query.limit) : 100;
+      if (!Number.isSafeInteger(limit) || limit < 1 || limit > 500) {
+        throw new HttpError(400, "Operation limit must be an integer between 1 and 500.");
+      }
+      const operations = await coordinator.listOperations({
+        ...(status ? { status } : {}),
+        ...(routerId ? { routerId } : {}),
+        limit,
+      });
+      response.json({ operations });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.post("/router-operations/:commandId/reconcile", async (request, response, next) => {
+    try {
+      requireManagement(request);
+      const coordinator = accessProvisioning?.getOperationCoordinator?.() ?? null;
+      if (!coordinator?.reconcileOperation) {
+        throw new HttpError(503, "Durable router operation reconciliation is not configured.");
+      }
+      const commandId = typeof request.params.commandId === "string" ? request.params.commandId.trim() : "";
+      if (!/^[A-Za-z0-9._:-]{1,64}$/.test(commandId)) {
+        throw new HttpError(400, "Invalid router command identifier.");
+      }
+      const routerId = typeof request.body?.routerId === "string" && request.body.routerId.trim()
+        ? request.body.routerId.trim()
+        : null;
+      const username = typeof request.body?.username === "string" && request.body.username.trim()
+        ? request.body.username.trim()
+        : null;
+      const result = await coordinator.reconcileOperation(commandId, {
+        ...(routerId ? { routerId } : {}),
+        ...(username ? { username } : {}),
+      });
+      await auditRepository.create({
+        actorId: request.admin.id,
+        action: "router.operation_reconcile",
+        resourceType: "router-command",
+        resourceId: commandId,
+        metadata: {
+          outcome: result.outcome ?? result.errorCode ?? result.status,
+          reconciliationStatus: result.reconciliationStatus ?? null,
+        },
+        ipAddress: request.ip,
+      }).catch(() => {});
+      if (!result.ok) {
+        throw new HttpError(result.httpStatus ?? 504, result.error ?? "Router operation reconciliation failed.");
+      }
       response.json(result);
     } catch (error) {
       next(error);

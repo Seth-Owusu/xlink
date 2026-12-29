@@ -80,7 +80,7 @@ export function buildAllowedOrigins({ nodeEnv = process.env.NODE_ENV ?? "develop
   return [...origins];
 }
 
-const port = Number(process.env.PORT ?? 5000);
+const port = Number(process.env.PORT ?? 3000);
 if (!Number.isInteger(port) || port < 1 || port > 65535) {
   throw new Error("PORT must be an integer between 1 and 65535.");
 }
@@ -98,6 +98,10 @@ if (
 const routerGatewayEnabledValue = process.env.ROUTER_GATEWAY_ENABLED ?? "false";
 if (!["true", "false"].includes(routerGatewayEnabledValue.toLowerCase())) {
   throw new Error("ROUTER_GATEWAY_ENABLED must be either true or false.");
+}
+const routerGatewayProxyModeEnabledValue = process.env.ROUTER_GATEWAY_PROXY_MODE_ENABLED ?? "false";
+if (!["true", "false"].includes(routerGatewayProxyModeEnabledValue.toLowerCase())) {
+  throw new Error("ROUTER_GATEWAY_PROXY_MODE_ENABLED must be either true or false.");
 }
 const routerGatewayHandshakeTtlSeconds = Number(
   process.env.ROUTER_GATEWAY_HANDSHAKE_TTL_SECONDS ?? 120,
@@ -146,8 +150,15 @@ export const config = {
   routerConnectorRouterId: process.env.ROUTER_CONNECTOR_ROUTER_ID,
   routerEnrollmentTokenTtlMinutes,
   routerGatewayEnabled: routerGatewayEnabledValue.toLowerCase() === "true",
+  routerGatewayProxyModeEnabled: routerGatewayProxyModeEnabledValue.toLowerCase() === "true",
   routerGatewayId: process.env.ROUTER_GATEWAY_ID,
   routerGatewaySharedSecret: process.env.ROUTER_GATEWAY_SHARED_SECRET,
+  routerGatewayProxySharedSecret: process.env.ROUTER_GATEWAY_PROXY_SHARED_SECRET,
+  routerGatewayProxySiteId:
+    process.env.ROUTER_GATEWAY_PROXY_SITE_ID?.trim() ||
+    process.env.ROUTER_CONNECTOR_SITE_ID?.trim() ||
+    "vps-proxy",
+  accessCredentialEncryptionKey: process.env.ACCESS_CREDENTIAL_ENCRYPTION_KEY,
   routerGatewayTunnelCidr: process.env.ROUTER_GATEWAY_TUNNEL_CIDR,
   routerGatewayTunnelAddress: process.env.ROUTER_GATEWAY_TUNNEL_ADDRESS,
   routerGatewayPublicKey: process.env.ROUTER_GATEWAY_PUBLIC_KEY,
@@ -156,7 +167,17 @@ export const config = {
   routerGatewayInterface: process.env.ROUTER_GATEWAY_INTERFACE ?? "wg0",
   publicApiUrl: process.env.PUBLIC_API_URL,
   routerGatewayHandshakeTtlSeconds,
-  allowedOrigins: buildAllowedOrigins(),
+  allowedOrigins: (() => {
+    try {
+      return buildAllowedOrigins();
+    } catch (error) {
+      if (!mongoUri && !process.env.FRONTEND_ORIGINS) {
+        console.warn("FRONTEND_ORIGINS not set; relying on same-origin requests.");
+        return [];
+      }
+      throw error;
+    }
+  })(),
   nodeEnv: process.env.NODE_ENV ?? "development",
 };
 

@@ -6,8 +6,14 @@ import { AuditLog } from "./models/AuditLog.js";
 import { Router } from "./models/Router.js";
 import { HttpError } from "./errors.js";
 import {
+  decryptOperationPayload,
+  encryptOperationPayload,
+} from "./durableRouterOperations.js";
+import {
+  createFreshXlinkRouterConfiguration,
   createRouterEnrollmentConfiguration,
   createRouterInstallationScript,
+  formatRouterTlsActivationInstructions,
   validateRouterInstallationGatewaySettings,
 } from "./routerInstallationScript.js";
 
@@ -15,8 +21,18 @@ const defaultTokenTtlMs = 15 * 60 * 1000;
 const minimumTokenTtlMs = 60 * 1000;
 const maximumTokenTtlMs = 24 * 60 * 60 * 1000;
 const maximumInstallationTokenTtlMs = 15 * 60 * 1000;
+const defaultHandoffTtlMs = 60 * 60 * 1000;
+const proxyHealthFreshnessMs = 90 * 1000;
 const tokenPattern = /^[A-Za-z0-9_-]{43}$/;
 const publicKeyPattern = /^[A-Za-z0-9+/]{43}=$/;
+
+function isProxyHealthFresh(proxyHealth, currentTime, freshnessMs = proxyHealthFreshnessMs) {
+  const timestamp = proxyHealth?.reportedAt ?? proxyHealth?.lastCheckedAt ?? null;
+  if (!timestamp) return false;
+  const parsed = Date.parse(timestamp);
+  if (!Number.isFinite(parsed)) return false;
+  return currentTime.getTime() - parsed <= freshnessMs;
+}
 
 export function createMongoRouterEnrollmentRepository({
   routerModel = Router,
@@ -24,7 +40,8 @@ export function createMongoRouterEnrollmentRepository({
   const withPrivateFields = (query) => query
     .select(
       "+enrollmentTokenHash +devicePublicKey +enrollmentCreatedBy " +
-      "+installationAuthorizationHash +installationAuthorizationCreatedBy",
+      "+installationAuthorizationHash +installationAuthorizationCreatedBy " +
+      "+verificationTokenHash +pendingApiCredentialHandoff.encryptedPayload",
     )
     .lean();
 
@@ -130,6 +147,7 @@ export function createMongoRouterEnrollmentRepository({
       actorId,
       gatewayId,
       registrationStatus,
+      onboardingMode = "preserve-existing",
     }) {
       const enrollmentFieldsToClear = registrationStatus === "registered"
         ? { enrollmentTokenHash: 1, enrollmentExpiresAt: 1 }
@@ -154,6 +172,7 @@ export function createMongoRouterEnrollmentRepository({
             installationAuthorizationExpiresAt: expiresAt,
             installationAuthorizationCreatedBy: actorId,
             installationAuthorizationGatewayId: gatewayId,
+            onboardingMode,
             ...(registrationStatus === "pending"
               ? { registrationStatus: "unregistered" }
               : {}),
@@ -162,6 +181,70 @@ export function createMongoRouterEnrollmentRepository({
         },
         { new: true, runValidators: true },
       ));
+    },
+    issueVerificationToken({ routerId, tokenHash, expiresAt }) {
+      return withPrivateFields(routerModel.findOneAndUpdate(
+        { _id: routerId, enabled: true, vendor: "mikrotik" },
+        {
+          $set: {
+            verificationTokenHash: tokenHash,
+            verificationTokenExpiresAt: expiresAt,
+          },
+        },
+        { new: true, runValidators: true },
+      ));
+    },
+    consumeVerificationToken({ routerId, tokenHash, verifiedAt, report }) {
+      return withPrivateFields(routerModel.findOneAndUpdate(
+        {
+          _id: routerId,
+          verificationTokenHash: tokenHash,
+          verificationTokenExpiresAt: { $gt: verifiedAt },
+          enabled: true,
+          vendor: "mikrotik",
+        },
+        {
+          $set: {
+            bootstrapVerifiedAt: verifiedAt,
+            bootstrapReport: report,
+          },
+          $unset: {
+            verificationTokenHash: 1,
+            verificationTokenExpiresAt: 1,
+          },
+        },
+        { new: true, runValidators: true },
+      ));
+    },
+    storeApiCredentialHandoff({ routerId, handoff }) {
+      return withPrivateFields(routerModel.findOneAndUpdate(
+        { _id: routerId, enabled: true, vendor: "mikrotik" },
+        { $set: { pendingApiCredentialHandoff: handoff } },
+        { new: true, runValidators: true },
+      ));
+    },
+    consumeApiCredentialHandoff({ routerId, ownerId, nowDate }) {
+      return withPrivateFields(routerModel.findOneAndUpdate(
+        {
+          _id: routerId,
+          ownerId,
+          enabled: true,
+          vendor: "mikrotik",
+          "pendingApiCredentialHandoff.handoffId": { $exists: true, $ne: null },
+          "pendingApiCredentialHandoff.expiresAt": { $gt: nowDate },
+        },
+        { $unset: { pendingApiCredentialHandoff: 1 } },
+        { new: false, runValidators: true },
+      ));
+    },
+    clearExpiredApiCredentialHandoff({ routerId, nowDate }) {
+      return routerModel.updateOne(
+        {
+          _id: routerId,
+          "pendingApiCredentialHandoff.expiresAt": { $lte: nowDate },
+        },
+        { $unset: { pendingApiCredentialHandoff: 1 } },
+      );
     },
     findByInstallationAuthorizationHash(tokenHash) {
       return withPrivateFields(
@@ -227,6 +310,9 @@ export function createMongoRouterEnrollmentRepository({
               installationAuthorizationExpiresAt: 1,
               installationAuthorizationCreatedBy: 1,
               installationAuthorizationGatewayId: 1,
+              verificationTokenHash: 1,
+              verificationTokenExpiresAt: 1,
+              pendingApiCredentialHandoff: 1,
             },
           },
         ),
@@ -240,7 +326,10 @@ export function createRouterEnrollmentService({
   userRepository,
   auditRepository = { create: (entry) => AuditLog.create(entry) },
   tokenTtlMs = defaultTokenTtlMs,
+  handoffTtlMs = defaultHandoffTtlMs,
   routerGatewayService,
+  proxyHealthStore = null,
+  credentialEncryptionKey = null,
   installationApiUrl,
   now = () => new Date(),
   generateToken = () => randomBytes(32).toString("base64url"),
@@ -476,7 +565,10 @@ export function createRouterEnrollmentService({
 
     createEnrollment,
 
-    async createInstallationScript({ routerId, actor, ipAddress }) {
+    async createInstallationScript({ routerId, actor, ipAddress, mode = "preserve-existing" }) {
+      if (!["preserve-existing", "fresh-xlink"].includes(mode)) {
+        throw new HttpError(400, "Invalid router onboarding mode.");
+      }
       const { routerRecord } = await findOwnedRouter(routerId, actor, { adoptLegacy: true });
       if (!routerRecord.enabled) throw new HttpError(409, "Disabled routers cannot use router installation.");
       if (routerRecord.vendor !== "mikrotik") {
@@ -484,6 +576,20 @@ export function createRouterEnrollmentService({
       }
       if (!routerGatewayService) {
         throw new HttpError(503, "WireGuard gateway registration is not enabled.");
+      }
+      if (mode === "fresh-xlink") {
+        if (typeof credentialEncryptionKey !== "string" || credentialEncryptionKey.length < 32) {
+          throw new HttpError(
+            503,
+            "ACCESS_CREDENTIAL_ENCRYPTION_KEY (32+ characters) must be configured before generating a fresh-xlink onboarding script.",
+          );
+        }
+        if (typeof repository.storeApiCredentialHandoff !== "function") {
+          throw new HttpError(
+            503,
+            "One-time API credential handoff storage is unavailable; refusing to generate a fresh-xlink onboarding script.",
+          );
+        }
       }
       const readiness = await routerGatewayService.getProvisioningStatus();
       if (readiness.status !== "available") {
@@ -530,6 +636,7 @@ export function createRouterEnrollmentService({
         actorId: actor.id,
         gatewayId: gatewaySettings.gatewayId,
         registrationStatus: routerRecord.registrationStatus ?? "unregistered",
+        onboardingMode: mode,
       });
       if (!authorizedRouter) {
         throw new HttpError(409, "The router installation state changed. Refresh and try again.");
@@ -541,7 +648,7 @@ export function createRouterEnrollmentService({
           resourceType: "router",
           resourceId: routerId,
           ipAddress,
-          metadata: { expiresAt, purpose: "routeros-installation" },
+          metadata: { expiresAt, purpose: "routeros-installation", mode },
         });
       } catch (error) {
         await repository.revokeInstallationAuthorization({
@@ -560,6 +667,7 @@ export function createRouterEnrollmentService({
         }),
         expiresAt,
         gatewayId: gatewaySettings.gatewayId,
+        mode,
       };
     },
 
@@ -614,6 +722,80 @@ export function createRouterEnrollmentService({
         allowRegistered: routerRecord.registrationStatus === "registered",
         ttlMs: Math.min(tokenTtlMs, maximumInstallationTokenTtlMs),
       });
+      if (routerRecord.onboardingMode === "fresh-xlink") {
+        if (typeof credentialEncryptionKey !== "string" || credentialEncryptionKey.length < 32) {
+          throw new HttpError(
+            503,
+            "ACCESS_CREDENTIAL_ENCRYPTION_KEY (32+ characters) must be configured before issuing fresh-xlink router credentials.",
+          );
+        }
+        if (typeof repository.storeApiCredentialHandoff !== "function") {
+          throw new HttpError(
+            503,
+            "One-time API credential handoff storage is unavailable; refusing to issue fresh-xlink router credentials.",
+          );
+        }
+        const verificationToken = generateToken();
+        if (!tokenPattern.test(verificationToken)) {
+          throw new Error("Verification token generator returned an invalid token.");
+        }
+        const verificationTokenHash = createHash("sha256").update(verificationToken).digest("hex");
+        const verifyExpiresAt = new Date(now().getTime() + maximumInstallationTokenTtlMs);
+        const handoffExpiresAt = new Date(now().getTime() + handoffTtlMs);
+        if (typeof repository.issueVerificationToken === "function") {
+          await repository.issueVerificationToken({
+            routerId: routerRecordId,
+            tokenHash: verificationTokenHash,
+            expiresAt: verifyExpiresAt,
+          });
+        }
+        // Generated once per download; NEVER persisted in plaintext in MongoDB or logged.
+        const ephemeralApiPassword = randomBytes(18).toString("base64url");
+        const handoffId = `handoff-${randomBytes(8).toString("hex")}`;
+        const encryptedPayload = encryptOperationPayload(
+          { username: "xlink-api", password: ephemeralApiPassword, port: 8443 },
+          credentialEncryptionKey,
+          {
+            siteId: "credential-handoff",
+            routerId: routerRecordId,
+            commandId: handoffId,
+            operation: "credentialHandoff",
+          },
+        );
+        let savedHandoff;
+        try {
+          savedHandoff = await repository.storeApiCredentialHandoff({
+            routerId: routerRecordId,
+            handoff: {
+              handoffId,
+              apiUsername: "xlink-api",
+              apiPort: 8443,
+              expiresAt: handoffExpiresAt,
+              encryptedPayload,
+            },
+          });
+        } catch {
+          throw new HttpError(
+            503,
+            "Unable to store one-time API credentials securely. Refusing to return the installation script.",
+          );
+        }
+        if (!savedHandoff) {
+          throw new HttpError(
+            409,
+            "Unable to store one-time API credentials because the router state changed. Refresh and try again.",
+          );
+        }
+        return createFreshXlinkRouterConfiguration({
+          apiUrl: installationApiUrl,
+          routerId: routerRecordId,
+          token: enrollment.token,
+          verificationToken,
+          gatewaySettings,
+          apiPassword: ephemeralApiPassword,
+          setupProfile: routerRecord.setupProfile ?? null,
+        });
+      }
       return createRouterEnrollmentConfiguration({
         apiUrl: installationApiUrl,
         routerId: routerRecordId,
@@ -733,6 +915,314 @@ export function createRouterEnrollmentService({
       return completeRegistration(claimed, devicePublicKey, ipAddress, false);
     },
 
+    async verifyBootstrap({
+      routerId,
+      token,
+      boardName,
+      architecture,
+      routerOsVersion,
+      tunnelAddress,
+      apiPort,
+      apiServiceEnabled,
+      tlsCertificatePresent,
+      firewallRuleInstalled,
+      ipAddress,
+    }) {
+      if (
+        typeof routerId !== "string" ||
+        !/^[a-f\d]{24}$/i.test(routerId) ||
+        typeof token !== "string" ||
+        !tokenPattern.test(token)
+      ) {
+        throw new HttpError(401, "Verification token is invalid or expired.");
+      }
+      if (typeof repository.consumeVerificationToken !== "function") {
+        throw new HttpError(503, "Bootstrap verification is not configured.");
+      }
+      const tokenHash = createHash("sha256").update(token).digest("hex");
+      const verifiedAt = now();
+      const report = {
+        boardName: typeof boardName === "string" ? boardName.trim().slice(0, 100) : "",
+        architecture: typeof architecture === "string" ? architecture.trim().slice(0, 60) : "",
+        routerOsVersion: typeof routerOsVersion === "string" ? routerOsVersion.trim().slice(0, 80) : "",
+        tunnelAddress: typeof tunnelAddress === "string" ? tunnelAddress.trim().slice(0, 64) : "",
+        apiPort: Number.isSafeInteger(apiPort) && apiPort >= 1 && apiPort <= 65535 ? apiPort : 8443,
+        apiServiceEnabled: Boolean(apiServiceEnabled),
+        tlsCertificatePresent: Boolean(tlsCertificatePresent),
+        firewallRuleInstalled: Boolean(firewallRuleInstalled),
+      };
+      const updated = await repository.consumeVerificationToken({
+        routerId,
+        tokenHash,
+        verifiedAt,
+        report,
+      });
+      if (!updated) {
+        throw new HttpError(401, "Verification token is invalid, expired, or already used.");
+      }
+      await audit({
+        actorId: String(updated.ownerId ?? updated._id ?? routerId),
+        action: "router.bootstrap.verify",
+        resourceType: "router",
+        resourceId: String(updated._id ?? updated.id),
+        ipAddress,
+        metadata: {
+          boardName: report.boardName,
+          routerOsVersion: report.routerOsVersion,
+          apiPort: report.apiPort,
+          apiServiceEnabled: report.apiServiceEnabled,
+          tlsCertificatePresent: report.tlsCertificatePresent,
+          firewallRuleInstalled: report.firewallRuleInstalled,
+        },
+      });
+      return {
+        ok: true,
+        routerId: String(updated._id ?? updated.id),
+        bootstrapVerifiedAt: verifiedAt.toISOString(),
+        manageable: false,
+        statusNote: "Bootstrap self-report accepted. Router stays unverified until WireGuard handshake AND VPS management proxy REST authentication succeed.",
+      };
+    },
+
+    async claimApiCredentialHandoff({ routerId, actor, ipAddress }) {
+      const { routerRecord, ownerId } = await findOwnedRouter(routerId, actor);
+      if (
+        typeof credentialEncryptionKey !== "string" ||
+        credentialEncryptionKey.length < 32
+      ) {
+        throw new HttpError(503, "ACCESS_CREDENTIAL_ENCRYPTION_KEY must be configured (32+ chars) for one-time credential handoff.");
+      }
+      if (typeof repository.consumeApiCredentialHandoff !== "function") {
+        throw new HttpError(503, "Credential handoff is not configured.");
+      }
+      const normalizedRouterId = String(routerRecord._id ?? routerRecord.id);
+      const consumed = await repository.consumeApiCredentialHandoff({
+        routerId: normalizedRouterId,
+        ownerId,
+        nowDate: now(),
+      });
+      const handoff = consumed?.pendingApiCredentialHandoff;
+      if (!handoff?.handoffId || !handoff?.encryptedPayload) {
+        throw new HttpError(404, "No active one-time API credential handoff is available. Regenerate the fresh-xlink installation command to issue a new one.");
+      }
+      let decrypted;
+      try {
+        decrypted = decryptOperationPayload(
+          handoff.encryptedPayload,
+          credentialEncryptionKey,
+          {
+            siteId: "credential-handoff",
+            routerId: normalizedRouterId,
+            commandId: handoff.handoffId,
+            operation: "credentialHandoff",
+          },
+        );
+        if (
+          typeof decrypted?.username !== "string" ||
+          !decrypted.username ||
+          typeof decrypted?.password !== "string" ||
+          !decrypted.password
+        ) {
+          throw new Error("Invalid decrypted credential payload.");
+        }
+      } catch {
+        await audit({
+          actorId: actor.id,
+          action: "router.api-credential-handoff.claim-failed",
+          resourceType: "router",
+          resourceId: normalizedRouterId,
+          ipAddress,
+          metadata: { handoffId: handoff.handoffId, errorCode: "payload_decryption_failed" },
+        }).catch(() => {});
+        const error = new HttpError(
+          500,
+          "Stored one-time API credentials could not be decrypted. Verify ACCESS_CREDENTIAL_ENCRYPTION_KEY and regenerate the fresh-xlink installation command.",
+        );
+        error.errorCode = "payload_decryption_failed";
+        throw error;
+      }
+      await audit({
+        actorId: actor.id,
+        action: "router.api-credential-handoff.claim",
+        resourceType: "router",
+        resourceId: normalizedRouterId,
+        ipAddress,
+        metadata: { handoffId: handoff.handoffId, apiUsername: handoff.apiUsername ?? "xlink-api" },
+      });
+      return {
+        routerId: normalizedRouterId,
+        username: decrypted.username,
+        password: decrypted.password,
+        port: Number.isSafeInteger(decrypted.port) ? decrypted.port : 8443,
+        credentialsFilePath: "/var/lib/xlink-proxy/router-credentials.json",
+        requiredMode: "0600",
+        oneTimeConsumed: true,
+      };
+    },
+
+    async getOnboardingStatus({ routerId, actor }) {
+      const { routerRecord } = await findOwnedRouter(routerId, actor);
+      const normalizedRouterId = String(routerRecord._id ?? routerRecord.id);
+      const gatewayReadiness = routerGatewayService
+        ? await routerGatewayService.getProvisioningStatus()
+        : { status: "unavailable", reason: "WireGuard gateway service is not enabled.", lastAgentHeartbeatAt: null };
+      const gatewayRegistration = routerGatewayService
+        ? (await routerGatewayService.getRouterRegistration(normalizedRouterId)).registration
+        : null;
+      const gatewaySettings = routerGatewayService?.getInstallationConfiguration
+        ? await routerGatewayService.getInstallationConfiguration().catch(() => null)
+        : null;
+      const proxyHealth = proxyHealthStore?.getRouterHealth
+        ? await proxyHealthStore.getRouterHealth(normalizedRouterId)
+        : null;
+      const proxyStatus = proxyHealthStore?.getProxyStatus
+        ? await proxyHealthStore.getProxyStatus()
+        : { online: false, lastPollAt: null };
+      const enrollState = enrollmentStatus(routerRecord);
+      const tunnelConnected =
+        gatewayRegistration?.active === true &&
+        gatewayRegistration.provisioningStatus === "provisioned" &&
+        gatewayRegistration.status === "connected";
+      const currentTime = now();
+      const proxyHealthFresh = isProxyHealthFresh(proxyHealth, currentTime);
+      const proxyAuthenticated =
+        Boolean(proxyStatus.online) &&
+        proxyHealthFresh &&
+        proxyHealth?.managementConnectionStatus === "connected" &&
+        proxyHealth?.routerOsStatus === "authenticated";
+      const handoff = routerRecord.pendingApiCredentialHandoff;
+      const handoffExpired = Boolean(
+        handoff?.handoffId &&
+        handoff?.expiresAt &&
+        new Date(handoff.expiresAt) <= currentTime,
+      );
+      if (handoffExpired && typeof repository.clearExpiredApiCredentialHandoff === "function") {
+        await repository.clearExpiredApiCredentialHandoff({
+          routerId: normalizedRouterId,
+          nowDate: currentTime,
+        }).catch(() => {});
+      }
+      const handoffAvailable = Boolean(
+        handoff?.handoffId &&
+        handoff?.expiresAt &&
+        new Date(handoff.expiresAt) > currentTime,
+      );
+      const assignedTunnelAddress =
+        gatewayRegistration?.tunnelAddress ??
+        routerRecord.bootstrapReport?.tunnelAddress ??
+        null;
+      const tlsPending =
+        routerRecord.onboardingMode === "fresh-xlink" &&
+        Boolean(assignedTunnelAddress) &&
+        !proxyAuthenticated &&
+        (routerRecord.bootstrapReport?.apiServiceEnabled !== true ||
+          proxyHealth?.routerOsStatus === "certificate_error");
+      const tlsActivation = tlsPending
+        ? formatRouterTlsActivationInstructions({
+            routerId: normalizedRouterId,
+            tunnelAddress: assignedTunnelAddress,
+            gatewayTunnelAddress: gatewaySettings?.gatewayTunnelAddress ?? "10.89.0.1",
+            apiPort: routerRecord.bootstrapReport?.apiPort ?? 8443,
+          })
+        : null;
+
+      const missingPrerequisites = [];
+      if (!routerRecord.enabled || routerRecord.vendor !== "mikrotik") {
+        missingPrerequisites.push("Enable a MikroTik router profile.");
+      }
+      if (gatewayReadiness.status !== "available") {
+        missingPrerequisites.push("Start the VPS WireGuard gateway agent and confirm a fresh authenticated heartbeat.");
+      }
+      if (!installationApiUrl) {
+        missingPrerequisites.push("Configure PUBLIC_API_URL with an HTTPS origin.");
+      }
+      if (enrollState !== "registered") {
+        missingPrerequisites.push("Run the generated onboarding script on the MikroTik router to redeem enrollment.");
+      }
+      if (routerRecord.onboardingMode === "fresh-xlink" && !routerRecord.bootstrapVerifiedAt) {
+        missingPrerequisites.push("Confirm RouterOS bootstrap self-verification callback (Stage 6).");
+      }
+      if (!tunnelConnected) {
+        missingPrerequisites.push("Establish a fresh WireGuard handshake from the router to the VPS gateway.");
+      }
+      if (handoffAvailable) {
+        missingPrerequisites.push("Claim the one-time API credentials and save them in /var/lib/xlink-proxy/router-credentials.json (0600) on the VPS.");
+      }
+      if (tlsActivation) {
+        missingPrerequisites.push(`Import the internal-CA leaf certificate (SAN IP:${assignedTunnelAddress}) as xlink-router-tls and enable www-ssl:${tlsActivation.apiPort}.`);
+      }
+      if (!proxyStatus.online) {
+        missingPrerequisites.push("Install and start the VPS management proxy daemon with ROUTER_GATEWAY_PROXY_SHARED_SECRET.");
+      }
+      if (proxyStatus.online && !proxyAuthenticated) {
+        missingPrerequisites.push("Import the internal-CA leaf cert on RouterOS www-ssl:8443 and save API credentials in the VPS 0600 store.");
+      }
+
+      let overallState = "ready_for_script";
+      if (!routerRecord.enabled) overallState = "disabled";
+      else if (gatewayRegistration?.status === "revoked") overallState = "revoked";
+      else if (proxyAuthenticated && tunnelConnected) overallState = "manageable";
+      else if (tunnelConnected && !proxyStatus.online) overallState = "awaiting_management_proxy";
+      else if (tunnelConnected && !proxyAuthenticated) overallState = "awaiting_router_auth";
+      else if (enrollState === "registered") overallState = "awaiting_handshake";
+      else if (gatewayReadiness.status !== "available") overallState = "awaiting_gateway_agent";
+      else if (enrollState === "pending") overallState = "awaiting_router_install";
+
+      return {
+        routerId: normalizedRouterId,
+        onboardingMode: routerRecord.onboardingMode ?? "preserve-existing",
+        overallState,
+        manageable: Boolean(proxyAuthenticated && tunnelConnected && routerRecord.enabled),
+        hardwareVerified: Boolean(proxyAuthenticated && tunnelConnected),
+        apiCredentialHandoff: {
+          available: handoffAvailable,
+          expiresAt: handoffAvailable ? new Date(handoff.expiresAt).toISOString() : null,
+        },
+        stages: {
+          profile: {
+            ready: Boolean(routerRecord.enabled && routerRecord.vendor === "mikrotik"),
+            vendor: routerRecord.vendor ?? null,
+            deviceModel: routerRecord.deviceModel ?? "",
+            firmwareVersion: routerRecord.firmwareVersion ?? "",
+          },
+          gatewayAgent: {
+            status: gatewayReadiness.status,
+            reason: gatewayReadiness.reason ?? null,
+            lastAgentHeartbeatAt: gatewayReadiness.lastAgentHeartbeatAt ?? null,
+          },
+          enrollment: {
+            status: enrollState,
+            registeredAt: routerRecord.registeredAt ?? null,
+            expiresAt: routerRecord.enrollmentExpiresAt ?? null,
+          },
+          wireguardTunnel: {
+            status: gatewayRegistration?.status ?? "not_configured",
+            provisioningStatus: gatewayRegistration?.provisioningStatus ?? "not_requested",
+            routerIdentity: gatewayRegistration?.routerIdentity ?? null,
+            tunnelAddress: gatewayRegistration?.tunnelAddress ?? null,
+            lastHandshakeAt: gatewayRegistration?.lastHandshakeAt ?? null,
+            transferRxBytes: gatewayRegistration?.transferRxBytes ?? null,
+            transferTxBytes: gatewayRegistration?.transferTxBytes ?? null,
+          },
+          routerBootstrap: {
+            reported: Boolean(routerRecord.bootstrapVerifiedAt),
+            verifiedAt: routerRecord.bootstrapVerifiedAt ?? null,
+            report: routerRecord.bootstrapReport ?? null,
+            tlsActivation,
+          },
+          managementProxy: {
+            proxyOnline: Boolean(proxyStatus.online),
+            routerHealthFresh: proxyHealthFresh,
+            lastPollAt: proxyStatus.lastPollAt ?? null,
+            lastReportedAt: proxyHealth?.reportedAt ?? null,
+            managementConnectionStatus: proxyHealth?.managementConnectionStatus ?? "not_configured",
+            routerOsStatus: proxyHealth?.routerOsStatus ?? "unavailable",
+          },
+        },
+        missingPrerequisites,
+      };
+    },
+
     async revokePendingForDisabledRouter(routerId) {
       return repository.revokePendingForDisabledRouter(routerId);
     },
@@ -767,6 +1257,46 @@ export function createRouterEnrollmentRouter({ service }) {
       response.json(await service.redeem({
         token: request.body.token,
         devicePublicKey: request.body.devicePublicKey,
+        ipAddress: request.ip,
+      }));
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.post("/verify", enrollmentLimiter, async (request, response, next) => {
+    try {
+      const allowedKeys = [
+        "routerId",
+        "token",
+        "boardName",
+        "architecture",
+        "routerOsVersion",
+        "tunnelAddress",
+        "apiPort",
+        "apiServiceEnabled",
+        "tlsCertificatePresent",
+        "firewallRuleInstalled",
+      ];
+      if (
+        typeof request.body !== "object" ||
+        request.body === null ||
+        Array.isArray(request.body) ||
+        Object.keys(request.body).some((key) => !allowedKeys.includes(key))
+      ) {
+        throw new HttpError(400, "Invalid bootstrap verification payload.");
+      }
+      response.json(await service.verifyBootstrap({
+        routerId: request.body.routerId,
+        token: request.body.token,
+        boardName: request.body.boardName,
+        architecture: request.body.architecture,
+        routerOsVersion: request.body.routerOsVersion,
+        tunnelAddress: request.body.tunnelAddress,
+        apiPort: request.body.apiPort,
+        apiServiceEnabled: request.body.apiServiceEnabled,
+        tlsCertificatePresent: request.body.tlsCertificatePresent,
+        firewallRuleInstalled: request.body.firewallRuleInstalled,
         ipAddress: request.ip,
       }));
     } catch (error) {

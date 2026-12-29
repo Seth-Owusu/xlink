@@ -1,0 +1,50 @@
+[Unit]
+Description=XLINK WireGuard Gateway Agent
+After=network-online.target systemd-networkd.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=xlink-gateway
+Group=xlink-snapshot
+WorkingDirectory=/opt/xlink
+EnvironmentFile=/etc/xlink/gateway-agent.env
+# Ensure configured WireGuard binary (default /usr/bin/wg) is executable before starting
+ExecStartPre=/bin/sh -c 'wg="${ROUTER_GATEWAY_WG_BINARY:-/usr/bin/wg}"; exec /usr/bin/test -x "$wg"'
+# Tighten private peer state dir to 0700 before Node starts (StateDirectoryMode creates both dirs 0750).
+ExecStartPre=/usr/bin/chmod 0700 /var/lib/xlink-gateway
+ExecStartPre=/usr/bin/chmod 0750 /var/lib/xlink-gateway-public
+ExecStart=/usr/bin/node /opt/xlink/server/gatewayAgent.js
+Restart=always
+RestartSec=5
+UMask=0027
+
+# Minimal capabilities: WireGuard interface & peer management only
+CapabilityBoundingSet=CAP_NET_ADMIN
+AmbientCapabilities=CAP_NET_ADMIN
+
+# Filesystem & process hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
+SystemCallArchitectures=native
+
+# Private state stays 0700/0600 inside /var/lib/xlink-gateway (enforced by ExecStartPre + gatewayAgent.js).
+# Sanitized key-free snapshot is written separately to /var/lib/xlink-gateway-public (0750/0640, group xlink-snapshot).
+StateDirectory=xlink-gateway xlink-gateway-public
+StateDirectoryMode=0750
+ReadWritePaths=/var/lib/xlink-gateway /var/lib/xlink-gateway-public
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=xlink-gateway-agent
+
+[Install]
+WantedBy=multi-user.target

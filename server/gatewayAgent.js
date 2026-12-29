@@ -72,18 +72,27 @@ export function createJsonPeerStateStore({
   const resolvedPath = resolve(filePath);
 
   async function readPeers() {
+    const directory = dirname(resolvedPath);
     let fileInfo;
     try {
       fileInfo = await lstat(resolvedPath);
     } catch (error) {
-      if (error?.code === "ENOENT") return [];
+      if (error?.code === "ENOENT") {
+        try {
+          await mkdir(directory, { recursive: true, mode: 0o700 });
+          await chmod(directory, 0o700);
+        } catch {
+          throw ownershipError("Unable to secure the gateway peer ownership state directory.");
+        }
+        return [];
+      }
       throw ownershipError("Unable to inspect the gateway peer ownership state.");
     }
     if (!fileInfo.isFile()) {
       throw ownershipError("The gateway peer ownership state must be a regular file.");
     }
     try {
-      await chmod(dirname(resolvedPath), 0o700);
+      await chmod(directory, 0o700);
       await chmod(resolvedPath, 0o600);
     } catch {
       throw ownershipError("Unable to secure the gateway peer ownership state.");
@@ -179,6 +188,90 @@ export function createJsonPeerStateStore({
         throw ownershipError("The peer is not present in XLINK ownership state.");
       }
       await writePeers(peers.filter((_item, itemIndex) => itemIndex !== index));
+    },
+  };
+}
+
+/**
+ * Decision B: Atomically writes a sanitized, read-only peer-state snapshot
+ * containing only ownership/routing metadata (zero WireGuard public/private keys)
+ * so the separate unprivileged VPS management proxy can verify peers fail-closed.
+ */
+export const DEFAULT_PRIVATE_PEER_STATE_PATH = "/var/lib/xlink-gateway/peers.json";
+export const DEFAULT_SANITIZED_PEER_SNAPSHOT_PATH = "/var/lib/xlink-gateway-public/peers-snapshot.json";
+
+export function createSanitizedPeerSnapshotWriter({
+  filePath = DEFAULT_SANITIZED_PEER_SNAPSHOT_PATH,
+  privateStatePath = DEFAULT_PRIVATE_PEER_STATE_PATH,
+  mode = 0o640,
+  directoryMode = 0o750,
+} = {}) {
+  const resolvedPath = resolve(filePath);
+  const resolvedSnapshotDir = dirname(resolvedPath);
+  if (privateStatePath) {
+    const resolvedPrivateDir = dirname(resolve(privateStatePath));
+    if (resolvedSnapshotDir === resolvedPrivateDir) {
+      throw new Error(
+        "Sanitized peer snapshot must NOT share a directory with the private 0700 peers.json state file. Use /var/lib/xlink-gateway-public/peers-snapshot.json.",
+      );
+    }
+  }
+  return {
+    async write({ gatewayId, interfaceName, peers, peerDirectory = [] }) {
+      const directoryMap = new Map();
+      if (Array.isArray(peerDirectory)) {
+        for (const entry of peerDirectory) {
+          if (isRecord(entry) && typeof entry.routerIdentity === "string") {
+            directoryMap.set(entry.routerIdentity, {
+              routerId: typeof entry.routerId === "string" ? entry.routerId : null,
+              status: typeof entry.status === "string" ? entry.status : "unknown",
+            });
+          }
+        }
+      }
+      const sanitizedPeers = [];
+      for (const peer of peers) {
+        const meta = directoryMap.get(peer.routerIdentity);
+        sanitizedPeers.push({
+          routerId: meta?.routerId ?? null,
+          routerIdentity: peer.routerIdentity,
+          tunnelAddress: peer.tunnelAddress,
+          status: meta?.status ?? "provisioned",
+          lastHandshakeSeconds: Number.isSafeInteger(peer.latestHandshakeSeconds)
+            ? peer.latestHandshakeSeconds
+            : 0,
+        });
+      }
+      const directory = dirname(resolvedPath);
+      await mkdir(directory, { recursive: true, mode: directoryMode });
+      await chmod(directory, directoryMode);
+      const temporaryPath = `${resolvedPath}.${process.pid}.${randomUUID()}.tmp`;
+      const payload = JSON.stringify({
+        version: 1,
+        gatewayId,
+        interfaceName,
+        updatedAt: new Date().toISOString(),
+        peers: sanitizedPeers,
+      });
+      try {
+        const handle = await open(temporaryPath, "wx", mode);
+        try {
+          await handle.writeFile(payload, "utf8");
+          await handle.sync();
+        } finally {
+          await handle.close();
+        }
+        await rename(temporaryPath, resolvedPath);
+        await chmod(resolvedPath, mode);
+      } catch (error) {
+        try {
+          await unlink(temporaryPath);
+        } catch (cleanupError) {
+          if (cleanupError?.code !== "ENOENT") throw cleanupError;
+        }
+        throw error;
+      }
+      return { peerCount: sanitizedPeers.length, filePath: resolvedPath };
     },
   };
 }
@@ -414,6 +507,8 @@ export function createRouterGatewayAgent({
   fetchImpl = globalThis.fetch,
   execFileImpl = execFile,
   peerStateStore = createJsonPeerStateStore(),
+  peerSnapshotWriter = null,
+  wgBinary = "wg",
   sleepImpl = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   logger = console,
 } = {}) {
@@ -443,6 +538,7 @@ export function createRouterGatewayAgent({
     expectedGatewayPublicKey: gatewayPublicKey,
     peerStateStore,
     execFileImpl,
+    binary: wgBinary,
   });
   let stopped = false;
   let consecutiveFailures = 0;
@@ -605,6 +701,21 @@ export function createRouterGatewayAgent({
     );
     const snapshot = await wireGuard.readSnapshot();
     await send("/api/router-gateway/agent/status", snapshot);
+    if (peerSnapshotWriter && typeof peerSnapshotWriter.write === "function") {
+      const ownedPeers = await peerStateStore.list();
+      const liveByKey = new Map(snapshot.peers.map((p) => [p.publicKey, p]));
+      const mergedPeers = ownedPeers.map((owned) => ({
+        routerIdentity: owned.routerIdentity,
+        tunnelAddress: owned.tunnelAddress,
+        latestHandshakeSeconds: liveByKey.get(owned.publicKey)?.latestHandshakeSeconds ?? 0,
+      }));
+      await peerSnapshotWriter.write({
+        gatewayId,
+        interfaceName,
+        peers: mergedPeers,
+        peerDirectory: Array.isArray(result.peerDirectory) ? result.peerDirectory : [],
+      });
+    }
     return { jobsProcessed: result.jobs.length, peerReports: snapshot.peers.length };
   }
 
@@ -645,6 +756,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     sharedSecret: process.env.ROUTER_GATEWAY_SHARED_SECRET,
     interfaceName: process.env.ROUTER_GATEWAY_INTERFACE ?? "wg0",
     gatewayPublicKey: process.env.ROUTER_GATEWAY_PUBLIC_KEY,
+    wgBinary: process.env.ROUTER_GATEWAY_WG_BINARY?.trim() || "/usr/bin/wg",
+    peerSnapshotWriter: createSanitizedPeerSnapshotWriter({
+      filePath: process.env.ROUTER_GATEWAY_PEER_SNAPSHOT_PATH ?? DEFAULT_SANITIZED_PEER_SNAPSHOT_PATH,
+      privateStatePath: DEFAULT_PRIVATE_PEER_STATE_PATH,
+    }),
   });
   for (const signal of ["SIGINT", "SIGTERM"]) {
     process.on(signal, () => agent.stop());

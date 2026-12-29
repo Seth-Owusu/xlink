@@ -429,12 +429,113 @@ export async function createAdminRouterEnrollment(
   );
 }
 
+export type RouterOnboardingMode = "preserve-existing" | "fresh-xlink";
+
+export interface AdminRouterOnboardingStatus {
+  routerId: string;
+  onboardingMode: RouterOnboardingMode;
+  overallState: string;
+  manageable: boolean;
+  hardwareVerified: boolean;
+  stages: {
+    profile: {
+      ready: boolean;
+      vendor: string | null;
+      deviceModel: string;
+      firmwareVersion: string;
+    };
+    gatewayAgent: {
+      status: string;
+      reason: string | null;
+      lastAgentHeartbeatAt: string | null;
+    };
+    enrollment: {
+      status: string;
+      registeredAt: string | null;
+      expiresAt: string | null;
+    };
+    wireguardTunnel: {
+      status: string;
+      provisioningStatus: string;
+      routerIdentity: string | null;
+      tunnelAddress: string | null;
+      lastHandshakeAt: string | null;
+      transferRxBytes: number | null;
+      transferTxBytes: number | null;
+    };
+    routerBootstrap: {
+      reported: boolean;
+      verifiedAt: string | null;
+      report: {
+        boardName?: string;
+        architecture?: string;
+        routerOsVersion?: string;
+        tunnelAddress?: string;
+        apiPort?: number;
+        apiServiceEnabled?: boolean;
+        tlsCertificatePresent?: boolean;
+        firewallRuleInstalled?: boolean;
+      } | null;
+      tlsActivation?: {
+        routerId: string;
+        tunnelAddress: string;
+        certificateName: string;
+        apiPort: number;
+        sanExtension: string;
+        routerOsCommands: string[];
+      } | null;
+    };
+    managementProxy: {
+      proxyOnline: boolean;
+      lastPollAt: string | null;
+      managementConnectionStatus: string;
+      routerOsStatus: string;
+    };
+  };
+  apiCredentialHandoff?: {
+    available: boolean;
+    expiresAt: string | null;
+  };
+  missingPrerequisites: string[];
+}
+
+export interface ClaimedRouterApiCredentials {
+  routerId: string;
+  username: string;
+  password: string;
+  port: number;
+  credentialsFilePath: string;
+  requiredMode: string;
+  oneTimeConsumed: boolean;
+}
+
+export async function claimAdminRouterApiCredentialHandoff(
+  id: string,
+): Promise<ClaimedRouterApiCredentials> {
+  return adminRequest<ClaimedRouterApiCredentials>(
+    `/routers/${encodeURIComponent(id)}/api-credential-handoff/claim`,
+    { method: "POST" },
+  );
+}
+
+export async function getAdminRouterOnboardingStatus(
+  id: string,
+): Promise<AdminRouterOnboardingStatus> {
+  return adminRequest<AdminRouterOnboardingStatus>(
+    `/routers/${encodeURIComponent(id)}/onboarding-status`,
+  );
+}
+
 export async function createAdminRouterInstallationScript(
   id: string,
-): Promise<AdminRouterInstallationScript> {
-  return adminRequest<AdminRouterInstallationScript>(
+  options: { mode?: RouterOnboardingMode } = {},
+): Promise<AdminRouterInstallationScript & { mode?: RouterOnboardingMode }> {
+  return adminRequest<AdminRouterInstallationScript & { mode?: RouterOnboardingMode }>(
     `/routers/${encodeURIComponent(id)}/installation-script`,
-    { method: "POST" },
+    {
+      method: "POST",
+      ...(options.mode ? { body: JSON.stringify({ mode: options.mode }) } : {}),
+    },
   );
 }
 
@@ -572,6 +673,20 @@ export interface AdminNetworkRouterStatus {
   model?: string | null;
   address: string;
   status: "unknown" | "online" | "offline";
+  profileSaved?: boolean;
+  tunnelStatus?: "connected" | "offline" | "revoked" | "not_configured";
+  managementConnectionStatus?: "connected" | "disconnected" | "not_configured" | "unmatched" | "unknown";
+  routerOsStatus?:
+    | "authenticated"
+    | "disconnected"
+    | "authentication_failed"
+    | "certificate_error"
+    | "timeout"
+    | "unavailable"
+    | "unknown";
+  manageable?: boolean;
+  simulated?: boolean;
+  managementReason?: string | null;
   lastHealthCheckAt: string | null;
 }
 
@@ -587,8 +702,63 @@ export async function getAdminSettings(): Promise<{ settings: Record<string, unk
   return adminDataRequest("/settings");
 }
 
-export async function retryAdminActivation(transactionId: string): Promise<{ activationStatus: string }> {
-  return adminDataRequest<{ activationStatus: string }>(`/transactions/${encodeURIComponent(transactionId)}/activation-retry`, { method: "POST" });
+export async function retryAdminActivation(transactionId: string): Promise<{
+  activationStatus: string;
+  reconciled?: boolean;
+  commandId?: string;
+}> {
+  return adminDataRequest(`/transactions/${encodeURIComponent(transactionId)}/activation-retry`, { method: "POST" });
+}
+
+export interface AdminRouterOperation {
+  commandId: string;
+  siteId: string;
+  transport: string;
+  routerId: string | null;
+  operation: string;
+  sourceType: string | null;
+  sourceId: string | null;
+  status: "queued" | "running" | "succeeded" | "failed" | "expired" | "uncertain";
+  attempts: number;
+  errorCode: string | null;
+  error: string | null;
+  uncertain: boolean;
+  reconciliationStatus: string | null;
+  reconciledAt: string | null;
+  leaseExpiresAt: string | null;
+  createdAt: string | null;
+  updatedAt: string | null;
+}
+
+export async function getAdminRouterOperations(params: {
+  status?: string;
+  routerId?: string;
+  limit?: number;
+} = {}): Promise<{ operations: AdminRouterOperation[] }> {
+  const query = new URLSearchParams();
+  if (params.status) query.set("status", params.status);
+  if (params.routerId) query.set("routerId", params.routerId);
+  if (params.limit !== undefined) query.set("limit", String(params.limit));
+  const suffix = query.toString() ? `?${query.toString()}` : "";
+  return adminDataRequest(`/router-operations${suffix}`);
+}
+
+export async function reconcileAdminRouterOperation(
+  commandId: string,
+  input: { routerId?: string; username?: string } = {},
+): Promise<{
+  ok: boolean;
+  outcome?: string;
+  status: string;
+  uncertain?: boolean;
+  reconciliationStatus?: string | null;
+  errorCode?: string | null;
+  error?: string | null;
+}> {
+  return adminDataRequest(`/router-operations/${encodeURIComponent(commandId)}/reconcile`, {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
 }
 
 export async function disconnectAdminConnection(accountId: string): Promise<void> {

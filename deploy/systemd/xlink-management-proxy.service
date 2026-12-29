@@ -1,0 +1,55 @@
+[Unit]
+Description=XLINK Unprivileged VPS Management Proxy Daemon
+After=network-online.target xlink-gateway-agent.service
+Wants=network-online.target xlink-gateway-agent.service
+# Fail loudly with a clear message if required pre-provisioned directories are missing
+AssertPathIsDirectory=/var/lib/xlink-gateway-public
+AssertPathIsDirectory=/etc/xlink/ca
+
+[Service]
+Type=simple
+User=xlink-proxy
+Group=xlink-proxy
+SupplementaryGroups=xlink-snapshot
+WorkingDirectory=/opt/xlink
+EnvironmentFile=/etc/xlink/management-proxy.env
+ExecStartPre=/usr/bin/test -r /var/lib/xlink-gateway-public
+ExecStartPre=/usr/bin/test -r /etc/xlink/ca
+ExecStart=/usr/bin/node /opt/xlink/server/vpsManagementProxyAgent.js
+Restart=always
+RestartSec=5
+UMask=0077
+
+# Zero Linux capabilities required (outbound HTTPS to Render + WireGuard tunnel TCP to RouterOS 8443)
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+# Filesystem & process hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+
+# Automatically create /var/lib/xlink-proxy (0700, owned by xlink-proxy:xlink-proxy)
+StateDirectory=xlink-proxy
+StateDirectoryMode=0700
+# Read-only access to the sanitized snapshot dir (separate from private peers.json)
+# and the internal CA public cert dir. Leading '-' prevents opaque 226/NAMESPACE if
+# systemd evaluates paths before AssertPathIsDirectory / ExecStartPre.
+ReadOnlyPaths=-/var/lib/xlink-gateway-public -/etc/xlink/ca
+# Explicitly hide the private WireGuard peer-state directory from the unprivileged proxy.
+InaccessiblePaths=-/var/lib/xlink-gateway
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=xlink-management-proxy
+
+[Install]
+WantedBy=multi-user.target

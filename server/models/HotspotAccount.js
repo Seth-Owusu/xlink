@@ -2,6 +2,11 @@ import mongoose from "mongoose";
 
 const hotspotAccountSchema = new mongoose.Schema(
   {
+    transactionId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Transaction",
+      default: null,
+    },
     customerId: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "Customer",
@@ -36,6 +41,14 @@ const hotspotAccountSchema = new mongoose.Schema(
   { timestamps: true, strict: "throw" },
 );
 
+hotspotAccountSchema.index(
+  { transactionId: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { transactionId: { $type: "objectId" } },
+    name: "unique_hotspot_account_transaction",
+  },
+);
 hotspotAccountSchema.index({ routerId: 1, usernameReference: 1 }, { unique: true });
 hotspotAccountSchema.index({ accessStatus: 1, expiresAt: 1 });
 hotspotAccountSchema.index({ customerId: 1, createdAt: -1 });

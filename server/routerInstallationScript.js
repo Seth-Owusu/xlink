@@ -525,3 +525,364 @@ export function validateRouterInstallationGatewaySettings(settings) {
   }
   return settings;
 }
+
+const apiUsernamePattern = /^[a-z][a-z0-9._-]{2,31}$/;
+
+/**
+ * Generates a fresh XLINK-only MikroTik RouterOS 7.25.2 onboarding script
+ * (zero dependency on legacy SityLink configuration).
+ *
+ * Stages:
+ * 1. Preflight (RouterOS 7.x, board/arch, WireGuard commands, clock check)
+ * 2. Local WireGuard interface (xlink-wg; private key stays on RouterOS)
+ * 3. One-time HTTPS enrollment redeem (/api/router-enrollment/redeem)
+ * 4. Strict response validation + /32 tunnel address + VPS peer (keepalive=25s)
+ * 5. Management API bootstrap (least-privilege xlink-api-group + user,
+ *    www-ssl:8443 restricted to <gatewayTunnelAddress>/32, scoped firewall
+ *    input rule on in-interface=xlink-wg)
+ * 6. One-time bootstrap self-verification callback (/api/router-enrollment/verify)
+ *    — reports bootstrap readiness only; NEVER marks router online/manageable.
+ */
+export function createFreshXlinkRouterConfiguration({
+  apiUrl,
+  routerId,
+  token,
+  verificationToken,
+  gatewaySettings,
+  apiPort = 8443,
+  apiUsername = "xlink-api",
+  apiPassword,
+  apiCertificateName = "xlink-router-tls",
+  setupProfile = null,
+}) {
+  if (typeof apiUrl !== "string") {
+    throw new HttpError(503, "The public API URL is not configured for router installation.");
+  }
+  let parsedApiUrl;
+  try {
+    parsedApiUrl = new URL(apiUrl);
+  } catch {
+    throw new HttpError(503, "The public API URL is invalid for router installation.");
+  }
+  if (
+    parsedApiUrl.protocol !== "https:" ||
+    parsedApiUrl.username ||
+    parsedApiUrl.password ||
+    parsedApiUrl.pathname !== "/" ||
+    parsedApiUrl.search ||
+    parsedApiUrl.hash
+  ) {
+    throw new HttpError(503, "The public API URL must be an HTTPS origin.");
+  }
+  if (!routerIdPattern.test(routerId ?? "")) {
+    throw new HttpError(400, "Invalid router identifier.");
+  }
+  if (!enrollmentTokenPattern.test(token ?? "")) {
+    throw new Error("Router installation authorization is invalid.");
+  }
+  if (!enrollmentTokenPattern.test(verificationToken ?? "")) {
+    throw new Error("Router bootstrap verification token is invalid.");
+  }
+  if (!apiUsernamePattern.test(apiUsername ?? "")) {
+    throw new HttpError(400, "RouterOS API username is invalid.");
+  }
+  if (typeof apiPassword !== "string" || apiPassword.length < 16 || apiPassword.length > 64 || /["\\$\r\n]/.test(apiPassword)) {
+    throw new Error("RouterOS API bootstrap password is invalid.");
+  }
+  if (!Number.isSafeInteger(apiPort) || apiPort < 1 || apiPort > 65535) {
+    throw new HttpError(400, "RouterOS API port must be between 1 and 65535.");
+  }
+  if (!/^[A-Za-z0-9._-]{3,64}$/.test(apiCertificateName)) {
+    throw new HttpError(400, "RouterOS TLS certificate name is invalid.");
+  }
+
+  const validatedGateway = validateRouterInstallationGatewaySettings(gatewaySettings);
+  const tunnelNetwork = parseIpv4Cidr(validatedGateway.tunnelCidr);
+  const normalizedId = routerId.toLowerCase();
+  const redeemUrl = `${parsedApiUrl.origin}/api/router-enrollment/redeem`;
+  const verifyUrl = `${parsedApiUrl.origin}/api/router-enrollment/verify`;
+  const hotspotEnabled = setupProfile?.wifiVouchers !== false;
+  const hotspotPortalHost = parsedApiUrl.hostname;
+  const ipv4PrefixMasks = Array.from({ length: 33 }, (_, prefix) =>
+    `"${ipv4MaskForPrefix(prefix)}"`,
+  ).join(";");
+
+  const hotspotScaffold = hotspotEnabled
+    ? String.raw`
+# Optional fresh XLINK Hotspot walled-garden scaffold (run after LAN/bridge hotspot wizard)
+:put "Stage 7: adding XLINK API walled-garden rule if hotspot is present."
+:onerror xlinkHotspotError in={
+  :if ([:len [/ip/hotspot/walled-garden/find where comment=($xlinkMarker . ":api")]] = 0) do={
+    /ip/hotspot/walled-garden/add dst-host="${hotspotPortalHost}" action=allow comment=($xlinkMarker . ":api")
+  }
+} do={
+  :put "Stage 7 note: hotspot walled-garden skipped until hotspot server is configured."
+}`
+    : "";
+
+  return String.raw`{
+# XLINK MikroTik RouterOS 7.25.2 FRESH Onboarding Script
+# Mode: fresh-xlink (no SityLink dependency; WireGuard private key stays on RouterOS)
+# Transport: VPS WireGuard gateway -> private internal CA TLS on www-ssl:${apiPort}
+# IMPORTANT: Run /certificate/import with your offline XLINK leaf cert+key named "${apiCertificateName}"
+#            before expecting the VPS management proxy to pass strict TLS verification.
+:local xlinkRouterId "${normalizedId}"
+:local xlinkMarker "xlink:${normalizedId}"
+:local xlinkInterfaceName "xlink-wg"
+:local xlinkExpectedGatewayId "${validatedGateway.gatewayId}"
+:local xlinkExpectedGatewayPublicKey "${validatedGateway.publicKey}"
+:local xlinkExpectedGatewayAddress "${validatedGateway.gatewayTunnelAddress}"
+:local xlinkExpectedEndpointAddress "${validatedGateway.endpointAddress}"
+:local xlinkExpectedEndpointPort ${validatedGateway.endpointPort}
+:local xlinkExpectedTunnelCidr "${validatedGateway.tunnelCidr}"
+:local xlinkTunnelNetwork [:toip "${tunnelNetwork.networkAddress}"]
+:local xlinkTunnelBroadcast [:toip "${tunnelNetwork.broadcastAddress}"]
+:local xlinkApiPort ${apiPort}
+:local xlinkApiUser "${apiUsername}"
+:local xlinkApiGroup "xlink-api-group"
+:local xlinkCertName "${apiCertificateName}"
+:local xlinkIpv4PrefixMasks {${ipv4PrefixMasks}}
+
+:put "XLINK Fresh Onboarding — Preflight: verifying RouterOS 7.x, board identity, and WireGuard."
+:local xlinkRouterOSVersion [/system/resource/get version]
+:local xlinkBoardName [/system/resource/get board-name]
+:local xlinkArchitecture [/system/resource/get architecture-name]
+:if ([:typeof $xlinkRouterOSVersion] != "str" || [:typeof $xlinkBoardName] != "str" || [:typeof $xlinkArchitecture] != "str") do={
+  :error "Preflight failed: unable to read RouterOS version, board-name, or architecture-name."
+}
+:put ("Detected board=" . $xlinkBoardName . ", arch=" . $xlinkArchitecture . ", RouterOS=" . $xlinkRouterOSVersion)
+:if ([:pick $xlinkRouterOSVersion 0 2] != "7.") do={
+  :error ("Unsupported RouterOS " . $xlinkRouterOSVersion . ". XLINK requires RouterOS 7.x (target: 7.25.2).")
+}
+:onerror xlinkWgCheckError in={
+  :local _wgIfs [/interface/wireguard/find]
+  :local _wgPeers [/interface/wireguard/peers/find]
+} do={
+  :error "Preflight failed: WireGuard commands are unavailable on this RouterOS build."
+}
+
+:put "Preflight: verifying NTP client enabled (required for HTTPS certificate validation)."
+:onerror xlinkNtpError in={
+  /system/ntp/client/set enabled=yes
+} do={
+  :put "Preflight note: NTP client could not be toggled automatically; confirm system clock manually."
+}
+
+:put "Stage 1: creating XLINK WireGuard interface (private key remains on RouterOS)."
+:local xlinkOwnedInterfaces [/interface/wireguard/find where comment=$xlinkMarker]
+:if ([:len $xlinkOwnedInterfaces] > 1) do={
+  :error "Stage 1 failed: multiple WireGuard interfaces share this XLINK marker."
+}
+:local xlinkInterfaceId
+:if ([:len $xlinkOwnedInterfaces] = 1) do={
+  :set xlinkInterfaceId [:pick $xlinkOwnedInterfaces 0]
+  :set xlinkInterfaceName [/interface/wireguard/get $xlinkInterfaceId name]
+} else={
+  :if ([:len [/interface/wireguard/find where name=$xlinkInterfaceName]] > 0) do={
+    :error "Stage 1 failed: xlink-wg exists without this profile's ownership marker."
+  }
+  /interface/wireguard/add name=$xlinkInterfaceName comment=$xlinkMarker
+  :set xlinkInterfaceId [:pick [/interface/wireguard/find where comment=$xlinkMarker] 0]
+}
+:local xlinkDevicePublicKey [/interface/wireguard/get $xlinkInterfaceId public-key]
+:if ([:typeof $xlinkDevicePublicKey] != "str" || [:len $xlinkDevicePublicKey] != 44) do={
+  :error "Stage 1 failed: RouterOS did not return a valid 44-char WireGuard public key."
+}
+
+:put "Stage 2: redeeming one-time enrollment token over verified HTTPS."
+:local xlinkReply
+:onerror xlinkFetchError,xlinkFetchAttrs in={
+  :set xlinkReply [/tool fetch url="${redeemUrl}" http-method=post http-header-field="Content-Type: application/json" http-data=("{\"token\":\"${token}\",\"devicePublicKey\":\"" . $xlinkDevicePublicKey . "\"}") check-certificate=yes output=user as-value]
+} do={
+  :local xlinkErrCode
+  :if ([:typeof $xlinkFetchAttrs] = "array") do={ :set xlinkErrCode ($xlinkFetchAttrs->"code") }
+  :if ([:typeof $xlinkErrCode] = "num") do={
+    :error ("Stage 2 failed: XLINK returned HTTP " . $xlinkErrCode . ". Check Router Profiles before retrying.")
+  }
+  :error "Stage 2 failed: HTTPS enrollment request failed. Verify internet, DNS, clock, and CA trust."
+}
+:if (($xlinkReply->"status") != "finished" || ($xlinkReply->"code") < 200 || ($xlinkReply->"code") >= 300) do={
+  :error "Stage 2 failed: XLINK did not return a 2xx enrollment response."
+}
+
+:put "Stage 3: validating registration response and assigned tunnel address."
+:local xlinkResult [:deserialize from=json value=($xlinkReply->"data") options=json.no-string-conversion]
+:if (($xlinkResult->"routerId") != $xlinkRouterId || ($xlinkResult->"registrationStatus") != "registered") do={
+  :error "Stage 3 failed: response routerId or registrationStatus did not match."
+}
+:local xlinkGateway ($xlinkResult->"gateway")
+:local xlinkTunnelAddress ($xlinkGateway->"tunnelAddress")
+:if (($xlinkGateway->"gatewayId") != $xlinkExpectedGatewayId || ($xlinkGateway->"tunnelCidr") != $xlinkExpectedTunnelCidr || ($xlinkGateway->"publicKey") != $xlinkExpectedGatewayPublicKey || ($xlinkGateway->"gatewayTunnelAddress") != $xlinkExpectedGatewayAddress || ($xlinkGateway->"endpointAddress") != $xlinkExpectedEndpointAddress || ($xlinkGateway->"endpointPort") != $xlinkExpectedEndpointPort) do={
+  :error "Stage 3 failed: gateway parameters changed since this script was generated."
+}
+:local xlinkAssignedIp [:toip $xlinkTunnelAddress]
+:if ($xlinkAssignedIp <= $xlinkTunnelNetwork || $xlinkAssignedIp >= $xlinkTunnelBroadcast || $xlinkTunnelAddress = $xlinkExpectedGatewayAddress) do={
+  :error "Stage 3 failed: assigned tunnel address is outside the usable peer subnet."
+}
+
+:put "Stage 4: configuring tunnel address and VPS WireGuard peer (keepalive=25s)."
+:local xlinkAddress ($xlinkTunnelAddress . "/32")
+:local xlinkExistingAddr [/ip/address/find where comment=$xlinkMarker]
+:if ([:len $xlinkExistingAddr] = 0) do={
+  /ip/address/add address=$xlinkAddress interface=$xlinkInterfaceName comment=$xlinkMarker
+}
+:local xlinkExistingPeer [/interface/wireguard/peers/find where comment=$xlinkMarker]
+:if ([:len $xlinkExistingPeer] = 0) do={
+  /interface/wireguard/peers/add interface=$xlinkInterfaceName public-key=$xlinkExpectedGatewayPublicKey endpoint-address=$xlinkExpectedEndpointAddress endpoint-port=$xlinkExpectedEndpointPort allowed-address=($xlinkExpectedGatewayAddress . "/32") persistent-keepalive=25s comment=$xlinkMarker
+} else={
+  /interface/wireguard/peers/set [:pick $xlinkExistingPeer 0] endpoint-address=$xlinkExpectedEndpointAddress endpoint-port=$xlinkExpectedEndpointPort allowed-address=($xlinkExpectedGatewayAddress . "/32") persistent-keepalive=25s
+}
+
+:put "Stage 5: configuring least-privilege REST API user, www-ssl:${apiPort}, and scoped firewall rule."
+:local xlinkApiServiceEnabled false
+:local xlinkTlsCertPresent false
+:local xlinkFirewallRuleInstalled false
+:if ([:len [/user/group/find where name=$xlinkApiGroup]] = 0) do={
+  /user/group/add name=$xlinkApiGroup policy=rest-api,read,write,test,!sensitive,!ftp,!reboot,!policy,!sniff,!romon,!winbox,!telnet,!ssh comment=$xlinkMarker
+}
+:if ([:len [/user/find where name=$xlinkApiUser]] = 0) do={
+  /user/add name=$xlinkApiUser group=$xlinkApiGroup password="${apiPassword}" address=($xlinkExpectedGatewayAddress . "/32") comment=$xlinkMarker
+} else={
+  /user/set [:pick [/user/find where name=$xlinkApiUser] 0] group=$xlinkApiGroup password="${apiPassword}" address=($xlinkExpectedGatewayAddress . "/32")
+}
+# Disable plaintext legacy services (keeps WinBox/SSH intact on LAN during initial onboarding)
+:onerror xlinkSvcDisableErr in={
+  /ip/service/disable telnet
+  /ip/service/disable ftp
+  /ip/service/disable www
+  /ip/service/disable api
+} do={}
+:local xlinkTlsCerts [/certificate/find where name=$xlinkCertName]
+:if ([:len $xlinkTlsCerts] = 1) do={
+  :set xlinkTlsCertPresent true
+  /ip/service/set www-ssl port=$xlinkApiPort address=($xlinkExpectedGatewayAddress . "/32") certificate=$xlinkCertName disabled=no
+  :if ([/ip/service/get www-ssl disabled] = false && [/ip/service/get www-ssl certificate] = $xlinkCertName) do={
+    :set xlinkApiServiceEnabled true
+    :put ("Stage 5: www-ssl:" . $xlinkApiPort . " enabled with certificate '" . $xlinkCertName . "' restricted to " . $xlinkExpectedGatewayAddress . "/32.")
+  } else={
+    :put ("Stage 5 WARNING: www-ssl did not report enabled with '" . $xlinkCertName . "'. Verify with /ip/service/print.")
+  }
+} else={
+  /ip/service/set www-ssl port=$xlinkApiPort address=($xlinkExpectedGatewayAddress . "/32") disabled=yes
+  :put ("Stage 5 TLS STEP REQUIRED: certificate '" . $xlinkCertName . "' is not yet imported.")
+  :put ("  1. Issue a leaf cert signed by your offline XLINK CA with CN=" . $xlinkTunnelAddress . " and subjectAltName=IP:" . $xlinkTunnelAddress)
+  :put ("  2. Upload " . $xlinkCertName . ".crt and " . $xlinkCertName . ".key to RouterOS and run:")
+  :put ("     /certificate/import file-name=" . $xlinkCertName . ".crt passphrase=\"\"")
+  :put ("     /certificate/import file-name=" . $xlinkCertName . ".key passphrase=\"\"")
+  :put ("     /certificate/set [find where common-name=\"" . $xlinkTunnelAddress . "\"] name=" . $xlinkCertName)
+  :put ("     (if common-name differs, check /certificate/print detail for the K-flag entry and rename it to " . $xlinkCertName . ")")
+  :put ("  3. Enable TLS REST API: /ip/service/set www-ssl port=" . $xlinkApiPort . " address=" . $xlinkExpectedGatewayAddress . "/32 certificate=" . $xlinkCertName . " disabled=no")
+  :put ("  4. Verify & remove uploaded key: /ip/service/print where name=www-ssl ; /file/remove " . $xlinkCertName . ".key")
+}
+:put "Stage 5 credential handoff: claim the one-time API credentials in XLINK Admin and store them in /var/lib/xlink-proxy/router-credentials.json (mode 0600) on the London VPS."
+:local xlinkFwMarker ($xlinkMarker . ":mgmt-api")
+:if ([:len [/ip/firewall/filter/find where comment=$xlinkFwMarker]] = 0) do={
+  :local xlinkInputRules [/ip/firewall/filter/find where chain=input]
+  :if ([:len $xlinkInputRules] > 0) do={
+    /ip/firewall/filter/add chain=input action=accept protocol=tcp in-interface=$xlinkInterfaceName src-address=($xlinkExpectedGatewayAddress . "/32") dst-port=$xlinkApiPort place-before=[:pick $xlinkInputRules 0] comment=$xlinkFwMarker
+  } else={
+    /ip/firewall/filter/add chain=input action=accept protocol=tcp in-interface=$xlinkInterfaceName src-address=($xlinkExpectedGatewayAddress . "/32") dst-port=$xlinkApiPort comment=$xlinkFwMarker
+  }
+}
+:set xlinkFirewallRuleInstalled true
+
+:put "Stage 6: reporting bootstrap status back to XLINK over verified HTTPS."
+:local xlinkJsonEscape do={
+  :local input [:tostr $1]
+  :local out ""
+  :for i from=0 to=([:len $input] - 1) do={
+    :local ch [:pick $input $i ($i + 1)]
+    :if ($ch = "\\") do={
+      :set out ($out . "\\\\")
+    } else={
+      :if ($ch = "\"") do={
+        :set out ($out . "\\\"")
+      } else={
+        :if ($ch = "\r") do={
+          :set out ($out . "\\r")
+        } else={
+          :if ($ch = "\n") do={
+            :set out ($out . "\\n")
+          } else={
+            :if ($ch = "\t") do={
+              :set out ($out . "\\t")
+            } else={
+              :if ($ch = "\b") do={
+                :set out ($out . "\\b")
+              } else={
+                :if ($ch = "\f") do={
+                  :set out ($out . "\\f")
+                } else={
+                  :local allowed " !#\$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[]^_\`abcdefghijklmnopqrstuvwxyz{|}~"
+                  :if ([:typeof [:find $allowed $ch]] = "num") do={
+                    :set out ($out . $ch)
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  :return $out
+}
+:local xlinkVerifyBody ("{\"routerId\":\"" . $xlinkRouterId . "\",\"token\":\"${verificationToken}\",\"boardName\":\"" . [$xlinkJsonEscape $xlinkBoardName] . "\",\"architecture\":\"" . [$xlinkJsonEscape $xlinkArchitecture] . "\",\"routerOsVersion\":\"" . [$xlinkJsonEscape $xlinkRouterOSVersion] . "\",\"tunnelAddress\":\"" . $xlinkTunnelAddress . "\",\"apiPort\":" . $xlinkApiPort . ",\"apiServiceEnabled\":" . [:tostr $xlinkApiServiceEnabled] . ",\"tlsCertificatePresent\":" . [:tostr $xlinkTlsCertPresent] . ",\"firewallRuleInstalled\":" . [:tostr $xlinkFirewallRuleInstalled] . "}")
+:onerror xlinkVerifyError in={
+  :local xlinkVerifyReply [/tool fetch url="${verifyUrl}" http-method=post http-header-field="Content-Type: application/json" http-data=$xlinkVerifyBody check-certificate=yes output=user as-value]
+  :if (($xlinkVerifyReply->"status") = "finished" && ($xlinkVerifyReply->"code") >= 200 && ($xlinkVerifyReply->"code") < 300) do={
+    :put "Stage 6: bootstrap report accepted by XLINK. Awaiting WireGuard handshake and VPS proxy REST verification."
+  } else={
+    :put "Stage 6 warning: XLINK did not confirm the bootstrap report. Check XLINK Admin onboarding status."
+  }
+} do={
+  :put "Stage 6 warning: bootstrap self-verification callback failed; enrollment and tunnel setup were preserved."
+}
+${hotspotScaffold}
+:put ("XLINK fresh onboarding script completed for router " . $xlinkRouterId . " (" . $xlinkAddress . ").")
+:put "Status honesty: XLINK will NOT mark this router online or manageable until the VPS gateway verifies the handshake AND the VPS management proxy authenticates over www-ssl:${apiPort}."
+}
+`;
+}
+
+/**
+ * Generates exact, non-secret copy-paste commands for completing two-phase
+ * internal-CA TLS certificate activation after the router receives its /32 tunnel IP.
+ */
+export function formatRouterTlsActivationInstructions({
+  routerId,
+  tunnelAddress,
+  gatewayTunnelAddress = "10.89.0.1",
+  apiPort = 8443,
+  certificateName = "xlink-router-tls",
+} = {}) {
+  if (!tunnelAddress || isIP(tunnelAddress) !== 4) {
+    return null;
+  }
+  const safeGatewayIp = isIP(gatewayTunnelAddress) === 4 ? gatewayTunnelAddress : "10.89.0.1";
+  const safePort = Number.isSafeInteger(apiPort) && apiPort >= 1 && apiPort <= 65535 ? apiPort : 8443;
+  const safeCertName = /^[A-Za-z0-9._-]{3,64}$/.test(certificateName) ? certificateName : "xlink-router-tls";
+  const safeRouterId = typeof routerId === "string" ? routerId.toLowerCase() : "router";
+
+  return {
+    routerId: safeRouterId,
+    tunnelAddress,
+    certificateName: safeCertName,
+    apiPort: safePort,
+    commonName: tunnelAddress,
+    sanExtension: `subjectAltName=IP:${tunnelAddress}`,
+    certificateFiles: [`${safeCertName}.crt`, `${safeCertName}.key`],
+    routerOsCommands: [
+      `# Issue leaf cert with CN=${tunnelAddress} and subjectAltName=IP:${tunnelAddress} signed by your offline XLINK CA.`,
+      `# Upload ${safeCertName}.crt and ${safeCertName}.key to RouterOS Files, then run:`,
+      `/certificate/import file-name=${safeCertName}.crt passphrase=""`,
+      `/certificate/import file-name=${safeCertName}.key passphrase=""`,
+      `/certificate/set [find where common-name="${tunnelAddress}"] name=${safeCertName}`,
+      `# If common-name differs, check /certificate/print detail for the K-flag entry and rename it to ${safeCertName}.`,
+      `/ip/service/set www-ssl port=${safePort} address=${safeGatewayIp}/32 certificate=${safeCertName} disabled=no`,
+      `/ip/service/print where name=www-ssl`,
+      `/file/remove ${safeCertName}.key`,
+    ],
+  };
+}
+

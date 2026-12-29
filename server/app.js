@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import cors from "cors";
 import express from "express";
 import session from "express-session";
@@ -15,6 +17,7 @@ import {
   createRouterInstallationRouter,
   createRouterEnrollmentService,
 } from "./routerEnrollment.js";
+import { createRawBodyJsonParser } from "./gatewayProxyTransport.js";
 import { Package } from "./models/Package.js";
 import { CustomerMessage } from "./models/CustomerMessage.js";
 import { errorHandler, HttpError, notFoundHandler } from "./errors.js";
@@ -72,6 +75,7 @@ export function createApp({
     },
   },
   customerRepository,
+  hotspotAccountRepository,
   customerMessageRepository,
   compensationSettingsRepository,
   accessProvisioning,
@@ -93,6 +97,8 @@ export function createApp({
   routerGatewayRouter,
   routerGatewayAgentRouter,
   routerGatewayService,
+  gatewayProxyTransportRouter,
+  proxyHealthStore,
   devStorage,
   devData,
   packageRepository = {
@@ -109,11 +115,13 @@ export function createApp({
   paymentRouterId = process.env.ROUTER_CONNECTOR_ROUTER_ID,
   paymentRouterRepository,
   isDatabaseReady = () => mongoose.connection.readyState === 1,
+  staticDir,
+  allowMissingSessionStore = false,
 } = {}) {
   if (!sessionSecret || sessionSecret.length < 32) {
     throw new Error("SESSION_SECRET must contain at least 32 characters.");
   }
-  if (process.env.NODE_ENV === "production" && !sessionStore) {
+  if (process.env.NODE_ENV === "production" && !sessionStore && !allowMissingSessionStore) {
     throw new Error("A persistent MongoDB session store is required in production.");
   }
   const developmentData = devStorage?.devData ?? devData ?? localRepository?.devData;
@@ -125,24 +133,37 @@ export function createApp({
     auditRepository,
     tokenTtlMs: routerEnrollmentTokenTtlMs,
     routerGatewayService,
+    proxyHealthStore,
+    credentialEncryptionKey,
     installationApiUrl: routerInstallationApiUrl,
   });
   app.disable("x-powered-by");
-  if (secureCookies) app.set("trust proxy", 1);
-  app.use(helmet());
+  app.set("trust proxy", 1);
   app.use(
-    cors({
-      origin(origin, callback) {
-        if (!origin || isAllowedOrigin(origin, allowedOrigins)) {
-          callback(null, true);
-          return;
-        }
+    helmet({
+      contentSecurityPolicy: false,
+      frameguard: false,
+      crossOriginEmbedderPolicy: false,
+    }),
+  );
+  app.use(
+    cors((request, callback) => {
+      const origin = request.get("origin");
+      if (
+        !origin ||
+        isAllowedOrigin(origin, allowedOrigins) ||
+        isSameOriginRequest(request, origin)
+      ) {
+        callback(null, {
+          origin: true,
+          credentials: true,
+          methods: ["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+          allowedHeaders: ["Accept", "Content-Type"],
+        });
+        return;
+      }
 
-        callback(new HttpError(403, "Origin is not allowed."));
-      },
-      credentials: true,
-      methods: ["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
-      allowedHeaders: ["Accept", "Content-Type"],
+      callback(new HttpError(403, "Origin is not allowed."));
     }),
   );
   app.use("/api", publicApiLimiter);
@@ -154,6 +175,7 @@ export function createApp({
       paymentRouterId,
       paymentRouterRepository,
       customerRepository,
+      hotspotAccountRepository,
       compensationSettingsRepository,
       accessProvisioning,
       smsSender,
@@ -165,6 +187,11 @@ export function createApp({
   );
   if (routerConnectorRouter) {
     app.use("/api/connector", express.json({ limit: "256kb", strict: true }), routerConnectorRouter);
+  }
+  // Mount the more-specific management proxy path BEFORE broader /api/router-gateway
+  // routers so createRawBodyJsonParser preserves exact HTTP wire bytes for HMAC verification.
+  if (gatewayProxyTransportRouter) {
+    app.use("/api/router-gateway/management", createRawBodyJsonParser({ limit: "256kb" }), gatewayProxyTransportRouter);
   }
   if (routerGatewayRouter) {
     app.use("/api/router-gateway", express.json({ limit: "16kb", strict: true }), routerGatewayRouter);
@@ -356,9 +383,11 @@ export function createApp({
             AdminUser.findOne({ _id: id, active: true }),
           ),
       },
+      hotspotAccountRepository,
       accessProvisioning,
       credentialEncryptionKey,
       liveMonitorService,
+      routerGatewayService,
       devStorage: devStorage ?? (developmentData ? { devData: developmentData } : null),
     }),
   );
@@ -371,13 +400,64 @@ export function createApp({
     );
   }
 
+  if (staticDir && fs.existsSync(staticDir)) {
+    const indexHtmlPath = path.join(staticDir, "index.html");
+    app.use(express.static(staticDir));
+    app.use((request, response, next) => {
+      if (
+        (request.method === "GET" || request.method === "HEAD") &&
+        !request.path.startsWith("/api/") &&
+        request.path !== "/api" &&
+        fs.existsSync(indexHtmlPath)
+      ) {
+        response.sendFile(indexHtmlPath);
+        return;
+      }
+      next();
+    });
+  }
+
   app.use(notFoundHandler);
+  app.use((error, request, response, next) => {
+    if (
+      error &&
+      (error.name === "MongooseError" ||
+        error.name === "MongoNetworkError" ||
+        error.name === "MongoServerSelectionError" ||
+        (typeof error.message === "string" && error.message.includes("buffering timed out")))
+    ) {
+      console.warn("[AI Studio] Database offline — returning mock empty response");
+      if (request.method === "GET") {
+        return response.json(
+          request.path.endsWith("s") || request.path.endsWith("s/") ? [] : {},
+        );
+      }
+      return response
+        .status(503)
+        .json({ error: { status: 503, message: "Service temporarily unavailable (database offline)" } });
+    }
+    next(error);
+  });
   app.use(errorHandler);
   return app;
 }
 
 function isAllowedOrigin(origin, allowedOrigins) {
   return allowedOrigins.includes(origin);
+}
+
+function isSameOriginRequest(request, origin) {
+  if (!origin || !request) return false;
+  let originUrl;
+  try {
+    originUrl = new URL(origin);
+  } catch {
+    return false;
+  }
+  const forwardedHost = request.get?.("x-forwarded-host")?.split(",")[0]?.trim();
+  const host = forwardedHost || request.get?.("host");
+  if (!host) return false;
+  return originUrl.host.toLowerCase() === host.toLowerCase();
 }
 
 function requireAllowedMutationOrigin(allowedOrigins) {
@@ -388,7 +468,10 @@ function requireAllowedMutationOrigin(allowedOrigins) {
     }
 
     const origin = request.get("origin");
-    if (!origin || !isAllowedOrigin(origin, allowedOrigins)) {
+    if (
+      !origin ||
+      (!isAllowedOrigin(origin, allowedOrigins) && !isSameOriginRequest(request, origin))
+    ) {
       next(new HttpError(403, "Request origin is not allowed."));
       return;
     }

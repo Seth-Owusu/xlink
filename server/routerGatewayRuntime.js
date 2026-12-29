@@ -845,13 +845,24 @@ export function createRouterGatewayRuntimeService({
   }
 
   async function pollAgent() {
-    const [jobs, managedPeers, pendingRevocations] = await Promise.all([
+    const [jobs, managedPeers, pendingRevocations, registrations] = await Promise.all([
       repository.claimJobs(gatewayId, now()),
       repository.listManagedPeers(gatewayId),
       typeof repository.listPendingRevocations === "function"
         ? repository.listPendingRevocations(gatewayId)
         : [],
+      typeof repository.findActiveRegistrations === "function"
+        ? repository.findActiveRegistrations(gatewayId)
+        : [],
     ]);
+    const peerDirectory = (registrations ?? [])
+      .filter((record) => record && record.active === true && record.provisioningStatus === "provisioned")
+      .map((record) => ({
+        routerId: String(record.routerId),
+        routerIdentity: record.routerIdentity,
+        tunnelAddress: record.tunnelAddress,
+        status: record.status ?? "offline",
+      }));
     return {
       gatewayId,
       interfaceName,
@@ -860,6 +871,7 @@ export function createRouterGatewayRuntimeService({
       jobs,
       managedPeers,
       pendingRevocations,
+      peerDirectory,
     };
   }
 

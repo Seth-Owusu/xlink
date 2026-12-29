@@ -102,6 +102,7 @@ const transactionSchema = new mongoose.Schema(
       validate: Number.isSafeInteger,
     },
     routerReference: { type: String, trim: true, maxlength: 120 },
+    lastCommandId: { type: String, trim: true, maxlength: 64, default: null },
     errorCode: { type: String, trim: true, maxlength: 80 },
   },
   { timestamps: true, strict: "throw" },

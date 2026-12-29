@@ -12,6 +12,12 @@ import {
   decryptAccessCredentials,
   encryptAccessCredentials,
 } from "./accessCredentials.js";
+import {
+  assertHotspotAccountIdentity,
+  createMongoHotspotAccountRepository,
+  extractHotspotAccountIdentity,
+  syncPaidHotspotAccount,
+} from "./hotspotAccounts.js";
 
 const paystackBaseUrl = "https://api.paystack.co";
 
@@ -32,10 +38,17 @@ export function createPaymentRouter({
         { $set: { status: "success", verifiedAt, ...credentialData } },
         { new: true, runValidators: true },
       ).select("+accessCredentialsEncrypted"),
-    markActivation: (id, status, errorCode = null) =>
+    markActivation: (id, status, errorCode = null, lastCommandId = undefined) =>
       Transaction.findByIdAndUpdate(
         id,
-        { $set: { activationStatus: status, errorCode }, $inc: { activationAttempts: 1 } },
+        {
+          $set: {
+            activationStatus: status,
+            errorCode,
+            ...(lastCommandId !== undefined ? { lastCommandId } : {}),
+          },
+          $inc: { activationAttempts: 1 },
+        },
         { new: true, runValidators: true },
       ),
     markSms: (id, status, errorCode = null) =>
@@ -76,6 +89,7 @@ export function createPaymentRouter({
         { new: true, upsert: true, setDefaultsOnInsert: true },
       ),
   },
+  hotspotAccountRepository = createMongoHotspotAccountRepository(),
   compensationSettingsRepository = {
     async getCustomerCompensationRatePercent() {
       if (mongoose.connection.readyState !== 1) return 0;
@@ -399,16 +413,79 @@ export function createPaymentRouter({
           }
           if (credentials) {
             try {
-              const activation = await accessProvisioning.activate(transaction, credentials);
+              const identity = extractHotspotAccountIdentity(transaction, credentials);
+              assertHotspotAccountIdentity(identity, { requireDuration: true });
+              const existingAccount = await hotspotAccountRepository.findForTransaction(identity);
               if (
-                activation === true ||
-                (typeof activation === "object" && activation !== null && activation.active === true)
+                existingAccount?.transactionId &&
+                String(existingAccount.transactionId) !== String(identity.transactionId)
               ) {
+                throw new HttpError(
+                  409,
+                  "A hotspot account for this router and username is already linked to another transaction.",
+                );
+              }
+              if (existingAccount && ["expired", "revoked"].includes(existingAccount.accessStatus)) {
+                if (!existingAccount.transactionId) {
+                  await hotspotAccountRepository.backfillTransactionId(
+                    existingAccount._id ?? existingAccount.id,
+                    identity.transactionId,
+                  );
+                }
+              } else if (existingAccount && existingAccount.accessStatus === "active") {
+                if (!existingAccount.transactionId) {
+                  await hotspotAccountRepository.backfillTransactionId(
+                    existingAccount._id ?? existingAccount.id,
+                    identity.transactionId,
+                  );
+                }
                 await paymentRepository.markActivation(transaction._id ?? transaction.id, "active");
                 transaction.activationStatus = "active";
+              } else {
+                const activation = await accessProvisioning.activate(transaction, credentials);
+                if (
+                  activation === true ||
+                  (typeof activation === "object" && activation !== null && activation.active === true)
+                ) {
+                  const synced = await syncPaidHotspotAccount({
+                    transaction,
+                    credentials,
+                    status: "active",
+                    activatedAt: new Date(),
+                    hotspotAccountRepository,
+                  });
+                  if (!["expired", "revoked"].includes(synced.account.accessStatus)) {
+                    const cmdId = typeof activation === "object" ? activation.commandId ?? undefined : undefined;
+                    await paymentRepository.markActivation(
+                      transaction._id ?? transaction.id,
+                      "active",
+                      null,
+                      cmdId,
+                    );
+                    transaction.activationStatus = "active";
+                    transaction.errorCode = null;
+                    if (cmdId !== undefined) transaction.lastCommandId = cmdId;
+                  }
+                }
               }
-            } catch {
-              // Activation remains failed and can be retried safely from the admin module.
+            } catch (error) {
+              const isUncertain = error?.uncertain === true || error?.errorCode === "activation_uncertain";
+              const errorCode = isUncertain ? "activation_uncertain" : "activation_failed";
+              const cmdId = error?.commandId ?? undefined;
+              await paymentRepository.markActivation(
+                transaction._id ?? transaction.id,
+                "failed",
+                errorCode,
+                cmdId,
+              );
+              transaction.errorCode = errorCode;
+              if (cmdId !== undefined) transaction.lastCommandId = cmdId;
+              console.error("Paid hotspot purchase retry could not be completed.", {
+                transactionId: String(transaction._id ?? transaction.id),
+                error: error instanceof Error ? error.name : "Error",
+                errorCode,
+              });
+              // Activation remains failed and can be reconciled/retried safely from the admin module.
             }
           }
         }
@@ -418,7 +495,13 @@ export function createPaymentRouter({
           paymentRepository,
           credentialEncryptionKey,
         });
-        response.status(200).json({ received: true, smsStatus });
+        response.status(200).json({
+          received: true,
+          smsStatus,
+          ...(transaction.errorCode === "activation_uncertain" && transaction.activationStatus !== "active"
+            ? { activationUncertain: true }
+            : {}),
+        });
         return;
       }
       if (transaction.status !== "pending") {
@@ -460,6 +543,8 @@ export function createPaymentRouter({
       }
 
       let activationStatus = "failed";
+      let routerActivated = false;
+      let activationUncertain = false;
       try {
         const activation = await accessProvisioning.activate(paidTransaction, credentials);
         if (
@@ -468,17 +553,57 @@ export function createPaymentRouter({
         ) {
           throw new Error("Hotspot provisioning did not confirm activation.");
         }
-        await paymentRepository.markActivation(paidTransaction._id ?? paidTransaction.id, "active");
-        activationStatus = "active";
-      } catch (error) {
-        console.error("Paid hotspot purchase could not be activated.", {
-          transactionId: String(paidTransaction._id ?? paidTransaction.id),
-          error: error instanceof Error ? error.name : "Error",
+        routerActivated = true;
+        const cmdId = typeof activation === "object" ? activation.commandId ?? undefined : undefined;
+        await syncPaidHotspotAccount({
+          transaction: paidTransaction,
+          credentials,
+          status: "active",
+          activatedAt: new Date(),
+          hotspotAccountRepository,
         });
         await paymentRepository.markActivation(
           paidTransaction._id ?? paidTransaction.id,
+          "active",
+          null,
+          cmdId,
+        );
+        activationStatus = "active";
+      } catch (error) {
+        activationUncertain =
+          !routerActivated &&
+          (error?.uncertain === true || error?.errorCode === "activation_uncertain");
+        const errorCode = routerActivated
+          ? "account_record_failed"
+          : activationUncertain
+            ? "activation_uncertain"
+            : "activation_failed";
+        const cmdId = error?.commandId ?? undefined;
+        console.error("Paid hotspot purchase could not be activated.", {
+          transactionId: String(paidTransaction._id ?? paidTransaction.id),
+          error: error instanceof Error ? error.name : "Error",
+          errorCode,
+        });
+        if (!routerActivated) {
+          try {
+            await syncPaidHotspotAccount({
+              transaction: paidTransaction,
+              credentials,
+              status: "failed",
+              hotspotAccountRepository,
+            });
+          } catch (accountError) {
+            console.error("Failed hotspot account record could not be saved.", {
+              transactionId: String(paidTransaction._id ?? paidTransaction.id),
+              error: accountError instanceof Error ? accountError.name : "Error",
+            });
+          }
+        }
+        await paymentRepository.markActivation(
+          paidTransaction._id ?? paidTransaction.id,
           "failed",
-          "activation_failed",
+          errorCode,
+          cmdId,
         );
       }
       const smsStatus = await sendPurchaseSms({
@@ -490,6 +615,7 @@ export function createPaymentRouter({
       response.status(200).json({
         received: true,
         activated: activationStatus === "active",
+        ...(activationUncertain ? { activationUncertain: true } : {}),
         smsStatus,
       });
     } catch (error) {
