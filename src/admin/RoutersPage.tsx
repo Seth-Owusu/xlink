@@ -110,6 +110,7 @@ export function RoutersPage({ admin }: { admin: AdminIdentity }) {
   const [onboardingStatus, setOnboardingStatus] = useState<AdminRouterOnboardingStatus | null>(null);
   const [onboardingMode, setOnboardingMode] = useState<RouterOnboardingMode>("fresh-xlink");
   const [installScript, setInstallScript] = useState<{ script: string; expiresAt: string; gatewayId: string } | null>(null);
+  const [scriptError, setScriptError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [generating, setGenerating] = useState(false);
   const [checking, setChecking] = useState(false);
@@ -226,6 +227,7 @@ export function RoutersPage({ admin }: { admin: AdminIdentity }) {
     setPackageMappings([]);
     setOnboardingMode("fresh-xlink");
     setInstallScript(null);
+    setScriptError(null);
     setClaimedCreds(null);
     setEnrollment(null);
     setGatewayReg(null);
@@ -257,8 +259,11 @@ export function RoutersPage({ admin }: { admin: AdminIdentity }) {
     setSsid(router.hotspotSettings?.ssid || router.displayName);
     setPortalProfile(router.hotspotSettings?.portalProfile || "default");
     setPackageMappings(router.hotspotSettings?.packageMappings?.map((m) => ({ ...m })) ?? []);
-    setOnboardingMode(router.setupProfile?.routerState === "working" ? "preserve-existing" : "fresh-xlink");
+    const nextMode: RouterOnboardingMode = router.setupProfile?.routerState === "working" ? "preserve-existing" : "fresh-xlink";
+    setOnboardingMode(nextMode);
     setInstallScript(null);
+    setScriptError(null);
+    setCopied(false);
     setClaimedCreds(null);
     setError(null);
     setNotice(null);
@@ -266,6 +271,31 @@ export function RoutersPage({ admin }: { admin: AdminIdentity }) {
     setWizardOpen(true);
     if (goToConnect) {
       void checkRouterNow(router.id);
+      if (
+        canManage &&
+        router.enabled &&
+        router.vendor === "mikrotik" &&
+        router.registrationStatus === "unregistered"
+      ) {
+        setGenerating(true);
+        void createAdminRouterInstallationScript(router.id, { mode: nextMode })
+          .then((result) => {
+            setInstallScript(result);
+            setScriptError(null);
+            setNotice("Setup command ready. Copy it and paste into MikroTik WinBox Terminal.");
+            return checkRouterNow(router.id, true);
+          })
+          .catch((scriptCause: unknown) => {
+            const message =
+              scriptCause instanceof Error
+                ? scriptCause.message
+                : "Could not prepare the setup command yet. Click Retry.";
+            setScriptError(message);
+          })
+          .finally(() => {
+            setGenerating(false);
+          });
+      }
     }
   }
 
@@ -330,30 +360,33 @@ export function RoutersPage({ admin }: { admin: AdminIdentity }) {
       setOnboardingMode(nextMode);
       setWizardStep(2);
       setInstallScript(null);
+      setScriptError(null);
       setCopied(false);
-      await loadAll();
-      await checkRouterNow(saved.id, true);
 
-      // Automatically prepare the one-command installer when the gateway is reachable
-      if (saved.vendor === "mikrotik" && gatewayReadiness.status === "available") {
+      // Always attempt one-command installer generation for MikroTik routers
+      // instead of relying on potentially stale gatewayReadiness React state.
+      if (saved.vendor === "mikrotik") {
         setGenerating(true);
         try {
           const result = await createAdminRouterInstallationScript(saved.id, { mode: nextMode });
           setInstallScript(result);
+          setScriptError(null);
           setNotice("Setup command ready. Copy it and paste into MikroTik WinBox Terminal.");
-          await checkRouterNow(saved.id, true);
         } catch (scriptCause) {
-          setError(
+          const message =
             scriptCause instanceof Error
               ? scriptCause.message
-              : "Router profile saved, but we could not prepare the setup command yet. Click Retry.",
-          );
+              : "Router profile saved, but we could not prepare the setup command yet. Click Retry.";
+          setScriptError(message);
+          setError(message);
         } finally {
           setGenerating(false);
         }
       } else {
         setNotice(editingRouter ? "Router settings saved." : "Router profile saved.");
       }
+      await loadAll();
+      await checkRouterNow(saved.id, true);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Unable to save router profile.");
     } finally {
@@ -371,6 +404,7 @@ export function RoutersPage({ admin }: { admin: AdminIdentity }) {
     }
     setGenerating(true);
     setError(null);
+    setScriptError(null);
     setCopied(false);
     try {
       const result = await createAdminRouterInstallationScript(activeRouter.id, { mode: onboardingMode });
@@ -378,7 +412,9 @@ export function RoutersPage({ admin }: { admin: AdminIdentity }) {
       setNotice("Installation command ready. Paste it in WinBox Terminal before it expires.");
       await checkRouterNow(activeRouter.id, true);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Unable to generate the installation command.");
+      const message = cause instanceof Error ? cause.message : "Unable to generate the installation command.";
+      setScriptError(message);
+      setError(message);
     } finally {
       setGenerating(false);
     }
@@ -1002,11 +1038,19 @@ export function RoutersPage({ admin }: { admin: AdminIdentity }) {
                           <strong>
                             {connectionStage === "needs_attention"
                               ? backendSummary?.headline ?? "Connection needs attention"
-                              : `Connecting your router… ${backendSummary?.headline ? `(${backendSummary.headline})` : ""}`}
+                              : generating && !installScript
+                                ? "Preparing your setup command…"
+                                : !installScript && connectionStage === "ready"
+                                  ? "Ready to connect"
+                                  : `Connecting your router… ${backendSummary?.headline ? `(${backendSummary.headline})` : ""}`}
                           </strong>
                           <span style={{ display: "block", fontSize: 13, marginTop: 2 }}>
-                            {backendSummary?.message ??
-                              "Paste the command into MikroTik WinBox → New Terminal and press Enter. XLINK finishes the rest automatically."}
+                            {!installScript && connectionStage === "ready"
+                              ? generating
+                                ? "Generating your one-time MikroTik WinBox command…"
+                                : "Generate your setup command below, then paste it into MikroTik WinBox → New Terminal."
+                              : backendSummary?.message ??
+                                "Paste the command into MikroTik WinBox → New Terminal and press Enter. XLINK finishes the rest automatically."}
                           </span>
                         </div>
                       </div>
@@ -1014,8 +1058,8 @@ export function RoutersPage({ admin }: { admin: AdminIdentity }) {
                         <button
                           type="button"
                           className="xl-btn xl-btn--sm xl-btn--primary"
-                          disabled={generating || gatewayReadiness.status !== "available"}
-                          onClick={() => void handleGenerateCommand(true)}
+                          disabled={generating}
+                          onClick={() => void handleGenerateCommand(Boolean(enrollment?.status === "pending" || enrollment?.status === "registered"))}
                         >
                           <RefreshCw size={14} aria-hidden="true" />
                           {generating ? "Retrying…" : "Retry"}
@@ -1078,21 +1122,65 @@ export function RoutersPage({ admin }: { admin: AdminIdentity }) {
                           <li>Leave this screen open — XLINK detects your router automatically and shows when it is ready.</li>
                         </ol>
                       </div>
-                    ) : canManage && activeRouter.vendor === "mikrotik" ? (
-                      <div className="xl-form-actions">
-                        <button
-                          type="button"
-                          className="xl-btn xl-btn--primary"
-                          disabled={generating || gatewayReadiness.status !== "available"}
-                          onClick={() => void handleGenerateCommand(Boolean(enrollment?.status === "pending" || enrollment?.status === "registered"))}
-                        >
-                          {generating ? "Creating command…" : "Get setup command"}
-                        </button>
-                        <button type="button" className="xl-btn xl-btn--ghost" onClick={() => setWizardStep(1)}>
-                          Back to router details
-                        </button>
+                    ) : (
+                      <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                        {scriptError && (
+                          <div className="xl-notice xl-notice--error" role="alert">
+                            <div className="xl-notice-body">
+                              <AlertTriangle size={16} aria-hidden="true" style={{ flexShrink: 0 }} />
+                              <span>{scriptError}</span>
+                            </div>
+                          </div>
+                        )}
+                        {activeRouter.vendor !== "mikrotik" ? (
+                          <div className="xl-notice xl-notice--warn" role="status">
+                            <div className="xl-notice-body">
+                              <AlertTriangle size={16} aria-hidden="true" style={{ flexShrink: 0 }} />
+                              <span>
+                                Automatic WinBox setup commands are only available for MikroTik routers (RouterOS 7.x). Edit router details to switch this profile to MikroTik.
+                              </span>
+                            </div>
+                            <button type="button" className="xl-btn xl-btn--sm" onClick={() => setWizardStep(1)}>
+                              Edit router details
+                            </button>
+                          </div>
+                        ) : !canManage ? (
+                          <p className="xl-help" style={{ margin: 0 }}>
+                            Ask an owner or administrator to generate the setup command for this router.
+                          </p>
+                        ) : (
+                          <>
+                            {!scriptError && gatewayReadiness.status !== "available" && (
+                              <p className="xl-help" style={{ margin: 0 }}>
+                                {gatewayReadiness.reason || "The connection gateway is currently unavailable."}
+                              </p>
+                            )}
+                            {!scriptError && (enrollment?.status === "pending" || enrollment?.status === "registered") && (
+                              <p className="xl-help" style={{ margin: 0 }}>
+                                A setup command was created earlier. For security, it is only displayed once — click below to generate a fresh command to paste into WinBox.
+                              </p>
+                            )}
+                            <div className="xl-form-actions">
+                              <button
+                                type="button"
+                                className="xl-btn xl-btn--primary"
+                                disabled={generating}
+                                onClick={() => void handleGenerateCommand(Boolean(enrollment?.status === "pending" || enrollment?.status === "registered"))}
+                              >
+                                {generating
+                                  ? "Creating command…"
+                                  : enrollment?.status === "pending" || enrollment?.status === "registered"
+                                    ? "Generate new command"
+                                    : "Get setup command"}
+                              </button>
+                              <button type="button" className="xl-btn xl-btn--ghost" onClick={() => setWizardStep(1)}>
+                                Back to router details
+                              </button>
+                            </div>
+                          </>
+                        )}
                       </div>
-                    ) : null}
+                    )}
                   </>
                 )}
 

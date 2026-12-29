@@ -1243,6 +1243,15 @@ export function createRouterEnrollmentService({
           connectedSince: null,
           canRetry: true,
         };
+      } else if (routerRecord.vendor !== "mikrotik") {
+        connectionSummary = {
+          stage: "needs_attention",
+          headline: "Automatic setup requires a MikroTik router",
+          message: "WinBox setup commands are only available for MikroTik RouterOS 7.x routers.",
+          connected: false,
+          connectedSince: null,
+          canRetry: false,
+        };
       } else if (enrollState === "pending") {
         connectionSummary = {
           stage: "setting_up",
@@ -1256,7 +1265,7 @@ export function createRouterEnrollmentService({
         connectionSummary = {
           stage: "ready",
           headline: "Ready to connect",
-          message: "Copy your setup command and paste it into WinBox Terminal to connect this router.",
+          message: "Generate your setup command below, then paste it into WinBox Terminal to connect this router.",
           connected: false,
           connectedSince: null,
           canRetry: true,
