@@ -358,13 +358,12 @@ export function RoutersPage({ admin }: { admin: AdminIdentity }) {
       setEditingRouter(saved);
       const nextMode: RouterOnboardingMode = routerState === "working" ? "preserve-existing" : "fresh-xlink";
       setOnboardingMode(nextMode);
-      setWizardStep(2);
       setInstallScript(null);
       setScriptError(null);
       setCopied(false);
 
-      // Always attempt one-command installer generation for MikroTik routers
-      // instead of relying on potentially stale gatewayReadiness React state.
+      // Generate the WinBox command BEFORE switching to Step 2 so the command box
+      // (or exact backend error) appears immediately on the first frame after Step 1.
       if (saved.vendor === "mikrotik") {
         setGenerating(true);
         try {
@@ -378,15 +377,15 @@ export function RoutersPage({ admin }: { admin: AdminIdentity }) {
               ? scriptCause.message
               : "Router profile saved, but we could not prepare the setup command yet. Click Retry.";
           setScriptError(message);
-          setError(message);
         } finally {
           setGenerating(false);
         }
       } else {
         setNotice(editingRouter ? "Router settings saved." : "Router profile saved.");
       }
-      await loadAll();
-      await checkRouterNow(saved.id, true);
+      setWizardStep(2);
+      void loadAll();
+      void checkRouterNow(saved.id, true);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Unable to save router profile.");
     } finally {
@@ -1021,80 +1020,7 @@ export function RoutersPage({ admin }: { admin: AdminIdentity }) {
                   </div>
                 ) : (
                   <>
-                    {/* Plain-English automatic status banner */}
-                    <div
-                      className={`xl-notice ${
-                        connectionStage === "needs_attention" ? "xl-notice--warn" : "xl-notice--info"
-                      }`}
-                      role="status"
-                    >
-                      <div className="xl-notice-body">
-                        {connectionStage === "needs_attention" ? (
-                          <AlertTriangle size={18} aria-hidden="true" style={{ flexShrink: 0, marginTop: 2 }} />
-                        ) : (
-                          <ShieldCheck size={18} aria-hidden="true" style={{ flexShrink: 0, marginTop: 2 }} />
-                        )}
-                        <div>
-                          <strong>
-                            {connectionStage === "needs_attention"
-                              ? backendSummary?.headline ?? "Connection needs attention"
-                              : generating && !installScript
-                                ? "Preparing your setup command…"
-                                : !installScript && connectionStage === "ready"
-                                  ? "Ready to connect"
-                                  : `Connecting your router… ${backendSummary?.headline ? `(${backendSummary.headline})` : ""}`}
-                          </strong>
-                          <span style={{ display: "block", fontSize: 13, marginTop: 2 }}>
-                            {!installScript && connectionStage === "ready"
-                              ? generating
-                                ? "Generating your one-time MikroTik WinBox command…"
-                                : "Generate your setup command below, then paste it into MikroTik WinBox → New Terminal."
-                              : backendSummary?.message ??
-                                "Paste the command into MikroTik WinBox → New Terminal and press Enter. XLINK finishes the rest automatically."}
-                          </span>
-                        </div>
-                      </div>
-                      {canManage && connectionStage === "needs_attention" && backendSummary?.canRetry !== false && (
-                        <button
-                          type="button"
-                          className="xl-btn xl-btn--sm xl-btn--primary"
-                          disabled={generating}
-                          onClick={() => void handleGenerateCommand(Boolean(enrollment?.status === "pending" || enrollment?.status === "registered"))}
-                        >
-                          <RefreshCw size={14} aria-hidden="true" />
-                          {generating ? "Retrying…" : "Retry"}
-                        </button>
-                      )}
-                    </div>
-
-                    {/* 4-step plain-English progress indicator */}
-                    <div className="xl-stage-list" aria-label="Router connection progress" style={{ gridTemplateColumns: "repeat(4, minmax(0, 1fr))" }}>
-                      {[
-                        { num: 1, title: "Setting up router" },
-                        { num: 2, title: "Connecting securely" },
-                        { num: 3, title: "Finishing setup" },
-                        { num: 4, title: "Router connected" },
-                      ].map((item) => {
-                        const done = stepIndex > item.num;
-                        const active = stepIndex === item.num && connectionStage !== "needs_attention";
-                        return (
-                          <div
-                            key={item.num}
-                            className={`xl-stage${done ? " xl-stage--ok" : active ? " xl-stage--active" : ""}`}
-                          >
-                            <span className="xl-stage-title">
-                              {done && <CheckCircle2 size={15} color="#15803d" aria-hidden="true" />}
-                              {item.title}
-                            </span>
-                            <span className="xl-stage-sub">
-                              {done ? "Complete" : active ? "In progress…" : "Waiting"}
-                            </span>
-                          </div>
-                        );
-                      })}
-                    </div>
-
-                    {/* One-command box */}
+                    {/* One-command box first so it appears immediately after Step 1 */}
                     {installScript ? (
                       <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
                         <div className="xl-field">
@@ -1105,6 +1031,7 @@ export function RoutersPage({ admin }: { admin: AdminIdentity }) {
                             readOnly
                             spellCheck={false}
                             value={installScript.script}
+                            onFocus={(e) => e.currentTarget.select()}
                           />
                         </div>
                         <div className="xl-form-actions">
@@ -1181,6 +1108,83 @@ export function RoutersPage({ admin }: { admin: AdminIdentity }) {
                         )}
                       </div>
                     )}
+
+                    {/* Plain-English automatic status banner */}
+                    <div
+                      className={`xl-notice ${
+                        connectionStage === "needs_attention" ? "xl-notice--warn" : "xl-notice--info"
+                      }`}
+                      role="status"
+                    >
+                      <div className="xl-notice-body">
+                        {connectionStage === "needs_attention" ? (
+                          <AlertTriangle size={18} aria-hidden="true" style={{ flexShrink: 0, marginTop: 2 }} />
+                        ) : (
+                          <ShieldCheck size={18} aria-hidden="true" style={{ flexShrink: 0, marginTop: 2 }} />
+                        )}
+                        <div>
+                          <strong>
+                            {connectionStage === "needs_attention"
+                              ? backendSummary?.headline ?? "Connection needs attention"
+                              : generating && !installScript
+                                ? "Preparing your setup command…"
+                                : installScript && connectionStage === "ready"
+                                  ? "Setup command ready — waiting for router"
+                                  : !installScript && connectionStage === "ready"
+                                    ? "Ready to connect"
+                                    : `Connecting your router… ${backendSummary?.headline ? `(${backendSummary.headline})` : ""}`}
+                          </strong>
+                          <span style={{ display: "block", fontSize: 13, marginTop: 2 }}>
+                            {installScript && connectionStage === "ready"
+                              ? "Copy the command above, paste it into MikroTik WinBox → New Terminal, and press Enter."
+                              : !installScript && connectionStage === "ready"
+                                ? generating
+                                  ? "Generating your one-time MikroTik WinBox command…"
+                                  : "Generate your setup command above, then paste it into MikroTik WinBox → New Terminal."
+                                : backendSummary?.message ??
+                                  "Paste the command into MikroTik WinBox → New Terminal and press Enter. XLINK finishes the rest automatically."}
+                          </span>
+                        </div>
+                      </div>
+                      {canManage && connectionStage === "needs_attention" && backendSummary?.canRetry !== false && (
+                        <button
+                          type="button"
+                          className="xl-btn xl-btn--sm xl-btn--primary"
+                          disabled={generating}
+                          onClick={() => void handleGenerateCommand(Boolean(enrollment?.status === "pending" || enrollment?.status === "registered"))}
+                        >
+                          <RefreshCw size={14} aria-hidden="true" />
+                          {generating ? "Retrying…" : "Retry"}
+                        </button>
+                      )}
+                    </div>
+
+                    {/* 4-step plain-English progress indicator */}
+                    <div className="xl-stage-list" aria-label="Router connection progress" style={{ gridTemplateColumns: "repeat(4, minmax(0, 1fr))" }}>
+                      {[
+                        { num: 1, title: "Setting up router" },
+                        { num: 2, title: "Connecting securely" },
+                        { num: 3, title: "Finishing setup" },
+                        { num: 4, title: "Router connected" },
+                      ].map((item) => {
+                        const done = stepIndex > item.num;
+                        const active = stepIndex === item.num && connectionStage !== "needs_attention";
+                        return (
+                          <div
+                            key={item.num}
+                            className={`xl-stage${done ? " xl-stage--ok" : active ? " xl-stage--active" : ""}`}
+                          >
+                            <span className="xl-stage-title">
+                              {done && <CheckCircle2 size={15} color="#15803d" aria-hidden="true" />}
+                              {item.title}
+                            </span>
+                            <span className="xl-stage-sub">
+                              {done ? "Complete" : active ? "In progress…" : "Waiting"}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
                   </>
                 )}
 
