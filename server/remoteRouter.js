@@ -428,7 +428,7 @@ export function createMongoRouterCommandRepository({
       return commandModel.findOneAndUpdate(
         { siteId, status: "queued", expiresAt: { $gt: new Date() } },
         { $set: { status: "running", claimedAt: new Date() } },
-        { sort: { createdAt: 1 }, new: true },
+        { sort: { createdAt: 1 }, returnDocument: "after" },
       ).lean();
     },
     async complete(commandId, commandSiteId, { ok, result, error }) {
@@ -441,7 +441,7 @@ export function createMongoRouterCommandRepository({
       const command = await commandModel.findOneAndUpdate(
         { commandId, siteId: commandSiteId, status: "running" },
         { $set: update },
-        { new: true },
+        { returnDocument: "after" },
       ).lean();
       return Boolean(command);
     },
@@ -477,7 +477,7 @@ export function createMongoRouterCommandRepository({
             },
           },
         ],
-        { upsert: true, new: true, setDefaultsOnInsert: true },
+        { upsert: true, returnDocument: "after", setDefaultsOnInsert: true },
       ).lean();
     },
     async recordCommandOutcome(siteId, ok, error = null, timestamp = new Date()) {

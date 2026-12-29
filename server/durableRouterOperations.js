@@ -701,7 +701,7 @@ export function createMongoDurableCommandRepository({
             },
             $inc: { attempts: 1 },
           },
-          { new: true },
+          { returnDocument: "after" },
         )
         .lean();
       if (claimed) return claimed;
@@ -769,7 +769,7 @@ export function createMongoDurableCommandRepository({
               completedAt: currentTime,
             },
           },
-          { new: true },
+          { returnDocument: "after" },
         )
         .lean();
       if (updated) return { ok: true, record: updated };
@@ -820,7 +820,7 @@ export function createMongoDurableCommandRepository({
               completedAt: currentTime,
             },
           },
-          { new: true },
+          { returnDocument: "after" },
         )
         .lean();
       if (updated) return { ok: true, record: updated };
@@ -875,7 +875,7 @@ export function createMongoDurableCommandRepository({
             ...(routerId !== null ? { routerId } : {}),
           },
           { $set },
-          { new: true },
+          { returnDocument: "after" },
         )
         .lean();
       if (updated) return { ok: true, record: updated };
@@ -942,7 +942,7 @@ export function createMongoDurableCommandRepository({
                 completedAt: currentTime,
               },
             },
-            { new: true, sort: { leaseExpiresAt: 1 } },
+            { returnDocument: "after", sort: { leaseExpiresAt: 1 } },
           )
           .lean();
         if (!swept) break;
@@ -971,7 +971,7 @@ export function createMongoDurableCommandRepository({
                 completedAt: currentTime,
               },
             },
-            { new: true, sort: { expiresAt: 1 } },
+            { returnDocument: "after", sort: { expiresAt: 1 } },
           )
           .lean();
         if (!expired) break;
@@ -1032,7 +1032,7 @@ export function createMongoDurableCommandRepository({
                   completedAt: currentTime,
                 },
               },
-              { new: true },
+              { returnDocument: "after" },
             )
             .lean();
           if (!expired) break;
@@ -1057,7 +1057,7 @@ export function createMongoDurableCommandRepository({
               },
               $inc: { attempts: 1 },
             },
-            { sort: { createdAt: 1 }, new: true },
+            { sort: { createdAt: 1 }, returnDocument: "after" },
           )
           .lean();
         if (!doc) break;

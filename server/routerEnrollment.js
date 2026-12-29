@@ -56,7 +56,7 @@ export function createMongoRouterEnrollmentRepository({
           $or: [{ ownerId: null }, { ownerId: { $exists: false } }],
         },
         { $set: { ownerId } },
-        { new: true, runValidators: true },
+        { returnDocument: "after", runValidators: true },
       ));
     },
     issueToken({
@@ -101,7 +101,7 @@ export function createMongoRouterEnrollmentRepository({
           $or: eligibleStates,
         },
         update,
-        { new: true, runValidators: true },
+        { returnDocument: "after", runValidators: true },
       ));
     },
     revokeToken({ routerId, ownerId, allowRegistered = false }) {
@@ -133,7 +133,7 @@ export function createMongoRouterEnrollmentRepository({
       return withPrivateFields(routerModel.findOneAndUpdate(
         filter,
         update,
-        { new: true, runValidators: true },
+        { returnDocument: "after", runValidators: true },
       ));
     },
     findByEnrollmentTokenHash(tokenHash) {
@@ -179,7 +179,7 @@ export function createMongoRouterEnrollmentRepository({
           },
           $unset: enrollmentFieldsToClear,
         },
-        { new: true, runValidators: true },
+        { returnDocument: "after", runValidators: true },
       ));
     },
     issueVerificationToken({ routerId, tokenHash, expiresAt }) {
@@ -191,7 +191,7 @@ export function createMongoRouterEnrollmentRepository({
             verificationTokenExpiresAt: expiresAt,
           },
         },
-        { new: true, runValidators: true },
+        { returnDocument: "after", runValidators: true },
       ));
     },
     consumeVerificationToken({ routerId, tokenHash, verifiedAt, report }) {
@@ -213,14 +213,14 @@ export function createMongoRouterEnrollmentRepository({
             verificationTokenExpiresAt: 1,
           },
         },
-        { new: true, runValidators: true },
+        { returnDocument: "after", runValidators: true },
       ));
     },
     storeApiCredentialHandoff({ routerId, handoff }) {
       return withPrivateFields(routerModel.findOneAndUpdate(
         { _id: routerId, enabled: true, vendor: "mikrotik" },
         { $set: { pendingApiCredentialHandoff: handoff } },
-        { new: true, runValidators: true },
+        { returnDocument: "after", runValidators: true },
       ));
     },
     consumeApiCredentialHandoff({ routerId, ownerId, nowDate }) {
@@ -262,7 +262,7 @@ export function createMongoRouterEnrollmentRepository({
             installationAuthorizationGatewayId: 1,
           },
         },
-        { new: true, runValidators: true },
+        { returnDocument: "after", runValidators: true },
       ));
     },
     redeem({ tokenHash, devicePublicKey, registeredAt }) {
@@ -281,7 +281,7 @@ export function createMongoRouterEnrollmentRepository({
             devicePublicKey,
           },
         },
-        { new: true, runValidators: true },
+        { returnDocument: "after", runValidators: true },
       ));
     },
     findByDevicePublicKey(devicePublicKey) {

@@ -26,7 +26,7 @@ export function createMongoHotspotAccountRepository(model = HotspotAccount) {
         .findOneAndUpdate(
           { _id: id, accessStatus: { $in: allowedStatuses } },
           { $set: update },
-          { new: true, runValidators: true },
+          { returnDocument: "after", runValidators: true },
         )
         .lean();
     },
@@ -35,7 +35,7 @@ export function createMongoHotspotAccountRepository(model = HotspotAccount) {
         .findOneAndUpdate(
           { _id: id, $or: [{ transactionId: null }, { transactionId: { $exists: false } }] },
           { $set: { transactionId } },
-          { new: true, runValidators: true },
+          { returnDocument: "after", runValidators: true },
         )
         .lean();
     },

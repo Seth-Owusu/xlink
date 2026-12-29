@@ -450,18 +450,18 @@ export function createAdminRouter({
     findById: (id) => Package.findById(id),
     create: (input) => Package.create(input),
     update: (id, input) =>
-      Package.findByIdAndUpdate(id, { $set: input }, { new: true, runValidators: true }),
+      Package.findByIdAndUpdate(id, { $set: input }, { returnDocument: "after", runValidators: true }),
     disable: (id) =>
-      Package.findByIdAndUpdate(id, { $set: { enabled: false } }, { new: true, runValidators: true }),
+      Package.findByIdAndUpdate(id, { $set: { enabled: false } }, { returnDocument: "after", runValidators: true }),
   },
   routerRepository = {
     list: () => Router.find().sort({ createdAt: -1 }).lean(),
     findById: (id) => Router.findById(id),
     create: (input) => Router.create(input),
     update: (id, input) =>
-      Router.findByIdAndUpdate(id, { $set: input }, { new: true, runValidators: true }),
+      Router.findByIdAndUpdate(id, { $set: input }, { returnDocument: "after", runValidators: true }),
     disable: (id) =>
-      Router.findByIdAndUpdate(id, { $set: { enabled: false } }, { new: true, runValidators: true }),
+      Router.findByIdAndUpdate(id, { $set: { enabled: false } }, { returnDocument: "after", runValidators: true }),
   },
   routerEnrollmentService,
   routerGatewayService,

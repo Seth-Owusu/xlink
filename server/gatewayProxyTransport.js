@@ -288,7 +288,7 @@ export function createMongoProxyHealthStore({
             trackedRouters: cleaned.length,
           },
         },
-        { upsert: true, new: true, runValidators: true, setDefaultsOnInsert: true },
+        { upsert: true, returnDocument: "after", runValidators: true, setDefaultsOnInsert: true },
       );
 
       for (const clean of cleaned) {
@@ -304,7 +304,7 @@ export function createMongoProxyHealthStore({
               reportedAt,
             },
           },
-          { upsert: true, new: true, runValidators: true, setDefaultsOnInsert: true },
+          { upsert: true, returnDocument: "after", runValidators: true, setDefaultsOnInsert: true },
         );
       }
     },
