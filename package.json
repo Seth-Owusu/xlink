@@ -7,9 +7,10 @@
     "node": ">=20.19.0"
   },
   "scripts": {
-    "dev": "vite",
+    "dev": "npm run build && node server/index.js",
     "build": "tsc -b && vite build",
     "preview": "vite preview",
+    "dev:client": "vite",
     "dev:api": "node --watch server/index.js",
     "start": "node server/index.js",
     "start:router-agent": "node server/routerAgent.js",

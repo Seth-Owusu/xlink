@@ -1,0 +1,1643 @@
+/* XLINK Hotspot Admin Design System
+ * Clean white SaaS dashboard aesthetic: crisp black/neutral typography,
+ * subtle hairline borders, zero gradients, zero pill spam, zero clutter.
+ * Scoped under .xl-shell / .xl-print to leave the public customer portal untouched.
+ */
+
+.xl-shell {
+  --xl-bg: #ffffff;
+  --xl-surface: #ffffff;
+  --xl-rail: #f8f9fa;
+  --xl-subtle: #f3f4f6;
+  --xl-ink: #0f1115;
+  --xl-ink-2: #374151;
+  --xl-muted: #5c6470;
+  --xl-line: #e5e7eb;
+  --xl-line-strong: #d1d5db;
+  --xl-accent: #0f1115;
+  --xl-accent-hover: #262930;
+  --xl-accent-ink: #ffffff;
+  --xl-ok: #15803d;
+  --xl-ok-bg: #f0fdf4;
+  --xl-ok-line: #bbf7d0;
+  --xl-warn: #b45309;
+  --xl-warn-bg: #fffbeb;
+  --xl-warn-line: #fde68a;
+  --xl-bad: #b91c1c;
+  --xl-bad-bg: #fef2f2;
+  --xl-bad-line: #fecaca;
+  --xl-info: #1d4ed8;
+  --xl-info-bg: #eff6ff;
+  --xl-info-line: #bfdbfe;
+  --xl-radius: 10px;
+  --xl-radius-sm: 8px;
+  --xl-sidebar-w: 248px;
+  --xl-font: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --xl-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  display: grid;
+  grid-template-columns: var(--xl-sidebar-w) minmax(0, 1fr);
+  min-height: 100vh;
+  background: var(--xl-bg);
+  color: var(--xl-ink);
+  font-family: var(--xl-font);
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+.xl-shell *,
+.xl-shell *::before,
+.xl-shell *::after {
+  box-sizing: border-box;
+}
+
+.xl-shell a {
+  color: inherit;
+  text-decoration: none;
+}
+
+.xl-shell button,
+.xl-shell input,
+.xl-shell select,
+.xl-shell textarea {
+  font-family: inherit;
+}
+
+.xl-shell button:focus-visible,
+.xl-shell a:focus-visible,
+.xl-shell input:focus-visible,
+.xl-shell select:focus-visible,
+.xl-shell textarea:focus-visible {
+  outline: 2px solid var(--xl-ink);
+  outline-offset: 2px;
+}
+
+.xl-mono {
+  font-family: var(--xl-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.xl-tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------- Sidebar ---------- */
+.xl-sidebar {
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--xl-rail);
+  border-right: 1px solid var(--xl-line);
+  padding: 16px 12px;
+  overflow-y: auto;
+  z-index: 30;
+}
+
+.xl-sidebar-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 10px 16px;
+  margin-bottom: 8px;
+  border-bottom: 1px solid var(--xl-line);
+}
+
+.xl-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--xl-ink);
+  font-weight: 700;
+  font-size: 16px;
+  letter-spacing: -0.02em;
+  white-space: nowrap;
+}
+
+.xl-brand svg {
+  width: 24px;
+  height: 21px;
+  flex-shrink: 0;
+}
+
+.xl-sidebar-close {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  border: 1px solid var(--xl-line);
+  border-radius: var(--xl-radius-sm);
+  background: var(--xl-surface);
+  color: var(--xl-ink);
+}
+
+.xl-nav {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.xl-nav-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.xl-nav-group-label {
+  margin: 0 0 4px;
+  padding: 0 10px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--xl-muted);
+  letter-spacing: 0.02em;
+}
+
+.xl-nav-link {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 40px;
+  padding: 0 10px;
+  border-radius: var(--xl-radius-sm);
+  color: var(--xl-ink-2);
+  font-size: 14px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.xl-nav-link:hover {
+  background: var(--xl-subtle);
+  color: var(--xl-ink);
+}
+
+.xl-nav-link--active {
+  background: var(--xl-surface);
+  color: var(--xl-ink);
+  font-weight: 600;
+  border: 1px solid var(--xl-line);
+}
+
+.xl-nav-count {
+  margin-left: auto;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--xl-bad);
+  font-variant-numeric: tabular-nums;
+}
+
+.xl-nav-more-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  min-height: 36px;
+  padding: 0 10px;
+  border: 0;
+  background: transparent;
+  color: var(--xl-muted);
+  font-size: 12px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.xl-nav-more-toggle:hover {
+  color: var(--xl-ink);
+}
+
+.xl-sidebar-foot {
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--xl-line);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.xl-user-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 8px;
+}
+
+.xl-avatar {
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  border: 1px solid var(--xl-line);
+  background: var(--xl-surface);
+  color: var(--xl-ink);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.xl-user-meta {
+  min-width: 0;
+  display: grid;
+}
+
+.xl-user-meta strong {
+  font-size: 13px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.xl-user-meta span {
+  font-size: 12px;
+  color: var(--xl-muted);
+  text-transform: capitalize;
+}
+
+.xl-signout {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 40px;
+  padding: 0 10px;
+  border: 1px solid var(--xl-line);
+  border-radius: var(--xl-radius-sm);
+  background: var(--xl-surface);
+  color: var(--xl-ink-2);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.xl-signout:hover:not(:disabled) {
+  background: var(--xl-subtle);
+  color: var(--xl-ink);
+}
+
+/* ---------- Main area & Topbar ---------- */
+.xl-main {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--xl-bg);
+}
+
+.xl-topbar {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  height: 56px;
+  padding: 0 28px;
+  background: var(--xl-bg);
+  border-bottom: 1px solid var(--xl-line);
+}
+
+.xl-topbar-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.xl-topbar-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--xl-ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.xl-topbar-crumb {
+  color: var(--xl-muted);
+  font-weight: 400;
+}
+
+.xl-topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.xl-menu-btn {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  border: 1px solid var(--xl-line);
+  border-radius: var(--xl-radius-sm);
+  background: var(--xl-surface);
+  color: var(--xl-ink);
+}
+
+.xl-icon-link {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 0 10px;
+  border: 1px solid var(--xl-line);
+  border-radius: var(--xl-radius-sm);
+  background: var(--xl-surface);
+  color: var(--xl-ink-2);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.xl-icon-link:hover {
+  background: var(--xl-subtle);
+  color: var(--xl-ink);
+}
+
+.xl-icon-link-count {
+  color: var(--xl-bad);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.xl-content {
+  width: 100%;
+  max-width: 1240px;
+  margin: 0 auto;
+  padding: 28px;
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+}
+
+.xl-overlay {
+  display: none;
+}
+
+/* ---------- Page Header ---------- */
+.xl-page-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.xl-page-head h1,
+.xl-page-head h2 {
+  margin: 0;
+  font-size: 24px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  line-height: 1.25;
+  color: var(--xl-ink);
+  text-wrap: balance;
+}
+
+.xl-page-head p {
+  margin: 4px 0 0;
+  font-size: 14px;
+  color: var(--xl-muted);
+  max-width: 68ch;
+}
+
+.xl-page-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* ---------- Buttons ---------- */
+.xl-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-height: 38px;
+  padding: 0 14px;
+  border-radius: var(--xl-radius-sm);
+  border: 1px solid var(--xl-line-strong);
+  background: var(--xl-surface);
+  color: var(--xl-ink);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.xl-btn:hover:not(:disabled) {
+  background: var(--xl-subtle);
+}
+
+.xl-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.xl-btn--primary {
+  background: var(--xl-accent);
+  border-color: var(--xl-accent);
+  color: var(--xl-accent-ink);
+}
+
+.xl-btn--primary:hover:not(:disabled) {
+  background: var(--xl-accent-hover);
+  border-color: var(--xl-accent-hover);
+}
+
+.xl-btn--danger {
+  color: var(--xl-bad);
+  border-color: var(--xl-bad-line);
+  background: var(--xl-surface);
+}
+
+.xl-btn--danger:hover:not(:disabled) {
+  background: var(--xl-bad-bg);
+}
+
+.xl-btn--sm {
+  min-height: 32px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
+.xl-btn--ghost {
+  border-color: transparent;
+  background: transparent;
+  color: var(--xl-ink-2);
+}
+
+.xl-btn--ghost:hover:not(:disabled) {
+  background: var(--xl-subtle);
+  color: var(--xl-ink);
+}
+
+/* ---------- Feedback Banners ---------- */
+.xl-notice {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--xl-line);
+  border-radius: var(--xl-radius-sm);
+  background: var(--xl-rail);
+  color: var(--xl-ink-2);
+  font-size: 13px;
+}
+
+.xl-notice-body {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+}
+
+.xl-notice-body strong {
+  color: var(--xl-ink);
+}
+
+.xl-notice--ok {
+  background: var(--xl-ok-bg);
+  border-color: var(--xl-ok-line);
+  color: var(--xl-ok);
+}
+
+.xl-notice--warn {
+  background: var(--xl-warn-bg);
+  border-color: var(--xl-warn-line);
+  color: var(--xl-warn);
+}
+
+.xl-notice--error {
+  background: var(--xl-bad-bg);
+  border-color: var(--xl-bad-line);
+  color: var(--xl-bad);
+}
+
+.xl-notice--info {
+  background: var(--xl-info-bg);
+  border-color: var(--xl-info-line);
+  color: var(--xl-info);
+}
+
+/* ---------- Panels & Sections (Single Elevation) ---------- */
+.xl-panel {
+  background: var(--xl-surface);
+  border: 1px solid var(--xl-line);
+  border-radius: var(--xl-radius);
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+
+.xl-panel--flush {
+  padding: 0;
+  gap: 0;
+  overflow: hidden;
+}
+
+.xl-panel-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.xl-panel--flush .xl-panel-head {
+  padding: 16px 20px;
+  border-bottom: 1px solid var(--xl-line);
+}
+
+.xl-panel-head h2,
+.xl-panel-head h3 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--xl-ink);
+}
+
+.xl-panel-head p {
+  margin: 2px 0 0;
+  font-size: 13px;
+  color: var(--xl-muted);
+}
+
+.xl-panel-meta {
+  font-size: 12px;
+  color: var(--xl-muted);
+  white-space: nowrap;
+}
+
+.xl-panel-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--xl-ink-2);
+  white-space: nowrap;
+}
+
+.xl-panel-link:hover {
+  color: var(--xl-ink);
+  text-decoration: underline;
+}
+
+/* ---------- KPI Strip (Divided, No Card Soup) ---------- */
+.xl-kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  border: 1px solid var(--xl-line);
+  border-radius: var(--xl-radius);
+  background: var(--xl-surface);
+  overflow: hidden;
+}
+
+.xl-kpi {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 18px 20px;
+  border-right: 1px solid var(--xl-line);
+  border-bottom: 1px solid var(--xl-line);
+  transition: background-color 140ms ease;
+}
+
+.xl-kpi:nth-child(3n) {
+  border-right: 0;
+}
+
+.xl-kpi:nth-last-child(-n+3) {
+  border-bottom: 0;
+}
+
+a.xl-kpi:hover {
+  background: var(--xl-rail);
+}
+
+.xl-kpi-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--xl-muted);
+}
+
+.xl-kpi-value {
+  font-size: 26px;
+  font-weight: 600;
+  letter-spacing: -0.025em;
+  line-height: 1.2;
+  color: var(--xl-ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.xl-kpi-sub {
+  font-size: 12px;
+  color: var(--xl-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.xl-kpi-sub--ok {
+  color: var(--xl-ok);
+}
+
+.xl-kpi-sub--warn {
+  color: var(--xl-warn);
+}
+
+.xl-kpi-sub--bad {
+  color: var(--xl-bad);
+}
+
+/* ---------- Grids ---------- */
+.xl-grid-2 {
+  display: grid;
+  grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr);
+  gap: 20px;
+  align-items: start;
+}
+
+.xl-grid-equal {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 20px;
+  align-items: start;
+}
+
+/* ---------- Quick Actions ---------- */
+.xl-quick-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* ---------- Status Text (Unboxed, No Pill Spam) ---------- */
+.xl-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.xl-status--ok {
+  color: var(--xl-ok);
+}
+
+.xl-status--warn {
+  color: var(--xl-warn);
+}
+
+.xl-status--bad {
+  color: var(--xl-bad);
+}
+
+.xl-status--info {
+  color: var(--xl-info);
+}
+
+.xl-status--neutral {
+  color: var(--xl-muted);
+}
+
+/* ---------- Segmented Filter Tabs ---------- */
+.xl-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid var(--xl-line);
+  border-radius: var(--xl-radius-sm);
+  background: var(--xl-rail);
+  flex-wrap: wrap;
+}
+
+.xl-tab {
+  min-height: 30px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--xl-muted);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.xl-tab:hover {
+  color: var(--xl-ink);
+}
+
+.xl-tab--active {
+  background: var(--xl-surface);
+  color: var(--xl-ink);
+  font-weight: 600;
+  border: 1px solid var(--xl-line);
+}
+
+/* ---------- Toolbars & Forms ---------- */
+.xl-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.xl-search-wrap {
+  position: relative;
+  flex: 1 1 240px;
+  max-width: 380px;
+  display: flex;
+  align-items: center;
+}
+
+.xl-search-icon {
+  position: absolute;
+  left: 11px;
+  color: var(--xl-muted);
+  pointer-events: none;
+}
+
+.xl-input,
+.xl-select,
+.xl-textarea {
+  width: 100%;
+  min-height: 38px;
+  padding: 8px 12px;
+  border: 1px solid var(--xl-line-strong);
+  border-radius: var(--xl-radius-sm);
+  background: var(--xl-surface);
+  color: var(--xl-ink);
+  font-size: 14px;
+}
+
+.xl-input--search {
+  padding-left: 34px;
+}
+
+.xl-textarea {
+  min-height: 84px;
+  resize: vertical;
+  line-height: 1.5;
+}
+
+.xl-input:disabled,
+.xl-select:disabled,
+.xl-textarea:disabled {
+  background: var(--xl-rail);
+  color: var(--xl-muted);
+}
+
+.xl-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.xl-form-grid--3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.xl-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.xl-field--full {
+  grid-column: 1 / -1;
+}
+
+.xl-field label,
+.xl-field-label {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--xl-ink);
+}
+
+.xl-help {
+  font-size: 12px;
+  color: var(--xl-muted);
+  line-height: 1.4;
+}
+
+.xl-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-height: 38px;
+  padding: 8px 12px;
+  border: 1px solid var(--xl-line);
+  border-radius: var(--xl-radius-sm);
+  background: var(--xl-surface);
+  cursor: pointer;
+}
+
+.xl-check input {
+  width: 16px;
+  height: 16px;
+  margin-top: 2px;
+  accent-color: var(--xl-ink);
+  flex-shrink: 0;
+}
+
+.xl-check-text {
+  display: grid;
+  gap: 2px;
+}
+
+.xl-check-text strong {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.xl-check-text span {
+  font-size: 12px;
+  color: var(--xl-muted);
+}
+
+.xl-form-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.xl-details {
+  border-top: 1px solid var(--xl-line);
+  padding-top: 14px;
+}
+
+.xl-details summary {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--xl-ink-2);
+  cursor: pointer;
+  padding: 4px 0;
+  list-style: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.xl-details summary:hover {
+  color: var(--xl-ink);
+}
+
+.xl-details-body {
+  margin-top: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+/* ---------- Tables ---------- */
+.xl-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+.xl-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.xl-table th {
+  padding: 10px 16px;
+  text-align: left;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--xl-muted);
+  border-bottom: 1px solid var(--xl-line);
+  background: var(--xl-rail);
+  white-space: nowrap;
+}
+
+.xl-table td {
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--xl-line);
+  color: var(--xl-ink-2);
+  vertical-align: middle;
+}
+
+.xl-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.xl-table tbody tr:hover td {
+  background: var(--xl-rail);
+}
+
+.xl-table .xl-num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.xl-table strong {
+  color: var(--xl-ink);
+  font-weight: 600;
+}
+
+.xl-cell-sub {
+  display: block;
+  font-size: 12px;
+  color: var(--xl-muted);
+  margin-top: 2px;
+}
+
+.xl-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+/* ---------- Empty / Loading States ---------- */
+.xl-empty {
+  padding: 36px 20px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  color: var(--xl-muted);
+}
+
+.xl-empty strong {
+  font-size: 14px;
+  color: var(--xl-ink);
+}
+
+.xl-empty p {
+  margin: 0;
+  font-size: 13px;
+  max-width: 420px;
+}
+
+.xl-skeleton {
+  height: 16px;
+  border-radius: 4px;
+  background: var(--xl-subtle);
+}
+
+/* ---------- Activity & Key-Value Lists ---------- */
+.xl-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.xl-list-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 20px;
+  border-bottom: 1px solid var(--xl-line);
+}
+
+.xl-list-row:last-child {
+  border-bottom: 0;
+}
+
+.xl-list-main {
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+}
+
+.xl-list-main strong {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--xl-ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.xl-list-main span {
+  font-size: 12px;
+  color: var(--xl-muted);
+}
+
+.xl-list-side {
+  text-align: right;
+  flex-shrink: 0;
+  display: grid;
+  gap: 2px;
+}
+
+.xl-kv-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 14px 20px;
+  margin: 0;
+}
+
+.xl-kv-grid dt {
+  font-size: 12px;
+  color: var(--xl-muted);
+}
+
+.xl-kv-grid dd {
+  margin: 2px 0 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--xl-ink);
+  overflow-wrap: anywhere;
+}
+
+/* ---------- Revenue Chart ---------- */
+.xl-chart {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.xl-chart svg {
+  width: 100%;
+  height: 220px;
+  display: block;
+}
+
+.xl-chart-summary {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.xl-chart-total {
+  font-size: 28px;
+  font-weight: 600;
+  letter-spacing: -0.025em;
+  color: var(--xl-ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.xl-chart-caption {
+  font-size: 13px;
+  color: var(--xl-muted);
+}
+
+/* ---------- Router Two-Step Wizard ---------- */
+.xl-stepper {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  border-bottom: 1px solid var(--xl-line);
+}
+
+.xl-step {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 14px 20px;
+  background: var(--xl-rail);
+  color: var(--xl-muted);
+  border: 0;
+  border-right: 1px solid var(--xl-line);
+  text-align: left;
+  cursor: pointer;
+}
+
+.xl-step:last-child {
+  border-right: 0;
+}
+
+.xl-step--active {
+  background: var(--xl-surface);
+  color: var(--xl-ink);
+}
+
+.xl-step-num {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  border: 1px solid var(--xl-line-strong);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.xl-step--active .xl-step-num {
+  background: var(--xl-ink);
+  border-color: var(--xl-ink);
+  color: #fff;
+}
+
+.xl-step--done .xl-step-num {
+  background: var(--xl-ok);
+  border-color: var(--xl-ok);
+  color: #fff;
+}
+
+.xl-choice-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.xl-choice-grid--4 {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.xl-choice {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 14px;
+  border: 1px solid var(--xl-line);
+  border-radius: var(--xl-radius-sm);
+  background: var(--xl-surface);
+  cursor: pointer;
+}
+
+.xl-choice--selected {
+  border-color: var(--xl-ink);
+  background: var(--xl-rail);
+}
+
+.xl-choice input {
+  margin-top: 3px;
+  accent-color: var(--xl-ink);
+}
+
+.xl-choice strong {
+  display: block;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--xl-ink);
+}
+
+.xl-choice span {
+  display: block;
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--xl-muted);
+}
+
+.xl-stage-list {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  border: 1px solid var(--xl-line);
+  border-radius: var(--xl-radius-sm);
+  overflow: hidden;
+}
+
+.xl-stage {
+  padding: 14px 16px;
+  border-right: 1px solid var(--xl-line);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  background: var(--xl-rail);
+}
+
+.xl-stage:last-child {
+  border-right: 0;
+}
+
+.xl-stage--ok {
+  background: var(--xl-ok-bg);
+}
+
+.xl-stage--active {
+  background: var(--xl-surface);
+}
+
+.xl-stage-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--xl-ink);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.xl-stage-sub {
+  font-size: 12px;
+  color: var(--xl-muted);
+}
+
+.xl-conn-strip {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  border: 1px solid var(--xl-line);
+  border-radius: var(--xl-radius-sm);
+  overflow: hidden;
+}
+
+.xl-conn-step {
+  padding: 12px 14px;
+  border-right: 1px solid var(--xl-line);
+  background: var(--xl-surface);
+  display: grid;
+  gap: 2px;
+}
+
+.xl-conn-step:last-child {
+  border-right: 0;
+}
+
+.xl-conn-step span {
+  font-size: 11px;
+  color: var(--xl-muted);
+}
+
+.xl-conn-step strong {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.xl-code-box {
+  width: 100%;
+  min-height: 112px;
+  padding: 12px;
+  border: 1px solid var(--xl-line-strong);
+  border-radius: var(--xl-radius-sm);
+  background: var(--xl-rail);
+  color: var(--xl-ink);
+  font-family: var(--xl-mono);
+  font-size: 12px;
+  line-height: 1.5;
+  resize: vertical;
+}
+
+.xl-steps-ol {
+  margin: 0;
+  padding-left: 20px;
+  display: grid;
+  gap: 6px;
+  color: var(--xl-ink-2);
+  font-size: 13px;
+}
+
+/* ---------- Package Preview Card ---------- */
+.xl-pkg-preview {
+  border: 1px solid var(--xl-line);
+  border-radius: var(--xl-radius);
+  padding: 20px;
+  background: var(--xl-rail);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.xl-pkg-preview-price {
+  font-size: 28px;
+  font-weight: 700;
+  letter-spacing: -0.025em;
+  color: var(--xl-ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.xl-pkg-preview ul {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 4px;
+  font-size: 13px;
+  color: var(--xl-ink-2);
+}
+
+/* ---------- Vouchers Printable Grid ---------- */
+.xl-voucher-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  gap: 12px;
+}
+
+.xl-voucher-card {
+  border: 1px dashed var(--xl-line-strong);
+  border-radius: var(--xl-radius-sm);
+  padding: 14px;
+  background: var(--xl-surface);
+  display: grid;
+  gap: 4px;
+  text-align: center;
+}
+
+.xl-voucher-card strong {
+  font-family: var(--xl-mono);
+  font-size: 16px;
+  letter-spacing: 0.06em;
+  color: var(--xl-ink);
+}
+
+.xl-voucher-card span {
+  font-size: 12px;
+  color: var(--xl-muted);
+}
+
+/* ---------- Portal Preview Frame ---------- */
+.xl-preview-wrap {
+  border: 1px solid var(--xl-line);
+  border-radius: var(--xl-radius);
+  background: var(--xl-rail);
+  padding: 16px;
+  display: flex;
+  justify-content: center;
+  overflow-x: auto;
+}
+
+.xl-preview-wrap iframe {
+  border: 1px solid var(--xl-line);
+  border-radius: var(--xl-radius-sm);
+  background: #ffffff;
+  max-width: 100%;
+}
+
+/* ---------- Modal ---------- */
+.xl-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background: rgba(15, 17, 21, 0.45);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.xl-modal {
+  width: min(560px, 100%);
+  max-height: 90vh;
+  overflow-y: auto;
+  background: var(--xl-surface);
+  border: 1px solid var(--xl-line);
+  border-radius: var(--xl-radius);
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+/* ---------- Bar Chart (Simple Horizontal) ---------- */
+.xl-bar-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.xl-bar-item {
+  display: grid;
+  gap: 4px;
+}
+
+.xl-bar-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.xl-bar-track {
+  height: 8px;
+  border-radius: 4px;
+  background: var(--xl-subtle);
+  overflow: hidden;
+}
+
+.xl-bar-fill {
+  height: 100%;
+  background: var(--xl-ink);
+  border-radius: 4px;
+}
+
+/* ---------- Compatibility Styling for Existing Embedded Subpages ---------- */
+.xl-content .admin-panel {
+  background: var(--xl-surface);
+  border: 1px solid var(--xl-line);
+  border-radius: var(--xl-radius);
+  box-shadow: none;
+}
+
+.xl-content .admin-page-heading h2 {
+  font-size: 22px;
+  letter-spacing: -0.02em;
+  color: var(--xl-ink);
+}
+
+.xl-content .admin-primary-button {
+  background: var(--xl-accent);
+  color: #ffffff;
+  border: 1px solid var(--xl-accent);
+  border-radius: var(--xl-radius-sm);
+  box-shadow: none;
+}
+
+.xl-content .admin-secondary-button {
+  background: var(--xl-surface);
+  color: var(--xl-ink);
+  border: 1px solid var(--xl-line-strong);
+  border-radius: var(--xl-radius-sm);
+  box-shadow: none;
+}
+
+/* ---------- Responsive ---------- */
+@media (max-width: 1024px) {
+  .xl-grid-2,
+  .xl-grid-equal {
+    grid-template-columns: 1fr;
+  }
+
+  .xl-conn-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .xl-conn-step {
+    border-bottom: 1px solid var(--xl-line);
+  }
+}
+
+@media (max-width: 860px) {
+  .xl-shell {
+    grid-template-columns: 1fr;
+  }
+
+  .xl-sidebar {
+    position: fixed;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    width: min(290px, 86vw);
+    transform: translateX(-100%);
+    transition: transform 180ms cubic-bezier(0.16, 1, 0.3, 1);
+    z-index: 50;
+  }
+
+  .xl-shell--nav-open .xl-sidebar {
+    transform: translateX(0);
+  }
+
+  .xl-shell--nav-open .xl-overlay {
+    display: block;
+    position: fixed;
+    inset: 0;
+    background: rgba(15, 17, 21, 0.38);
+    border: 0;
+    z-index: 40;
+  }
+
+  .xl-sidebar-close,
+  .xl-menu-btn {
+    display: inline-flex;
+  }
+
+  .xl-topbar {
+    padding: 0 14px;
+  }
+
+  .xl-content {
+    padding: 18px 14px 36px;
+  }
+
+  .xl-kpi-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .xl-kpi:nth-child(3n) {
+    border-right: 1px solid var(--xl-line);
+  }
+
+  .xl-kpi:nth-child(2n) {
+    border-right: 0;
+  }
+
+  .xl-kpi:nth-last-child(-n+3) {
+    border-bottom: 1px solid var(--xl-line);
+  }
+
+  .xl-kpi:nth-last-child(-n+2) {
+    border-bottom: 0;
+  }
+
+  .xl-form-grid,
+  .xl-form-grid--3,
+  .xl-choice-grid,
+  .xl-choice-grid--4,
+  .xl-stage-list,
+  .xl-stepper {
+    grid-template-columns: 1fr;
+  }
+
+  .xl-step,
+  .xl-stage {
+    border-right: 0;
+    border-bottom: 1px solid var(--xl-line);
+  }
+
+  .xl-step:last-child,
+  .xl-stage:last-child {
+    border-bottom: 0;
+  }
+
+  .xl-btn,
+  .xl-input,
+  .xl-select {
+    min-height: 44px;
+  }
+
+  .xl-nav-link {
+    min-height: 44px;
+  }
+}
+
+@media (max-width: 480px) {
+  .xl-kpi-strip {
+    grid-template-columns: 1fr;
+  }
+
+  .xl-kpi {
+    border-right: 0 !important;
+    border-bottom: 1px solid var(--xl-line) !important;
+  }
+
+  .xl-kpi:last-child {
+    border-bottom: 0 !important;
+  }
+
+  .xl-conn-strip {
+    grid-template-columns: 1fr;
+  }
+
+  .xl-conn-step {
+    border-right: 0;
+  }
+
+  .xl-page-head h1,
+  .xl-page-head h2 {
+    font-size: 20px;
+  }
+}
+
+@media print {
+  .xl-sidebar,
+  .xl-topbar,
+  .xl-overlay,
+  .xl-no-print {
+    display: none !important;
+  }
+
+  .xl-shell {
+    display: block;
+  }
+
+  .xl-content {
+    max-width: none;
+    padding: 0;
+  }
+
+  .xl-panel {
+    border: 0;
+    padding: 0;
+  }
+
+  .xl-voucher-grid {
+    grid-template-columns: repeat(3, 1fr);
+    gap: 10px;
+  }
+
+  .xl-voucher-card {
+    break-inside: avoid;
+    border-color: #111;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .xl-sidebar,
+  .xl-nav-link,
+  .xl-btn,
+  .xl-kpi {
+    transition: none !important;
+  }
+}
