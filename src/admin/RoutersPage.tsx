@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
 import {
   AlertTriangle,
@@ -74,10 +74,12 @@ export function RoutersPage({ admin }: { admin: AdminIdentity }) {
   const [notice, setNotice] = useState<string | null>(null);
 
   // Two-step wizard state
+  const wizardRef = useRef<HTMLElement | null>(null);
   const [wizardOpen, setWizardOpen] = useState(false);
   const [wizardStep, setWizardStep] = useState<1 | 2>(1);
   const [editingRouter, setEditingRouter] = useState<AdminRouter | null>(null);
   const [savingPlan, setSavingPlan] = useState(false);
+  const [step1Error, setStep1Error] = useState<string | null>(null);
 
   // Step 1 fields
   const [locationName, setLocationName] = useState("");
@@ -234,6 +236,7 @@ export function RoutersPage({ admin }: { admin: AdminIdentity }) {
     setOnboardingStatus(null);
     setLastCheckedAt(null);
     setError(null);
+    setStep1Error(null);
     setNotice(null);
     setWizardStep(1);
     setWizardOpen(true);
@@ -250,7 +253,18 @@ export function RoutersPage({ admin }: { admin: AdminIdentity }) {
     setBrandedPortal(router.setupProfile?.brandedPortal ?? true);
     setBlockHotspotSharing(router.setupProfile?.blockHotspotSharing ?? true);
     setCapacity(router.setupProfile?.capacity ?? "S");
-    setLoginPageAddress(router.setupProfile?.loginPageAddress || "192.168.90.1");
+    const nextLoginIp = router.setupProfile?.loginPageAddress || "192.168.90.1";
+    setLoginPageAddress(nextLoginIp);
+    const ipParts = nextLoginIp.trim().split(".");
+    if (
+      ipParts.length === 4 &&
+      ipParts.every((p) => /^\d{1,3}$/.test(p) && Number(p) >= 0 && Number(p) <= 255)
+    ) {
+      setHotspotCidr(`${ipParts[0]}.${ipParts[1]}.${ipParts[2]}.0/24`);
+    } else {
+      setHotspotCidr("192.168.90.0/24");
+    }
+    setPppoeCidr("192.168.91.0/24");
     setOfficeNetwork(router.setupProfile?.officeNetwork ?? false);
     setInternetPort(router.setupProfile?.internetPort || "ether1");
     setVendor(router.vendor === "ruijie" ? "ruijie" : "mikrotik");
@@ -266,9 +280,13 @@ export function RoutersPage({ admin }: { admin: AdminIdentity }) {
     setCopied(false);
     setClaimedCreds(null);
     setError(null);
+    setStep1Error(null);
     setNotice(null);
     setWizardStep(goToConnect ? 2 : 1);
     setWizardOpen(true);
+    window.requestAnimationFrame(() => {
+      wizardRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
     if (goToConnect) {
       void checkRouterNow(router.id);
       if (
@@ -303,10 +321,13 @@ export function RoutersPage({ admin }: { admin: AdminIdentity }) {
     event.preventDefault();
     const cleanLocation = locationName.trim();
     if (!cleanLocation) {
-      setError("Enter a location name for this router.");
+      const msg = "Enter a location name for this router.";
+      setStep1Error(msg);
+      setError(msg);
       return;
     }
     if (networkConflicts.length > 0) {
+      setStep1Error(networkConflicts[0]);
       setError(networkConflicts[0]);
       return;
     }
@@ -349,6 +370,7 @@ export function RoutersPage({ admin }: { admin: AdminIdentity }) {
 
     setSavingPlan(true);
     setError(null);
+    setStep1Error(null);
     setNotice(null);
     try {
       const saved = editingRouter
@@ -384,10 +406,15 @@ export function RoutersPage({ admin }: { admin: AdminIdentity }) {
         setNotice(editingRouter ? "Router settings saved." : "Router profile saved.");
       }
       setWizardStep(2);
+      window.requestAnimationFrame(() => {
+        wizardRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+      });
       void loadAll();
       void checkRouterNow(saved.id, true);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Unable to save router profile.");
+      const message = cause instanceof Error ? cause.message : "Unable to save router profile.";
+      setStep1Error(message);
+      setError(message);
     } finally {
       setSavingPlan(false);
     }
@@ -628,7 +655,7 @@ export function RoutersPage({ admin }: { admin: AdminIdentity }) {
 
       {/* Two-Step Wizard */}
       {wizardOpen && (
-        <section className="xl-panel xl-panel--flush" aria-label="Router setup wizard">
+        <section ref={wizardRef} className="xl-panel xl-panel--flush" aria-label="Router setup wizard">
           <div className="xl-stepper">
             <button
               type="button"
@@ -958,9 +985,22 @@ export function RoutersPage({ admin }: { admin: AdminIdentity }) {
                   </div>
                 </details>
 
+                {(step1Error || networkConflicts.length > 0) && (
+                  <div className="xl-notice xl-notice--error" role="alert">
+                    <div className="xl-notice-body">
+                      <AlertTriangle size={16} aria-hidden="true" style={{ flexShrink: 0 }} />
+                      <span>{step1Error || networkConflicts[0]}</span>
+                    </div>
+                  </div>
+                )}
+
                 <div className="xl-form-actions">
                   <button type="submit" className="xl-btn xl-btn--primary" disabled={savingPlan || generating || networkConflicts.length > 0}>
-                    {savingPlan || generating ? "Preparing setup command…" : "Save & get command"}
+                    {generating
+                      ? "Generating WinBox command…"
+                      : savingPlan
+                        ? "Saving router profile…"
+                        : "Save & get command"}
                   </button>
                   <button type="button" className="xl-btn" onClick={() => setWizardOpen(false)}>
                     Cancel
