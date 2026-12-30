@@ -39,6 +39,9 @@ import { createCredentialSmsQueue } from "./credentialSmsQueue.js";
 import { createUsageAccountingService } from "./usageAccounting.js";
 import { Voucher } from "./models/Voucher.js";
 import { createVoucherService } from "./voucherService.js";
+import { SystemHealthCheck } from "./models/SystemHealthCheck.js";
+import { SystemHealthAlert } from "./models/SystemHealthAlert.js";
+import { createSystemHealthService } from "./systemHealthService.js";
 import {
   createMongoConnectorNonceRepository,
   createMongoRouterCommandRepository,
@@ -379,6 +382,15 @@ try {
     getSettings: loadSettingsForServices,
     paymentRouterId: config.routerConnectorRouterId,
   });
+  const systemHealthService = createSystemHealthService({
+    config,
+    devStorage: storage ?? null,
+    isMongoConnected: () => hasMongoConnection && mongoose.connection.readyState === 1,
+    notificationService,
+    smsService,
+    routerGatewayService,
+    usageAccountingService,
+  });
 
   if (hasMongoConnection) {
     await Promise.all([
@@ -392,6 +404,8 @@ try {
       CustomerNotification.createIndexes(),
       CredentialSmsJob.createIndexes(),
       Voucher.createIndexes(),
+      SystemHealthCheck.createIndexes(),
+      SystemHealthAlert.createIndexes(),
     ]).catch((indexErr) => {
       console.warn("Could not ensure notification/SMS/customer portal indexes.", {
         message: indexErr instanceof Error ? indexErr.message : String(indexErr),
@@ -428,6 +442,7 @@ try {
     credentialSmsQueue,
     usageAccountingService,
     voucherService,
+    systemHealthService,
     liveMonitorService,
     routerConnectorRouter,
     routerGatewayAgentRouter,
@@ -440,6 +455,7 @@ try {
   app.listen(config.port, "0.0.0.0", () => {
     console.info(`Xlink server listening on http://0.0.0.0:${config.port}.`);
   });
+  systemHealthService.startBackgroundMonitor({ intervalMs: 60_000 });
   setInterval(() => {}, 1000 * 60 * 60);
   if (hasMongoConnection) {
     startAccountExpiryWorker({
@@ -447,6 +463,7 @@ try {
       smsService,
       notificationService,
       usageAccountingService,
+      onRun: () => systemHealthService.recordExpiryHeartbeat(new Date()),
     });
     usageAccountingService.startWorker({ intervalMs: 60_000 });
     credentialSmsQueue.startWorker({ intervalMs: 60_000 });

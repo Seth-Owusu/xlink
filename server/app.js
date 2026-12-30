@@ -16,6 +16,7 @@ import { createCustomerAuthService } from "./customerAuth.js";
 import { createCredentialSmsQueue } from "./credentialSmsQueue.js";
 import { createUsageAccountingService } from "./usageAccounting.js";
 import { createVoucherRouter } from "./voucherRoutes.js";
+import { createSystemHealthRouter } from "./systemHealthRoutes.js";
 import {
   createMongoRouterEnrollmentRepository,
   createRouterEnrollmentRouter,
@@ -91,6 +92,7 @@ export function createApp({
   credentialSmsQueue = null,
   usageAccountingService = null,
   voucherService = null,
+  systemHealthService = null,
   paystackSecretKey = process.env.PAYSTACK_SECRET_KEY,
   credentialEncryptionKey = process.env.ACCESS_CREDENTIAL_ENCRYPTION_KEY,
   paystackCallbackUrl = process.env.PAYSTACK_CALLBACK_URL,
@@ -197,6 +199,9 @@ export function createApp({
       callback(new HttpError(403, "Origin is not allowed."));
     }),
   );
+  if (systemHealthService?.requestTelemetry?.middleware) {
+    app.use(systemHealthService.requestTelemetry.middleware);
+  }
   app.use("/api", publicApiLimiter);
   app.use(
     "/api/payments",
@@ -445,6 +450,21 @@ export function createApp({
       devStorage: devStorage ?? (developmentData ? { devData: developmentData } : null),
     }),
   );
+  if (systemHealthService) {
+    app.use(
+      "/api/admin/system-health",
+      requireAllowedMutationOrigin(allowedOrigins),
+      createSystemHealthRouter({
+        userRepository: userRepository ?? {
+          findActiveById: (id) =>
+            import("./models/AdminUser.js").then(({ AdminUser }) =>
+              AdminUser.findOne({ _id: id, active: true }),
+            ),
+        },
+        systemHealthService,
+      }),
+    );
+  }
   app.use(
     "/api/customer",
     requireAllowedMutationOrigin(allowedOrigins),

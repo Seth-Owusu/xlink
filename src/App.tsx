@@ -51,6 +51,7 @@ import {
   SettingsPage,
 } from "./admin/OperationsPages";
 import { SmsPage } from "./admin/SmsPage";
+import { SystemHealthPage, SystemHealthRouterDetailPage } from "./admin/SystemHealthPage";
 import { CustomerLoginPage } from "./customerPortal/CustomerLoginPage";
 import { CustomerPortalPage } from "./customerPortal/CustomerPortalPage";
 import {
@@ -1428,6 +1429,8 @@ function AdminRoot() {
         <Route path="customers/hotspot" element={<CustomersPage />} />
         <Route path="customers/pppoe" element={<CustomersPage />} />
         <Route path="reports" element={<ReportsPage />} />
+        <Route path="system-health" element={<SystemHealthPage admin={admin} />} />
+        <Route path="system-health/routers/:routerId" element={<SystemHealthRouterDetailPage admin={admin} />} />
         <Route path="network" element={<Navigate to="/admin/settings/network" replace />} />
         <Route path="customer-messages" element={<AdminCustomerMessages admin={admin} />} />
         <Route path="notifications" element={<NotificationsPage />} />

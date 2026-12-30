@@ -308,6 +308,7 @@ export function startAccountExpiryWorker({
   smsService,
   notificationService,
   usageAccountingService,
+  onRun,
 } = {}) {
   let running = false;
   const run = async () => {
@@ -324,6 +325,7 @@ export function startAccountExpiryWorker({
         notificationService,
         usageAccountingService,
       });
+      if (typeof onRun === "function") onRun();
     } catch (error) {
       console.error("Account expiry worker failed.", {
         error: error instanceof Error ? error.name : "Error",

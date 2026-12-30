@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { execFile as execFileCallback } from "node:child_process";
-import { chmod, lstat, mkdir, open, readFile, rename, unlink } from "node:fs/promises";
+import { chmod, lstat, mkdir, open, readFile, rename, statfs, unlink } from "node:fs/promises";
+import os from "node:os";
 import { dirname, resolve } from "node:path";
 import { promisify } from "node:util";
 import { isIP } from "node:net";
@@ -700,7 +701,11 @@ export function createRouterGatewayAgent({
       result.pendingRevocations ?? [],
     );
     const snapshot = await wireGuard.readSnapshot();
-    await send("/api/router-gateway/agent/status", snapshot);
+    const hostMetrics = await collectGatewayHostMetrics(snapshot.peers);
+    await send("/api/router-gateway/agent/status", {
+      ...snapshot,
+      ...(hostMetrics ? { hostMetrics } : {}),
+    });
     if (peerSnapshotWriter && typeof peerSnapshotWriter.write === "function") {
       const ownedPeers = await peerStateStore.list();
       const liveByKey = new Map(snapshot.peers.map((p) => [p.publicKey, p]));
@@ -744,6 +749,72 @@ export function createRouterGatewayAgent({
       stopped = true;
     },
   };
+}
+
+export async function collectGatewayHostMetrics(peers = [], handshakeTtlSeconds = 120) {
+  try {
+    const totalMem = os.totalmem();
+    const freeMem = os.freemem();
+    const usedMem = Math.max(0, totalMem - freeMem);
+    const memoryUsagePercent = totalMem > 0 ? Math.round((usedMem / totalMem) * 1000) / 10 : null;
+    const cpuCores = Math.max(1, os.cpus()?.length || 1);
+    const load1m = os.loadavg?.()?.[0] ?? 0;
+    const cpuUsagePercent = Math.round(Math.min(100, Math.max(0, (load1m / cpuCores) * 100)) * 10) / 10;
+
+    let diskTotalBytes = null;
+    let diskUsedBytes = null;
+    let diskAvailableBytes = null;
+    let diskUsagePercent = null;
+    if (typeof statfs === "function") {
+      try {
+        const fsStats = await statfs("/");
+        const blockSize = Number(fsStats.bsize || 0);
+        const totalBlocks = Number(fsStats.blocks || 0);
+        const availBlocks = Number(fsStats.bavail ?? fsStats.bfree ?? 0);
+        if (blockSize > 0 && totalBlocks > 0) {
+          diskTotalBytes = blockSize * totalBlocks;
+          diskAvailableBytes = blockSize * availBlocks;
+          diskUsedBytes = Math.max(0, diskTotalBytes - diskAvailableBytes);
+          diskUsagePercent = Math.round((diskUsedBytes / diskTotalBytes) * 1000) / 10;
+        }
+      } catch {
+        // Leave disk fields null if statfs is unsupported in runtime.
+      }
+    }
+
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    let activePeers = 0;
+    let stalePeers = 0;
+    for (const peer of peers) {
+      if (peer.latestHandshakeSeconds > 0 && nowSeconds - peer.latestHandshakeSeconds <= handshakeTtlSeconds) {
+        activePeers += 1;
+      } else if (peer.latestHandshakeSeconds > 0) {
+        stalePeers += 1;
+      }
+    }
+
+    return {
+      hostname: os.hostname().slice(0, 128),
+      osPlatform: os.platform().slice(0, 40),
+      osRelease: os.release().slice(0, 80),
+      arch: os.arch().slice(0, 40),
+      uptimeSeconds: Math.round(os.uptime()),
+      cpuCores,
+      loadAverage1m: Math.round(load1m * 100) / 100,
+      cpuUsagePercent,
+      memoryTotalBytes: totalMem,
+      memoryUsedBytes: usedMem,
+      memoryUsagePercent,
+      diskTotalBytes,
+      diskUsedBytes,
+      diskAvailableBytes,
+      diskUsagePercent,
+      activePeers,
+      stalePeers,
+    };
+  } catch {
+    return null;
+  }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

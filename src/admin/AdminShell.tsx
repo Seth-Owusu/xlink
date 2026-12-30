@@ -8,6 +8,7 @@ import {
   ChevronRight,
   CreditCard,
   FileText,
+  HeartPulse,
   LayoutDashboard,
   LogOut,
   Menu,
@@ -29,6 +30,7 @@ import {
 } from "../adminApi";
 import { useAdminAuth } from "./AdminAuth";
 import { NotificationBell } from "./NotificationBell";
+import { getSystemHealthAlerts } from "../systemHealthApi";
 
 interface NavItem {
   to: string;
@@ -48,6 +50,7 @@ const primaryNav: NavItem[] = [
   { to: "/admin/sms", label: "SMS", icon: Send },
   { to: "/admin/portal", label: "Login page", icon: Wifi },
   { to: "/admin/reports", label: "Reports", icon: BarChart3 },
+  { to: "/admin/system-health", label: "System Health", icon: HeartPulse },
   { to: "/admin/settings", label: "Settings", icon: Settings, adminOnly: true },
 ];
 
@@ -81,6 +84,7 @@ export function AdminShell({ admin }: { admin: AdminIdentity }) {
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
   const [alertCount, setAlertCount] = useState(0);
+  const [healthAlertCount, setHealthAlertCount] = useState(0);
 
   const isMoreRoute = moreNav.some((item) => location.pathname.startsWith(item.to));
   const [moreOpen, setMoreOpen] = useState(isMoreRoute);
@@ -88,6 +92,25 @@ export function AdminShell({ admin }: { admin: AdminIdentity }) {
   useEffect(() => {
     if (isMoreRoute) setMoreOpen(true);
   }, [isMoreRoute]);
+
+  useEffect(() => {
+    let active = true;
+    const poll = () => {
+      getSystemHealthAlerts({ status: "active" })
+        .then((res) => {
+          if (active) setHealthAlertCount(res.alerts.length);
+        })
+        .catch(() => {
+          // Keep previous badge count silently if polling fails.
+        });
+    };
+    poll();
+    const timer = window.setInterval(poll, 60_000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, []);
 
   useEffect(() => {
     setMobileNavOpen(false);
@@ -155,6 +178,9 @@ export function AdminShell({ admin }: { admin: AdminIdentity }) {
                 >
                   <Icon size={17} aria-hidden="true" />
                   <span>{label}</span>
+                  {to === "/admin/system-health" && healthAlertCount > 0 && (
+                    <span className="xl-nav-count">{healthAlertCount}</span>
+                  )}
                 </NavLink>
               ))}
           </div>

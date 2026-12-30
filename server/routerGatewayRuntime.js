@@ -384,24 +384,26 @@ export function createMongoRouterGatewayRuntimeRepository({
         { returnDocument: "after", runValidators: true },
       ));
     },
-    async recordAgentStatus({ gatewayId, interfaceName, gatewayPublicKey, lastSeenAt, peerCount }) {
+    async recordAgentStatus({ gatewayId, interfaceName, gatewayPublicKey, lastSeenAt, peerCount, hostMetrics = null }) {
       const existing = await agentStatusModel.findOne({ gatewayId }).lean();
       const connectedAt = existing?.status === "online" &&
         lastSeenAt.getTime() - new Date(existing.lastSeenAt).getTime() <= agentHeartbeatExpiryMs
         ? existing.connectedAt
         : lastSeenAt;
+      const updateSet = {
+        interfaceName,
+        gatewayPublicKey,
+        status: "online",
+        connectedAt,
+        lastSeenAt,
+        peerCount,
+      };
+      if (hostMetrics) {
+        updateSet.hostMetrics = { ...hostMetrics, reportedAt: lastSeenAt };
+      }
       return agentStatusModel.findOneAndUpdate(
         { gatewayId },
-        {
-          $set: {
-            interfaceName,
-            gatewayPublicKey,
-            status: "online",
-            connectedAt,
-            lastSeenAt,
-            peerCount,
-          },
-        },
+        { $set: updateSet },
         { upsert: true, returnDocument: "after", runValidators: true, setDefaultsOnInsert: true },
       ).select("+gatewayPublicKey").lean();
     },
@@ -983,6 +985,7 @@ export function createRouterGatewayRuntimeService({
       gatewayPublicKey,
       lastSeenAt,
       peerCount: payload.peers.length,
+      ...(payload.hostMetrics ? { hostMetrics: payload.hostMetrics } : {}),
     });
 
     const publicKeys = payload.peers.map((peer) => peer.publicKey);
@@ -1074,11 +1077,70 @@ export function createRouterGatewayRuntimeService({
   };
 }
 
+function validateOptionalHostMetrics(value) {
+  if (value === undefined || value === null) return null;
+  if (!isRecord(value)) {
+    throw new HttpError(400, "Invalid gateway host metrics.");
+  }
+  const allowed = new Set([
+    "hostname",
+    "osPlatform",
+    "osRelease",
+    "arch",
+    "uptimeSeconds",
+    "cpuCores",
+    "loadAverage1m",
+    "cpuUsagePercent",
+    "memoryTotalBytes",
+    "memoryUsedBytes",
+    "memoryUsagePercent",
+    "diskTotalBytes",
+    "diskUsedBytes",
+    "diskAvailableBytes",
+    "diskUsagePercent",
+    "listenPort",
+    "interfaceAddress",
+    "publicIp",
+    "activePeers",
+    "stalePeers",
+  ]);
+  if (Object.keys(value).some((key) => !allowed.has(key))) {
+    throw new HttpError(400, "Gateway host metrics contain unsupported fields.");
+  }
+  const cleanStr = (v, max) => (typeof v === "string" && v.trim().length > 0 && v.trim().length <= max ? v.trim() : null);
+  const cleanNum = (v, min = 0, max = Number.MAX_SAFE_INTEGER) =>
+    typeof v === "number" && Number.isFinite(v) && v >= min && v <= max ? v : null;
+  const publicIp = cleanStr(value.publicIp, 64);
+  const interfaceAddress = cleanStr(value.interfaceAddress, 64);
+  return {
+    hostname: cleanStr(value.hostname, 128),
+    osPlatform: cleanStr(value.osPlatform, 40),
+    osRelease: cleanStr(value.osRelease, 80),
+    arch: cleanStr(value.arch, 40),
+    uptimeSeconds: cleanNum(value.uptimeSeconds, 0),
+    cpuCores: cleanNum(value.cpuCores, 1, 512),
+    loadAverage1m: cleanNum(value.loadAverage1m, 0, 10000),
+    cpuUsagePercent: cleanNum(value.cpuUsagePercent, 0, 100),
+    memoryTotalBytes: cleanNum(value.memoryTotalBytes, 0),
+    memoryUsedBytes: cleanNum(value.memoryUsedBytes, 0),
+    memoryUsagePercent: cleanNum(value.memoryUsagePercent, 0, 100),
+    diskTotalBytes: cleanNum(value.diskTotalBytes, 0),
+    diskUsedBytes: cleanNum(value.diskUsedBytes, 0),
+    diskAvailableBytes: cleanNum(value.diskAvailableBytes, 0),
+    diskUsagePercent: cleanNum(value.diskUsagePercent, 0, 100),
+    listenPort: cleanNum(value.listenPort, 1, 65535),
+    interfaceAddress: interfaceAddress && isIP(interfaceAddress.split("/")[0]) ? interfaceAddress : null,
+    publicIp: publicIp && isIP(publicIp) ? publicIp : null,
+    activePeers: cleanNum(value.activePeers, 0, 10000),
+    stalePeers: cleanNum(value.stalePeers, 0, 10000),
+  };
+}
+
 function validateAgentSnapshot(body) {
   if (
     !isRecord(body) ||
     Object.keys(body).some((key) =>
-      !["interfaceName", "gatewayPublicKey", "peers"].includes(key)
+      !["interfaceName", "gatewayPublicKey", "peers", "hostMetrics"].includes(key)
     ) ||
     typeof body.interfaceName !== "string" ||
     !/^[A-Za-z0-9_.-]{1,15}$/.test(body.interfaceName) ||
@@ -1118,10 +1180,12 @@ function validateAgentSnapshot(body) {
       txBytes: peer.txBytes,
     };
   });
+  const hostMetrics = validateOptionalHostMetrics(body.hostMetrics);
   return {
     interfaceName: body.interfaceName,
     gatewayPublicKey: body.gatewayPublicKey,
     peers,
+    ...(hostMetrics ? { hostMetrics } : {}),
   };
 }
 

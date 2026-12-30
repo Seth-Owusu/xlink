@@ -51,6 +51,8 @@ export function createDevelopmentStorage({ email, passwordHash }) {
   const usageBuckets = new Map();
   const customerNotifications = [];
   const credentialSmsJobs = [];
+  const systemHealthChecks = [];
+  const systemHealthAlerts = [];
   const settings = {
     images: {},
     support: { phone: "", hours: "" },
@@ -345,6 +347,110 @@ export function createDevelopmentStorage({ email, passwordHash }) {
     smsMessages,
     smsBatches,
     credentialSmsJobs,
+    systemHealthChecks,
+    systemHealthAlerts,
+    healthStore: {
+      recordCheck(doc) {
+        const id = randomBytes(12).toString("hex");
+        const entry = {
+          ...doc,
+          _id: id,
+          id,
+          checkedAt: doc.checkedAt instanceof Date ? doc.checkedAt : new Date(doc.checkedAt || Date.now()),
+          recoveredAt: doc.recoveredAt ? new Date(doc.recoveredAt) : null,
+          createdAt: new Date(),
+        };
+        systemHealthChecks.unshift(entry);
+        if (systemHealthChecks.length > 5000) systemHealthChecks.length = 5000;
+        return copy(entry);
+      },
+      listChecks({ componentKey, status, since, limit = 200 } = {}) {
+        const sinceMs = since ? new Date(since).getTime() : 0;
+        return systemHealthChecks
+          .filter((item) => {
+            if (componentKey && item.componentKey !== componentKey) return false;
+            if (status && item.status !== status) return false;
+            if (sinceMs && new Date(item.checkedAt).getTime() < sinceMs) return false;
+            return true;
+          })
+          .slice(0, Math.min(Math.max(Number(limit) || 200, 1), 1000))
+          .map(copy);
+      },
+      getLatestCheck(componentKey) {
+        const found = systemHealthChecks.find((item) => item.componentKey === componentKey);
+        return found ? copy(found) : null;
+      },
+      upsertOpenAlert(incidentKey, createDoc, updateFields) {
+        const existing = systemHealthAlerts.find(
+          (item) => item.incidentKey === incidentKey && item.status !== "resolved",
+        );
+        if (existing) {
+          Object.assign(existing, updateFields, { updatedAt: new Date() });
+          return { alert: copy(existing), created: false };
+        }
+        const id = randomBytes(12).toString("hex");
+        const created = {
+          ...createDoc,
+          _id: id,
+          id,
+          incidentKey,
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        };
+        systemHealthAlerts.unshift(created);
+        if (systemHealthAlerts.length > 1000) systemHealthAlerts.length = 1000;
+        return { alert: copy(created), created: true };
+      },
+      findAlertById(id) {
+        const found = systemHealthAlerts.find((item) => String(item.id) === String(id));
+        return found ? copy(found) : null;
+      },
+      updateAlertById(id, patch) {
+        const found = systemHealthAlerts.find((item) => String(item.id) === String(id));
+        if (!found) return null;
+        Object.assign(found, patch, { updatedAt: new Date() });
+        return copy(found);
+      },
+      listAlerts({ status, severity, componentKey, limit = 100 } = {}) {
+        return systemHealthAlerts
+          .filter((item) => {
+            if (status === "active" && item.status === "resolved") return false;
+            if (status && status !== "all" && status !== "active" && item.status !== status) return false;
+            if (severity && severity !== "all" && item.severity !== severity) return false;
+            if (componentKey && item.componentKey !== componentKey) return false;
+            return true;
+          })
+          .slice(0, Math.min(Math.max(Number(limit) || 100, 1), 500))
+          .map(copy);
+      },
+      getPreferences() {
+        return copy(settings.healthAlertPreferences ?? null);
+      },
+      savePreferences(prefs) {
+        settings.healthAlertPreferences = copy(prefs);
+        return copy(settings.healthAlertPreferences);
+      },
+      getDataSnapshot() {
+        return {
+          routers: [...routerRecords.values()].map(copy),
+          transactions: transactions.map(copy),
+          vouchers: [...vouchers.values()].map((v) => {
+            const safe = { ...v };
+            delete safe.passwordHash;
+            delete safe.qrTokenHash;
+            delete safe.tokenHash;
+            return copy(safe);
+          }),
+          accounts: accounts.map(copy),
+          customerSessions: [...customerSessions.values()].map(copy),
+          customerOtps: customerOtps.map(copy),
+          smsMessages: smsMessages.map(copy),
+          credentialSmsJobs: credentialSmsJobs.map(copy),
+          notifications: notifications.map(copy),
+          auditEvents: auditEvents.slice(0, 100).map(copy),
+        };
+      },
+    },
     credentialSmsStore: {
       async createJob(doc) {
         const id = randomBytes(12).toString("hex");
