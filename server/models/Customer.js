@@ -37,6 +37,30 @@ const customerSchema = new mongoose.Schema(
       type: Date,
       default: null,
     },
+    mustChangePassword: {
+      type: Boolean,
+      default: false,
+    },
+    credentialsSmsStatus: {
+      type: String,
+      enum: ["pending", "queued", "sent", "failed", "not_configured", "not_sent"],
+      default: "not_sent",
+    },
+    credentialsSmsSentAt: {
+      type: Date,
+      default: null,
+    },
+    credentialsSmsError: {
+      type: String,
+      trim: true,
+      maxlength: 200,
+      default: "",
+    },
+    credentialsSmsAttempts: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
     lastLoginAt: {
       type: Date,
       default: null,

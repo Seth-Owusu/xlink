@@ -479,6 +479,47 @@ export function CustomerPortalPage() {
           {error && <div className="cp-alert cp-alert--err" role="alert">{error}</div>}
           {notice && <div className="cp-alert cp-alert--ok" role="status">{notice}</div>}
 
+          {customer?.mustChangePassword ? (
+            <section className="cp-panel" style={{ maxWidth: 460, margin: "24px auto" }}>
+              <h1 style={{ fontSize: 20, marginBottom: 8 }}>{t.mustChangeHeading}</h1>
+              <p className="cp-sub-note" style={{ marginBottom: 16 }}>{t.mustChangeBody}</p>
+              <form className="cp-form" onSubmit={handlePasswordUpdate}>
+                <div className="cp-field">
+                  <label htmlFor="cp-temp-pw">{t.tempPasswordLabel}</label>
+                  <input
+                    id="cp-temp-pw"
+                    className="cp-input"
+                    type="password"
+                    value={currentPassword}
+                    onChange={(e) => setCurrentPassword(e.target.value)}
+                    autoComplete="current-password"
+                    required
+                  />
+                </div>
+                <div className="cp-field">
+                  <label htmlFor="cp-forced-new-pw">{t.newPasswordLabel}</label>
+                  <input
+                    id="cp-forced-new-pw"
+                    className="cp-input"
+                    type="password"
+                    minLength={8}
+                    value={newPassword}
+                    onChange={(e) => setNewPassword(e.target.value)}
+                    placeholder={t.newPasswordPlaceholder}
+                    autoComplete="new-password"
+                    required
+                  />
+                </div>
+                <button type="submit" className="cp-btn cp-btn--primary cp-btn--block" disabled={savingAccount}>
+                  {t.saveNewPasswordBtn}
+                </button>
+                <button type="button" className="cp-btn cp-btn--ghost cp-btn--block" onClick={() => void handleSignOut()}>
+                  {t.signOut}
+                </button>
+              </form>
+            </section>
+          ) : (
+            <>
           {accounting?.status === "unavailable" && (
             <div className="cp-alert cp-alert--warn" role="status">
               <AlertTriangle size={16} aria-hidden="true" />
@@ -1062,6 +1103,8 @@ export function CustomerPortalPage() {
                   ))}
                 </div>
               </section>
+            </>
+          )}
             </>
           )}
         </main>

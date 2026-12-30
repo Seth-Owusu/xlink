@@ -13,6 +13,7 @@ import { createPaymentRouter } from "./payments.js";
 import { createAdminDataRouter } from "./adminData.js";
 import { createCustomerPortalRouter } from "./customerPortalRoutes.js";
 import { createCustomerAuthService } from "./customerAuth.js";
+import { createCredentialSmsQueue } from "./credentialSmsQueue.js";
 import { createUsageAccountingService } from "./usageAccounting.js";
 import {
   createMongoRouterEnrollmentRepository,
@@ -86,6 +87,7 @@ export function createApp({
   smsService = null,
   notificationService = null,
   customerAuthService = null,
+  credentialSmsQueue = null,
   usageAccountingService = null,
   paystackSecretKey = process.env.PAYSTACK_SECRET_KEY,
   credentialEncryptionKey = process.env.ACCESS_CREDENTIAL_ENCRYPTION_KEY,
@@ -132,9 +134,17 @@ export function createApp({
     throw new Error("A persistent MongoDB session store is required in production.");
   }
   const developmentData = devStorage?.devData ?? devData ?? localRepository?.devData;
+  const effectiveCredentialSmsQueue = credentialSmsQueue ?? createCredentialSmsQueue({
+    devStorage: devStorage ?? null,
+    smsService,
+    smsSender,
+    getSettings: publicSettingsRepository,
+    encryptionKey: credentialEncryptionKey,
+  });
   const effectiveCustomerAuthService = customerAuthService ?? createCustomerAuthService({
     devStorage: devStorage ?? null,
     smsService,
+    credentialSmsQueue: effectiveCredentialSmsQueue,
     credentialEncryptionKey,
     getSettings: publicSettingsRepository,
   });
@@ -201,6 +211,8 @@ export function createApp({
       smsService,
       notificationService,
       usageAccountingService: effectiveUsageAccountingService,
+      customerAuthService: effectiveCustomerAuthService,
+      credentialSmsQueue: effectiveCredentialSmsQueue,
       getSettings: publicSettingsRepository,
       paystackSecretKey,
       credentialEncryptionKey,
@@ -424,6 +436,8 @@ export function createApp({
       smsService,
       notificationService,
       usageAccountingService: effectiveUsageAccountingService,
+      customerAuthService: effectiveCustomerAuthService,
+      credentialSmsQueue: effectiveCredentialSmsQueue,
       devStorage: devStorage ?? (developmentData ? { devData: developmentData } : null),
     }),
   );
@@ -443,7 +457,12 @@ export function createApp({
     app.use(
       "/api/local",
       requireAllowedMutationOrigin(allowedOrigins),
-      createLocalRouter({ localRepository, userRepository }),
+      createLocalRouter({
+        localRepository,
+        userRepository,
+        customerAuthService: effectiveCustomerAuthService,
+        credentialSmsQueue: effectiveCredentialSmsQueue,
+      }),
     );
   }
 

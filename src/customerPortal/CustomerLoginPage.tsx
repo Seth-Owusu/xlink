@@ -2,11 +2,12 @@ import { useEffect, useState, type FormEvent } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { ArrowLeft, Eye, EyeOff, KeyRound, Smartphone, Wifi } from "lucide-react";
 import {
-  confirmCustomerPasswordReset,
   getCustomerMe,
   loginCustomerPassword,
   requestCustomerOtp,
+  requestCustomerRecovery,
   verifyCustomerOtp,
+  verifyCustomerRecovery,
   type PortalLanguage,
 } from "../customerApi";
 import { getCustomerTranslations } from "./translations";
@@ -20,15 +21,14 @@ export function CustomerLoginPage() {
   const [mode, setMode] = useState<"password" | "phone" | "reset">("password");
   const [identifier, setIdentifier] = useState("");
   const [password, setPassword] = useState("");
+  const [rememberMe, setRememberMe] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
 
   const [phone, setPhone] = useState("");
   const [otpCode, setOtpCode] = useState("");
   const [otpSent, setOtpSent] = useState(false);
+  const [recoveryComplete, setRecoveryComplete] = useState(false);
   const [cooldown, setCooldown] = useState(0);
-
-  const [resetNewPassword, setResetNewPassword] = useState("");
-  const [resetUsername, setResetUsername] = useState("");
 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -66,6 +66,7 @@ export function CustomerLoginPage() {
     setError(null);
     setNotice(null);
     setOtpSent(false);
+    setRecoveryComplete(false);
     setOtpCode("");
   }
 
@@ -75,7 +76,7 @@ export function CustomerLoginPage() {
     setError(null);
     setNotice(null);
     try {
-      await loginCustomerPassword(identifier.trim(), password);
+      await loginCustomerPassword(identifier.trim(), password, rememberMe);
       navigate("/portal", { replace: true });
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : t.errorGeneric);
@@ -89,8 +90,11 @@ export function CustomerLoginPage() {
     setError(null);
     setNotice(null);
     try {
-      const result = await requestCustomerOtp(phone.trim(), purpose, lang);
+      const result = purpose === "password_reset"
+        ? await requestCustomerRecovery(phone.trim(), lang)
+        : await requestCustomerOtp(phone.trim(), "login", lang);
       setOtpSent(true);
+      setRecoveryComplete(false);
       setCooldown(result.cooldownSeconds || 60);
       setNotice(result.message);
     } catch (cause) {
@@ -121,18 +125,11 @@ export function CustomerLoginPage() {
     setError(null);
     setNotice(null);
     try {
-      await confirmCustomerPasswordReset({
-        phone: phone.trim(),
-        code: otpCode.trim(),
-        newPassword: resetNewPassword,
-        ...(resetUsername.trim() ? { username: resetUsername.trim() } : {}),
-      });
-      setMode("password");
+      const result = await verifyCustomerRecovery(phone.trim(), otpCode.trim(), lang);
       setOtpSent(false);
       setOtpCode("");
-      setResetNewPassword("");
-      setPassword("");
-      setNotice(t.resetSuccess);
+      setRecoveryComplete(true);
+      setNotice(result.message);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : t.errorGeneric);
     } finally {
@@ -254,6 +251,14 @@ export function CustomerLoginPage() {
                   </button>
                 </div>
               </div>
+              <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, color: "#374151", cursor: "pointer" }}>
+                <input
+                  type="checkbox"
+                  checked={rememberMe}
+                  onChange={(e) => setRememberMe(e.target.checked)}
+                />
+                <span>{t.rememberMe}</span>
+              </label>
               <button type="submit" className="cp-btn cp-btn--primary cp-btn--block" disabled={busy}>
                 {busy ? t.signingIn : t.signInBtn}
               </button>
@@ -332,71 +337,73 @@ export function CustomerLoginPage() {
               className="cp-form"
               onSubmit={otpSent ? handleConfirmReset : (e) => { e.preventDefault(); void handleRequestOtp("password_reset"); }}
             >
-              <div className="cp-field">
-                <label htmlFor="cp-reset-phone">{t.phoneLabel}</label>
-                <input
-                  id="cp-reset-phone"
-                  className="cp-input"
-                  type="tel"
-                  inputMode="tel"
-                  value={phone}
-                  onChange={(e) => setPhone(e.target.value)}
-                  placeholder={t.phonePlaceholder}
-                  disabled={otpSent}
-                  required
-                />
-              </div>
-
-              {otpSent && (
+              {!recoveryComplete && (
                 <>
                   <div className="cp-field">
-                    <label htmlFor="cp-reset-otp">{t.otpLabel}</label>
+                    <label htmlFor="cp-reset-phone">{t.phoneLabel}</label>
                     <input
-                      id="cp-reset-otp"
-                      className="cp-input cp-otp-input"
-                      type="text"
-                      inputMode="numeric"
-                      pattern="\d{6}"
-                      maxLength={6}
-                      value={otpCode}
-                      onChange={(e) => setOtpCode(e.target.value.replace(/[^\d]/g, "").slice(0, 6))}
-                      placeholder={t.otpPlaceholder}
+                      id="cp-reset-phone"
+                      className="cp-input"
+                      type="tel"
+                      inputMode="tel"
+                      value={phone}
+                      onChange={(e) => setPhone(e.target.value)}
+                      placeholder={t.phonePlaceholder}
+                      disabled={otpSent}
                       required
                     />
                   </div>
-                  <div className="cp-field">
-                    <label htmlFor="cp-reset-username">{t.resetUsernameLabel}</label>
-                    <input
-                      id="cp-reset-username"
-                      className="cp-input"
-                      value={resetUsername}
-                      onChange={(e) => setResetUsername(e.target.value)}
-                      placeholder={t.resetUsernamePlaceholder}
-                    />
-                  </div>
-                  <div className="cp-field">
-                    <label htmlFor="cp-reset-password">{t.newPasswordLabel}</label>
-                    <input
-                      id="cp-reset-password"
-                      className="cp-input"
-                      type="password"
-                      minLength={8}
-                      value={resetNewPassword}
-                      onChange={(e) => setResetNewPassword(e.target.value)}
-                      placeholder={t.newPasswordPlaceholder}
-                      required
-                    />
-                  </div>
+
+                  {otpSent && (
+                    <div className="cp-field">
+                      <div className="cp-field-row">
+                        <label htmlFor="cp-reset-otp">{t.otpLabel}</label>
+                        <button
+                          type="button"
+                          className="cp-text-link"
+                          onClick={() => { setOtpSent(false); setOtpCode(""); setNotice(null); }}
+                        >
+                          {t.changePhone}
+                        </button>
+                      </div>
+                      <input
+                        id="cp-reset-otp"
+                        className="cp-input cp-otp-input"
+                        type="text"
+                        inputMode="numeric"
+                        pattern="\d{6}"
+                        maxLength={6}
+                        value={otpCode}
+                        onChange={(e) => setOtpCode(e.target.value.replace(/[^\d]/g, "").slice(0, 6))}
+                        placeholder={t.otpPlaceholder}
+                        autoComplete="one-time-code"
+                        required
+                      />
+                    </div>
+                  )}
+
+                  <button type="submit" className="cp-btn cp-btn--primary cp-btn--block" disabled={busy}>
+                    {otpSent
+                      ? (busy ? t.verifying : t.verifyRecoveryBtn)
+                      : (busy ? t.sendingCode : t.sendCodeBtn)}
+                  </button>
+
+                  {otpSent && (
+                    <button
+                      type="button"
+                      className="cp-btn cp-btn--secondary cp-btn--block"
+                      disabled={busy || cooldown > 0}
+                      onClick={() => void handleRequestOtp("password_reset")}
+                    >
+                      {cooldown > 0 ? `${t.resendIn} ${cooldown}s` : t.resendCode}
+                    </button>
+                  )}
                 </>
               )}
 
-              <button type="submit" className="cp-btn cp-btn--primary cp-btn--block" disabled={busy}>
-                {otpSent ? t.confirmResetBtn : (busy ? t.sendingCode : t.sendCodeBtn)}
-              </button>
-
               <button
                 type="button"
-                className="cp-btn cp-btn--ghost cp-btn--block"
+                className={recoveryComplete ? "cp-btn cp-btn--primary cp-btn--block" : "cp-btn cp-btn--ghost cp-btn--block"}
                 onClick={() => switchMode("password")}
               >
                 {t.backToLogin}

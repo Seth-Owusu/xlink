@@ -21,13 +21,16 @@ import {
   extendAdminConnection,
   generateAdminVouchers,
   getAdminConnections,
+  getAdminCustomerDetail,
   getAdminCustomerUsage,
   getAdminCustomers,
   getAdminPackages,
   getAdminTransactions,
   getAdminVouchers,
+  resendAdminCustomerCredentialsSms,
   updateAdminCustomer,
   updateAdminPackage,
+  type AdminCustomerSmsDeliveryItem,
   type AdminCustomerUsageResponse,
   type AdminIdentity,
   type AdminPackage,
@@ -55,8 +58,43 @@ export function CustomersPage() {
   const [filter, setFilter] = useState<"all" | "active" | "disabled">("all");
   const [selected, setSelected] = useState<Record<string, unknown> | null>(null);
   const [selectedUsage, setSelectedUsage] = useState<AdminCustomerUsageResponse | null>(null);
+  const [smsDeliveryHistory, setSmsDeliveryHistory] = useState<AdminCustomerSmsDeliveryItem[]>([]);
+  const [detailLoading, setDetailLoading] = useState(false);
   const [usageLoading, setUsageLoading] = useState(false);
+  const [confirmResendSms, setConfirmResendSms] = useState(false);
   const [busy, setBusy] = useState(false);
+
+  function credentialSmsLabel(status: unknown) {
+    switch (String(status ?? "not_sent")) {
+      case "sent":
+        return "Sent";
+      case "queued":
+        return "Queued (retrying)";
+      case "pending":
+        return "Pending";
+      case "failed":
+        return "Failed";
+      case "not_configured":
+        return "SMS not configured";
+      default:
+        return "Not sent";
+    }
+  }
+
+  function credentialSmsTone(status: unknown): "ok" | "warn" | "error" | "neutral" {
+    switch (String(status ?? "not_sent")) {
+      case "sent":
+        return "ok";
+      case "queued":
+      case "pending":
+      case "not_configured":
+        return "warn";
+      case "failed":
+        return "error";
+      default:
+        return "neutral";
+    }
+  }
 
   function formatUsageBytes(bytes: number | null | undefined) {
     const n = Number(bytes ?? 0);
@@ -67,13 +105,17 @@ export function CustomersPage() {
   }
 
   useEffect(() => {
+    setConfirmResendSms(false);
     if (!selected?.id) {
       setSelectedUsage(null);
+      setSmsDeliveryHistory([]);
       return;
     }
+    const customerId = String(selected.id);
     let cancelled = false;
     setUsageLoading(true);
-    getAdminCustomerUsage(String(selected.id))
+    setDetailLoading(true);
+    getAdminCustomerUsage(customerId)
       .then((res) => {
         if (!cancelled) setSelectedUsage(res);
       })
@@ -82,6 +124,22 @@ export function CustomersPage() {
       })
       .finally(() => {
         if (!cancelled) setUsageLoading(false);
+      });
+    getAdminCustomerDetail(customerId)
+      .then((res) => {
+        if (cancelled) return;
+        setSmsDeliveryHistory(Array.isArray(res.smsDeliveryHistory) ? res.smsDeliveryHistory : []);
+        if (res.customer) {
+          setSelected((current) =>
+            current && String(current.id) === customerId ? { ...current, ...res.customer } : current,
+          );
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setSmsDeliveryHistory([]);
+      })
+      .finally(() => {
+        if (!cancelled) setDetailLoading(false);
       });
     return () => {
       cancelled = true;
@@ -143,7 +201,7 @@ export function CustomersPage() {
 
   async function updateCustomerProfile(
     customerId: string,
-    patch: { preferredLanguage?: "en" | "fr"; name?: string },
+    patch: { preferredLanguage?: "en" | "fr"; name?: string; status?: "active" | "disabled" },
   ) {
     setBusy(true);
     setError(null);
@@ -159,9 +217,46 @@ export function CustomersPage() {
       setSelected((current) =>
         current && String(current.id) === customerId ? { ...current, ...updated } : current,
       );
-      setNotice("Customer preferences updated.");
+      if (patch.status === "disabled") {
+        setNotice("Customer account suspended and active sessions signed out.");
+      } else if (patch.status === "active") {
+        setNotice("Customer account reactivated.");
+      } else {
+        setNotice("Customer preferences updated.");
+      }
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Unable to update customer preferences.");
+      setError(cause instanceof Error ? cause.message : "Unable to update customer account.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleResendCredentialsSms(customerId: string) {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const result = await resendAdminCustomerCredentialsSms(customerId);
+      setConfirmResendSms(false);
+      setNotice(
+        result.deliveryStatus === "sent"
+          ? "Account setup SMS sent with a new temporary password."
+          : `Account setup SMS queued (${credentialSmsLabel(result.deliveryStatus)}).`,
+      );
+      const detail = await getAdminCustomerDetail(customerId);
+      setSmsDeliveryHistory(Array.isArray(detail.smsDeliveryHistory) ? detail.smsDeliveryHistory : []);
+      if (detail.customer) {
+        setSelected((current) =>
+          current && String(current.id) === customerId ? { ...current, ...detail.customer } : current,
+        );
+        setCustomers((current) =>
+          current.map((item) =>
+            String(item.id) === customerId ? { ...item, ...detail.customer } : item,
+          ),
+        );
+      }
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Unable to resend account setup SMS.");
     } finally {
       setBusy(false);
     }
@@ -271,6 +366,11 @@ export function CustomersPage() {
                         <span className={`xl-status xl-status--${statusTone(row.status)}`}>
                           {plainStatusLabel(row.status)}
                         </span>
+                        {Boolean(row.credentialsSmsStatus && String(row.credentialsSmsStatus) !== "not_sent") && (
+                          <span className="xl-cell-sub">
+                            SMS: {credentialSmsLabel(row.credentialsSmsStatus)}
+                          </span>
+                        )}
                       </td>
                       <td className="xl-num">{String(row.purchaseCount ?? 0)}</td>
                       <td className="xl-num xl-tabular">{formatUsageBytes(Number(row.totalBytesUsed ?? 0))}</td>
@@ -344,7 +444,7 @@ export function CustomersPage() {
               <div><dt>Active sessions</dt><dd>{String(selected.activeSessions ?? 0)}</dd></div>
               <div>
                 <dt>Quick action</dt>
-                <dd>
+                <dd style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                   <Link
                     className="xl-btn xl-btn--sm"
                     to={`/admin/sms?customerId=${encodeURIComponent(String(selected.id))}`}
@@ -353,9 +453,140 @@ export function CustomersPage() {
                     <Send size={13} aria-hidden="true" />
                     Send SMS
                   </Link>
+                  <button
+                    type="button"
+                    className={`xl-btn xl-btn--sm${String(selected.status) === "disabled" ? "" : " xl-btn--danger"}`}
+                    disabled={busy}
+                    onClick={() =>
+                      void updateCustomerProfile(String(selected.id), {
+                        status: String(selected.status) === "disabled" ? "active" : "disabled",
+                      })
+                    }
+                  >
+                    {String(selected.status) === "disabled" ? "Reactivate" : "Suspend"}
+                  </button>
                 </dd>
               </div>
             </dl>
+
+            <div className="xl-panel xl-panel--flush">
+              <div className="xl-panel-head">
+                <h3>Account access & SMS credentials</h3>
+                <span className={`xl-status xl-status--${credentialSmsTone(selected.credentialsSmsStatus)}`}>
+                  {credentialSmsLabel(selected.credentialsSmsStatus)}
+                </span>
+              </div>
+              <div style={{ padding: 16 }}>
+                <dl className="xl-kv-grid" style={{ marginBottom: 12 }}>
+                  <div>
+                    <dt>Username</dt>
+                    <dd className="xl-mono">{String(selected.username ?? "Not assigned")}</dd>
+                  </div>
+                  <div>
+                    <dt>Password status</dt>
+                    <dd>
+                      {selected.hasPassword
+                        ? selected.mustChangePassword
+                          ? "Temporary (change required)"
+                          : "Configured"
+                        : "Not set"}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Last setup SMS</dt>
+                    <dd>
+                      {selected.credentialsSmsSentAt
+                        ? formatDateTime(String(selected.credentialsSmsSentAt))
+                        : "Not sent"}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Last sign-in</dt>
+                    <dd>
+                      {selected.lastLoginAt
+                        ? formatDateTime(String(selected.lastLoginAt))
+                        : "Never"}
+                    </dd>
+                  </div>
+                </dl>
+
+                {Boolean(selected.credentialsSmsError) && (
+                  <div className="xl-notice xl-notice--warn" style={{ marginBottom: 12 }}>
+                    <div className="xl-notice-body">
+                      <AlertTriangle size={15} />
+                      <span>{String(selected.credentialsSmsError)}</span>
+                    </div>
+                  </div>
+                )}
+
+                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 12 }}>
+                  {confirmResendSms ? (
+                    <>
+                      <span style={{ fontSize: 13 }}>
+                        Issue a new temporary password and send it via SMS? Previous password and sessions will be revoked.
+                      </span>
+                      <button
+                        type="button"
+                        className="xl-btn xl-btn--sm xl-btn--primary"
+                        disabled={busy}
+                        onClick={() => void handleResendCredentialsSms(String(selected.id))}
+                      >
+                        {busy ? "Sending…" : "Confirm resend"}
+                      </button>
+                      <button
+                        type="button"
+                        className="xl-btn xl-btn--sm"
+                        disabled={busy}
+                        onClick={() => setConfirmResendSms(false)}
+                      >
+                        Cancel
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      className="xl-btn xl-btn--sm"
+                      disabled={busy || String(selected.status) === "disabled"}
+                      onClick={() => setConfirmResendSms(true)}
+                    >
+                      <Send size={13} aria-hidden="true" />
+                      Resend account setup SMS
+                    </button>
+                  )}
+                </div>
+
+                {detailLoading ? (
+                  <div className="xl-skeleton" style={{ height: 28 }} />
+                ) : smsDeliveryHistory.length === 0 ? (
+                  <p style={{ margin: 0, fontSize: 13, color: "var(--xl-muted)" }}>
+                    No credential SMS delivery attempts recorded yet.
+                  </p>
+                ) : (
+                  <div className="xl-list">
+                    {smsDeliveryHistory.slice(0, 5).map((entry) => (
+                      <div className="xl-list-row" key={entry.id}>
+                        <div className="xl-list-main">
+                          <strong>
+                            {entry.purpose === "password_recovery"
+                              ? "Account recovery SMS"
+                              : entry.purpose === "admin_resend"
+                                ? "Admin resend setup SMS"
+                                : "Account setup SMS"}
+                          </strong>
+                          <span>
+                            Attempt {entry.attempts}/{entry.maxAttempts} · {formatDateTime(String(entry.sentAt ?? entry.createdAt ?? ""))}
+                            {entry.lastError ? ` · ${entry.lastError}` : ""}
+                          </span>
+                        </div>
+                        <span className={`xl-status xl-status--${credentialSmsTone(entry.status)}`}>
+                          {credentialSmsLabel(entry.status)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
 
             <div className="xl-panel xl-panel--flush">
               <div className="xl-panel-head">

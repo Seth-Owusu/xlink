@@ -50,6 +50,7 @@ export function createDevelopmentStorage({ email, passwordHash }) {
   const usageSessionRecords = new Map();
   const usageBuckets = new Map();
   const customerNotifications = [];
+  const credentialSmsJobs = [];
   const settings = {
     images: {},
     support: { phone: "", hours: "" },
@@ -182,6 +183,14 @@ export function createDevelopmentStorage({ email, passwordHash }) {
         _id: randomBytes(12).toString("hex"),
         phoneNumber,
         name: "",
+        username: null,
+        passwordHash: null,
+        mustChangePassword: false,
+        credentialsSmsStatus: "not_sent",
+        credentialsSmsSentAt: null,
+        credentialsSmsError: "",
+        credentialsSmsAttempts: 0,
+        lastLoginAt: null,
         preferredLanguage,
         status: "active",
         createdAt: new Date(),
@@ -331,6 +340,55 @@ export function createDevelopmentStorage({ email, passwordHash }) {
     notifications,
     smsMessages,
     smsBatches,
+    credentialSmsJobs,
+    credentialSmsStore: {
+      async createJob(doc) {
+        const id = randomBytes(12).toString("hex");
+        const job = { ...doc, _id: id, id, createdAt: new Date(), updatedAt: new Date() };
+        credentialSmsJobs.unshift(job);
+        return copy(job);
+      },
+      async findJobByIdempotencyKey(idempotencyKey) {
+        const found = credentialSmsJobs.find((j) => j.idempotencyKey === idempotencyKey);
+        return found ? copy(found) : null;
+      },
+      async findDueJobs(now, limit = 20) {
+        return credentialSmsJobs
+          .filter((j) => j.status === "queued" && new Date(j.nextAttemptAt) <= now && new Date(j.expiresAt) > now)
+          .sort((a, b) => new Date(a.nextAttemptAt).getTime() - new Date(b.nextAttemptAt).getTime())
+          .slice(0, limit)
+          .map(copy);
+      },
+      async claimJob(id, now) {
+        const j = credentialSmsJobs.find((item) => String(item._id) === String(id));
+        if (!j || j.status !== "queued" || new Date(j.nextAttemptAt) > now) return null;
+        j.status = "processing";
+        j.updatedAt = now;
+        return copy(j);
+      },
+      async updateJob(id, patch) {
+        const j = credentialSmsJobs.find((item) => String(item._id) === String(id));
+        if (!j) return null;
+        Object.assign(j, patch, { updatedAt: new Date() });
+        return copy(j);
+      },
+      async listJobsForCustomer(customerId, limit = 20) {
+        return credentialSmsJobs
+          .filter((j) => String(j.customerId) === String(customerId))
+          .slice(0, limit)
+          .map((j) => {
+            const safe = copy(j);
+            delete safe.encryptedPayload;
+            return safe;
+          });
+      },
+      async updateCustomerDelivery(customerId, patch) {
+        const c = customers.get(String(customerId));
+        if (!c) return null;
+        Object.assign(c, patch);
+        return copy(c);
+      },
+    },
     customerAuthStore: {
       async findCustomerById(id) {
         const c = customers.get(String(id));
@@ -1379,6 +1437,13 @@ export function createDevelopmentStorage({ email, passwordHash }) {
               name: c.name || "",
               preferredLanguage: normalizeLanguage(c.preferredLanguage),
               status: c.status,
+              hasPassword: Boolean(c.passwordHash),
+              mustChangePassword: Boolean(c.mustChangePassword),
+              credentialsSmsStatus: c.credentialsSmsStatus || "not_sent",
+              credentialsSmsSentAt: c.credentialsSmsSentAt || null,
+              credentialsSmsError: c.credentialsSmsError || "",
+              credentialsSmsAttempts: c.credentialsSmsAttempts || 0,
+              lastLoginAt: c.lastLoginAt || null,
               createdAt: c.createdAt,
               purchaseCount: customerTx.length,
               totalPesewas: customerTx.reduce((sum, t) => sum + (t.amountPesewas || 0), 0),
@@ -1406,6 +1471,13 @@ export function createDevelopmentStorage({ email, passwordHash }) {
             name: c.name || "",
             preferredLanguage: normalizeLanguage(c.preferredLanguage),
             status: c.status,
+            hasPassword: Boolean(c.passwordHash),
+            mustChangePassword: Boolean(c.mustChangePassword),
+            credentialsSmsStatus: c.credentialsSmsStatus || "not_sent",
+            credentialsSmsSentAt: c.credentialsSmsSentAt || null,
+            credentialsSmsError: c.credentialsSmsError || "",
+            credentialsSmsAttempts: c.credentialsSmsAttempts || 0,
+            lastLoginAt: c.lastLoginAt || null,
             createdAt: c.createdAt,
           },
           transactions: transactions.filter((t) => t.customerId === id),

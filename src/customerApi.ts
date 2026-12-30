@@ -11,6 +11,10 @@ export interface CustomerProfile {
   preferredLanguage: PortalLanguage;
   status: "active" | "disabled";
   hasPassword: boolean;
+  mustChangePassword?: boolean;
+  credentialsSmsStatus?: string;
+  credentialsSmsSentAt?: string | null;
+  credentialsSmsError?: string;
   passwordUpdatedAt: string | null;
   lastLoginAt: string | null;
   createdAt: string | null;
@@ -203,14 +207,36 @@ async function customerRequest<T>(path: string, init: RequestInit = {}): Promise
   return payload as T;
 }
 
-export function loginCustomerPassword(identifier: string, password: string) {
+export function loginCustomerPassword(identifier: string, password: string, rememberMe = false) {
   return customerRequest<{ customer: CustomerProfile; session: CustomerSessionInfo }>(
     "/auth/login",
     {
       method: "POST",
-      body: JSON.stringify({ identifier, password }),
+      body: JSON.stringify({ identifier, password, rememberMe }),
     },
   );
+}
+
+export function requestCustomerRecovery(phone: string, language: PortalLanguage) {
+  return customerRequest<{
+    ok: boolean;
+    message: string;
+    cooldownSeconds: number;
+    expiresInSeconds: number;
+  }>("/auth/recovery/request", {
+    method: "POST",
+    body: JSON.stringify({ phone, language }),
+  });
+}
+
+export function verifyCustomerRecovery(phone: string, code: string, language: PortalLanguage) {
+  return customerRequest<{
+    ok: boolean;
+    message: string;
+  }>("/auth/recovery/verify", {
+    method: "POST",
+    body: JSON.stringify({ phone, code, language }),
+  });
 }
 
 export function requestCustomerOtp(phone: string, purpose: "login" | "password_reset", language: PortalLanguage) {

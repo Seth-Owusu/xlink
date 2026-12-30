@@ -169,6 +169,7 @@ export function createSmsService({
   async function sendSingle({
     to,
     message,
+    logMessage = null,
     language = "en",
     customerId = null,
     customerName = "",
@@ -196,6 +197,10 @@ export function createSmsService({
       throw err;
     }
 
+    const storedMessage = typeof logMessage === "string" && logMessage.trim()
+      ? logMessage.trim().slice(0, 1000)
+      : cleanMessage;
+
     const lang = normalizeLanguage(language);
     const key = sanitizeIdempotencyKey(idempotencyKey, source);
 
@@ -218,7 +223,7 @@ export function createSmsService({
         recipientPhone: normalizedPhone,
         customerId: customerId || null,
         customerName: typeof customerName === "string" ? customerName.trim().slice(0, 120) : "",
-        message: cleanMessage,
+        message: storedMessage,
         language: lang,
         templateKey: typeof templateKey === "string" ? templateKey.trim().slice(0, 80) : "",
         category: typeof category === "string" ? category.trim().slice(0, 60) : "custom",
@@ -332,10 +337,12 @@ export function createSmsService({
     to,
     language = "en",
     variables = {},
+    logVariables = null,
     customerId = null,
     customerName = "",
     reference = null,
     idempotencyKey,
+    skipNotifyOnFailure = false,
   }) {
     const settings = await resolveSettings();
     const rules = { ...DEFAULT_SMS_RULES, ...(settings?.smsRules || {}) };
@@ -356,9 +363,22 @@ export function createSmsService({
       return { skipped: true, reason: "empty_template" };
     }
 
+    const logMessage = logVariables
+      ? buildAutomatedSms({
+          templates: settings?.smsTemplates,
+          key: templateKey,
+          language,
+          variables: {
+            brand: settings?.portalName || settings?.businessName || "XLINK HOTSPOT",
+            ...logVariables,
+          },
+        })
+      : null;
+
     return sendSingle({
       to,
       message,
+      logMessage,
       language,
       customerId,
       customerName,
@@ -367,6 +387,7 @@ export function createSmsService({
       source: "automated",
       reference,
       idempotencyKey,
+      skipNotifyOnFailure,
     });
   }
 

@@ -66,20 +66,26 @@ export function createCustomerPortalRouter({
       const body = request.body ?? {};
       const identifier = body.identifier ?? body.username;
       const password = body.password;
+      const rememberMe = Boolean(body.rememberMe === true);
       if (
         typeof identifier !== "string" ||
         typeof password !== "string" ||
-        Object.keys(body).some((key) => !["identifier", "username", "password"].includes(key))
+        (body.rememberMe !== undefined && typeof body.rememberMe !== "boolean") ||
+        Object.keys(body).some((key) => !["identifier", "username", "password", "rememberMe"].includes(key))
       ) {
         throw new HttpError(400, "Enter your username and password.");
       }
       const result = await customerAuthService.loginWithPassword({
         identifier,
         password,
+        rememberMe,
         userAgent: request.get("user-agent") || "",
         ipAddress: request.ip || "",
       });
-      setCustomerSessionCookie(response, request, result.rawToken, cookieOpts);
+      setCustomerSessionCookie(response, request, result.rawToken, {
+        ...cookieOpts,
+        ...(result.ttlMs ? { maxAge: result.ttlMs } : {}),
+      });
       response.json({
         customer: result.customer,
         session: result.session,
@@ -158,6 +164,53 @@ export function createCustomerPortalRouter({
         code,
         newPassword,
         username,
+      });
+      response.json(result);
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  // Single unified Forgot Username / Password recovery flow
+  router.post("/auth/recovery/request", otpRequestLimiter, async (request, response, next) => {
+    try {
+      const body = request.body ?? {};
+      const { phone, language } = body;
+      if (
+        typeof phone !== "string" ||
+        (language !== undefined && !["en", "fr"].includes(language)) ||
+        Object.keys(body).some((key) => !["phone", "language"].includes(key))
+      ) {
+        throw new HttpError(400, "Enter a valid Ghanaian mobile number.");
+      }
+      const result = await customerAuthService.requestOtp({
+        phone,
+        purpose: "password_reset",
+        language,
+        ipAddress: request.ip || "",
+      });
+      response.json(result);
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.post("/auth/recovery/verify", authLimiter, async (request, response, next) => {
+    try {
+      const body = request.body ?? {};
+      const { phone, code, language } = body;
+      if (
+        typeof phone !== "string" ||
+        typeof code !== "string" ||
+        (language !== undefined && !["en", "fr"].includes(language)) ||
+        Object.keys(body).some((key) => !["phone", "code", "language"].includes(key))
+      ) {
+        throw new HttpError(400, "Enter your mobile number and 6-digit verification code.");
+      }
+      const result = await customerAuthService.verifyRecoveryAndSendCredentials({
+        phone,
+        code,
+        language,
       });
       response.json(result);
     } catch (error) {

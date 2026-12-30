@@ -11,11 +11,45 @@ import { HotspotAccount } from "./models/HotspotAccount.js";
 import { Transaction } from "./models/Transaction.js";
 
 export const CUSTOMER_SESSION_COOKIE = "xlink.csid";
-export const CUSTOMER_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+export const CUSTOMER_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+export const CUSTOMER_REMEMBER_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 export const OTP_TTL_MS = 10 * 60 * 1000;
 export const OTP_RESEND_COOLDOWN_MS = 60 * 1000;
 export const OTP_MAX_ATTEMPTS = 5;
 export const OTP_MAX_REQUESTS_PER_HOUR = 6;
+
+const USERNAME_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789";
+const PASSWORD_UPPER = "ABCDEFGHJKLMNPQRSTUVWXYZ";
+const PASSWORD_LOWER = "abcdefghjkmnpqrstuvwxyz";
+const PASSWORD_DIGITS = "23456789";
+const PASSWORD_ALL = `${PASSWORD_UPPER}${PASSWORD_LOWER}${PASSWORD_DIGITS}`;
+
+export function generateRandomUsername(phoneNumber = "") {
+  const digits = String(phoneNumber || "").replace(/[^\d]/g, "");
+  const tail = digits.length >= 4 ? digits.slice(-4) : "";
+  let suffix = "";
+  for (let i = 0; i < 4; i += 1) {
+    suffix += USERNAME_ALPHABET[randomInt(0, USERNAME_ALPHABET.length)];
+  }
+  return `xl${tail}${suffix}`.slice(0, 40).toLowerCase();
+}
+
+export function generateTemporaryPassword(length = 12) {
+  const chars = [
+    PASSWORD_UPPER[randomInt(0, PASSWORD_UPPER.length)],
+    PASSWORD_LOWER[randomInt(0, PASSWORD_LOWER.length)],
+    PASSWORD_DIGITS[randomInt(0, PASSWORD_DIGITS.length)],
+  ];
+  for (let i = chars.length; i < Math.max(10, length); i += 1) {
+    chars.push(PASSWORD_ALL[randomInt(0, PASSWORD_ALL.length)]);
+  }
+  // Fisher-Yates shuffle using CSPRNG
+  for (let i = chars.length - 1; i > 0; i -= 1) {
+    const j = randomInt(0, i + 1);
+    [chars[i], chars[j]] = [chars[j], chars[i]];
+  }
+  return chars.join("");
+}
 
 const DUMMY_PASSWORD_HASH = bcrypt.hashSync("xlink-timing-defense-placeholder-value", 10);
 
@@ -112,14 +146,14 @@ export function isHttpsRequest(request) {
   return proto === "https";
 }
 
-export function buildCustomerCookieOptions(request, { secureCookies = false } = {}) {
+export function buildCustomerCookieOptions(request, { secureCookies = false, maxAge = CUSTOMER_SESSION_TTL_MS } = {}) {
   const useSecure = Boolean(secureCookies || isHttpsRequest(request));
   return {
     httpOnly: true,
     secure: useSecure,
     sameSite: useSecure ? "none" : "lax",
     path: "/",
-    maxAge: CUSTOMER_SESSION_TTL_MS,
+    maxAge,
     ...(useSecure ? { partitioned: true } : {}),
   };
 }
@@ -155,6 +189,10 @@ export function serializeCustomer(customer) {
     preferredLanguage: normalizeLanguage(customer.preferredLanguage),
     status: customer.status || "active",
     hasPassword: Boolean(customer.passwordHash || customer.hasPassword),
+    mustChangePassword: Boolean(customer.mustChangePassword),
+    credentialsSmsStatus: customer.credentialsSmsStatus || "not_sent",
+    credentialsSmsSentAt: customer.credentialsSmsSentAt || null,
+    credentialsSmsError: customer.credentialsSmsError || "",
     passwordUpdatedAt: customer.passwordUpdatedAt || null,
     lastLoginAt: customer.lastLoginAt || null,
     createdAt: customer.createdAt || null,
@@ -350,18 +388,107 @@ export function createCustomerAuthService({
   store = null,
   devStorage = null,
   smsService = null,
+  credentialSmsQueue = null,
   credentialEncryptionKey = process.env.ACCESS_CREDENTIAL_ENCRYPTION_KEY,
   nowFn = () => new Date(),
   getSettings = null,
   otpCodeGenerator = generateOtpCode,
+  passwordGenerator = generateTemporaryPassword,
+  usernameGenerator = generateRandomUsername,
 } = {}) {
   const effectiveStore = store ?? devStorage?.customerAuthStore ?? createMongoCustomerAuthStore();
 
-  async function issueSession({ customer, authMethod, userAgent = "", ipAddress = "" }) {
+  async function allocateUniqueUsername(phoneNumber) {
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      const candidate = usernameGenerator(phoneNumber);
+      const existing = await effectiveStore.findCustomerByUsername(candidate);
+      if (!existing) return candidate;
+    }
+    return `xl${randomBytes(5).toString("hex")}`.slice(0, 40);
+  }
+
+  async function ensureCustomerAccount({
+    phoneNumber,
+    preferredLanguage = "en",
+    existingCustomerId = null,
+  }) {
+    const normalizedPhone = normalizeGhanaPhone(phoneNumber);
+    const lang = normalizeLanguage(preferredLanguage);
+
+    let customer = existingCustomerId
+      ? await effectiveStore.findCustomerById(existingCustomerId, { includePassword: true })
+      : null;
+    if (!customer) {
+      customer = await effectiveStore.findCustomerByPhone(normalizedPhone, { includePassword: true });
+    }
+
+    let isNewAccount = false;
+    if (!customer) {
+      try {
+        customer = await effectiveStore.findOrCreateCustomerByPhone(normalizedPhone, lang);
+        isNewAccount = true;
+      } catch (error) {
+        if (error?.code === 11000) {
+          customer = await effectiveStore.findCustomerByPhone(normalizedPhone, { includePassword: true });
+        } else {
+          throw error;
+        }
+      }
+      if (customer && !customer.passwordHash) {
+        const fetched = await effectiveStore.findCustomerById(customer._id ?? customer.id, { includePassword: true });
+        if (fetched) customer = fetched;
+      }
+    }
+
+    if (!customer) {
+      throw new HttpError(500, "Could not create or load customer account.");
+    }
+
+    const patch = {};
+    let issuedCredentials = null;
+    const customerId = customer._id ?? customer.id;
+
+    if (!customer.phoneNumber) {
+      patch.phoneNumber = normalizedPhone;
+    }
+
+    if (!customer.username) {
+      patch.username = await allocateUniqueUsername(normalizedPhone);
+    }
+
+    // Preserve existing passwords on repeat purchases / existing accounts!
+    if (!customer.passwordHash) {
+      const tempPassword = passwordGenerator();
+      patch.passwordHash = await bcrypt.hash(tempPassword, 12);
+      patch.passwordUpdatedAt = nowFn();
+      patch.mustChangePassword = true;
+      patch.credentialsSmsStatus = "pending";
+      issuedCredentials = {
+        username: patch.username || customer.username,
+        temporaryPassword: tempPassword,
+      };
+    } else if (patch.username) {
+      // Customer already had a password; keep it intact.
+      isNewAccount = false;
+    }
+
+    if (Object.keys(patch).length > 0) {
+      customer = await effectiveStore.updateCustomer(customerId, patch);
+    }
+
+    return {
+      customer,
+      isNewAccount: isNewAccount || Boolean(issuedCredentials),
+      issuedCredentials,
+    };
+  }
+
+  async function issueSession({ customer, authMethod, rememberMe = false, userAgent = "", ipAddress = "" }) {
     const now = nowFn();
     const rawToken = generateSessionToken();
     const tokenHash = hashToken(rawToken);
-    const expiresAt = new Date(now.getTime() + CUSTOMER_SESSION_TTL_MS);
+    const ttlMs = rememberMe ? CUSTOMER_REMEMBER_TTL_MS : CUSTOMER_SESSION_TTL_MS;
+    const expiresAt = new Date(now.getTime() + ttlMs);
     const session = await effectiveStore.createSession({
       customerId: customer._id ?? customer.id,
       tokenHash,
@@ -375,6 +502,7 @@ export function createCustomerAuthService({
     await effectiveStore.updateCustomer(customer._id ?? customer.id, { lastLoginAt: now }).catch(() => {});
     return {
       rawToken,
+      ttlMs,
       session: {
         id: String(session._id ?? session.id),
         authMethod: session.authMethod,
@@ -388,7 +516,7 @@ export function createCustomerAuthService({
     };
   }
 
-  async function loginWithPassword({ identifier, password, userAgent = "", ipAddress = "" }) {
+  async function loginWithPassword({ identifier, password, rememberMe = false, userAgent = "", ipAddress = "" }) {
     const rawIdentifier = typeof identifier === "string" ? identifier.trim() : "";
     const rawPassword = typeof password === "string" ? password : "";
     if (!rawIdentifier || rawIdentifier.length > 60 || !rawPassword || rawPassword.length > 128) {
@@ -404,9 +532,9 @@ export function createCustomerAuthService({
       const ok = await bcrypt.compare(rawPassword, byUsername.passwordHash);
       if (ok) {
         if (byUsername.status === "disabled") {
-          throw new HttpError(403, "This customer account is disabled. Please contact support.");
+          throw new HttpError(403, "This customer account is suspended. Please contact support.");
         }
-        return issueSession({ customer: byUsername, authMethod: "password", userAgent, ipAddress });
+        return issueSession({ customer: byUsername, authMethod: "password", rememberMe, userAgent, ipAddress });
       }
       throw new HttpError(401, "Invalid username or password.");
     }
@@ -428,9 +556,9 @@ export function createCustomerAuthService({
         const ok = await bcrypt.compare(rawPassword, byPhone.passwordHash);
         if (ok) {
           if (byPhone.status === "disabled") {
-            throw new HttpError(403, "This customer account is disabled. Please contact support.");
+            throw new HttpError(403, "This customer account is suspended. Please contact support.");
           }
-          return issueSession({ customer: byPhone, authMethod: "password", userAgent, ipAddress });
+          return issueSession({ customer: byPhone, authMethod: "password", rememberMe, userAgent, ipAddress });
         }
         throw new HttpError(401, "Invalid username or password.");
       }
@@ -444,11 +572,12 @@ export function createCustomerAuthService({
     );
     if (voucherMatch?.customer) {
       if (voucherMatch.customer.status === "disabled") {
-        throw new HttpError(403, "This customer account is disabled. Please contact support.");
+        throw new HttpError(403, "This customer account is suspended. Please contact support.");
       }
       return issueSession({
         customer: voucherMatch.customer,
         authMethod: "voucher",
+        rememberMe,
         userAgent,
         ipAddress,
       });
@@ -605,6 +734,7 @@ export function createCustomerAuthService({
     const update = {
       passwordHash: await bcrypt.hash(newPassword, 12),
       passwordUpdatedAt: nowFn(),
+      mustChangePassword: false,
     };
 
     if (username !== undefined && username !== null && String(username).trim() !== "") {
@@ -625,6 +755,136 @@ export function createCustomerAuthService({
       ok: true,
       customer: serializeCustomer(updated),
     };
+  }
+
+  async function verifyRecoveryAndSendCredentials({ phone, code, language }) {
+    const { phoneNumber } = await verifyOtpCode({ phone, purpose: "password_reset", code });
+    const neutralResponse = {
+      ok: true,
+      message: "If an active account matches this mobile number, your username and a new temporary password have been sent via SMS.",
+    };
+    const customer = await effectiveStore.findCustomerByPhone(phoneNumber, { includePassword: true });
+    if (!customer || customer.status === "disabled") {
+      // Do not enumerate whether the phone exists or is suspended
+      return neutralResponse;
+    }
+
+    const customerId = customer._id ?? customer.id;
+    const username = customer.username || await allocateUniqueUsername(phoneNumber);
+    const temporaryPassword = passwordGenerator();
+    const now = nowFn();
+    const passwordHash = await bcrypt.hash(temporaryPassword, 12);
+
+    await effectiveStore.updateCustomer(customerId, {
+      username,
+      passwordHash,
+      passwordUpdatedAt: now,
+      mustChangePassword: true,
+      credentialsSmsStatus: "pending",
+    });
+    // Immediately revoke all existing sessions and invalidate old password
+    await effectiveStore.revokeOtherSessions(customerId, null, now);
+
+    const effectiveLang = normalizeLanguage(language ?? customer.preferredLanguage);
+    if (credentialSmsQueue?.enqueueAndSend) {
+      await credentialSmsQueue.enqueueAndSend({
+        customerId,
+        recipientPhone: phoneNumber,
+        username,
+        temporaryPassword,
+        purpose: "password_recovery",
+        language: effectiveLang,
+        reference: `recovery-${now.getTime()}`,
+        idempotencyKey: `rec-${String(customerId)}-${now.getTime()}`,
+      }).catch((err) => {
+        console.error("Failed to queue recovery SMS.", {
+          error: err instanceof Error ? err.name : "Error",
+        });
+      });
+    } else if (smsService?.sendAutomated) {
+      await smsService.sendAutomated({
+        ruleKey: "accountRecovery",
+        templateKey: "account_recovery_credentials",
+        to: phoneNumber,
+        language: effectiveLang,
+        customerId,
+        variables: { username, password: temporaryPassword },
+        logVariables: { username, password: "[hidden]" },
+        idempotencyKey: `rec-${String(customerId)}-${now.getTime()}`,
+        skipNotifyOnFailure: true,
+      }).catch(() => {});
+    }
+
+    // Never expose username or temporary password in API response
+    return neutralResponse;
+  }
+
+  async function adminResendCredentials(customerId, { language } = {}) {
+    const customer = await effectiveStore.findCustomerById(customerId, { includePassword: true });
+    if (!customer) throw new HttpError(404, "Customer account not found.");
+    if (!customer.phoneNumber || !/^\+233\d{9}$/.test(customer.phoneNumber)) {
+      throw new HttpError(400, "This customer does not have a valid Ghanaian mobile number on file.");
+    }
+    if (customer.status === "disabled") {
+      throw new HttpError(409, "Reactivate this customer account before resending login credentials.");
+    }
+
+    const now = nowFn();
+    const username = customer.username || await allocateUniqueUsername(customer.phoneNumber);
+    const temporaryPassword = passwordGenerator();
+    const passwordHash = await bcrypt.hash(temporaryPassword, 12);
+
+    await effectiveStore.updateCustomer(customerId, {
+      username,
+      passwordHash,
+      passwordUpdatedAt: now,
+      mustChangePassword: true,
+      credentialsSmsStatus: "pending",
+    });
+    await effectiveStore.revokeOtherSessions(customerId, null, now);
+
+    const effectiveLang = normalizeLanguage(language ?? customer.preferredLanguage);
+    let delivery = { status: "not_configured", queued: false };
+    if (credentialSmsQueue?.enqueueAndSend) {
+      delivery = await credentialSmsQueue.enqueueAndSend({
+        customerId,
+        recipientPhone: customer.phoneNumber,
+        username,
+        temporaryPassword,
+        purpose: "admin_resend",
+        language: effectiveLang,
+        reference: `admin-resend-${now.getTime()}`,
+        idempotencyKey: `ares-${String(customerId)}-${now.getTime()}`,
+      });
+    } else if (smsService?.sendAutomated) {
+      const outcome = await smsService.sendAutomated({
+        ruleKey: "accountCredentials",
+        templateKey: "account_credentials",
+        to: customer.phoneNumber,
+        language: effectiveLang,
+        customerId,
+        variables: { username, password: temporaryPassword },
+        logVariables: { username, password: "[hidden]" },
+        idempotencyKey: `ares-${String(customerId)}-${now.getTime()}`,
+        skipNotifyOnFailure: true,
+      });
+      const recStatus = outcome?.record?.status || "failed";
+      delivery = { status: recStatus, queued: false };
+      await effectiveStore.updateCustomer(customerId, {
+        credentialsSmsStatus: recStatus,
+        ...(recStatus === "sent" ? { credentialsSmsSentAt: now, credentialsSmsError: "" } : {}),
+      }).catch(() => {});
+    }
+
+    return {
+      ok: true,
+      deliveryStatus: delivery.status,
+      queued: Boolean(delivery.queued),
+    };
+  }
+
+  async function revokeAllSessionsForCustomer(customerId) {
+    return effectiveStore.revokeOtherSessions(customerId, null, nowFn());
   }
 
   async function authenticateRequest(request) {
@@ -698,6 +958,12 @@ export function createCustomerAuthService({
 
     // Require currentPassword if the customer already has a portal password set
     if (customer.passwordHash) {
+      if (customer.mustChangePassword) {
+        const sameAsTemp = await bcrypt.compare(newPassword, customer.passwordHash);
+        if (sameAsTemp) {
+          throw new HttpError(400, "Choose a new password different from your temporary password.");
+        }
+      }
       if (typeof currentPassword !== "string" || !currentPassword) {
         throw new HttpError(400, "Enter your current password.");
       }
@@ -710,6 +976,7 @@ export function createCustomerAuthService({
     const updated = await effectiveStore.updateCustomer(customerId, {
       passwordHash: await bcrypt.hash(newPassword, 12),
       passwordUpdatedAt: nowFn(),
+      mustChangePassword: false,
     });
     await effectiveStore.revokeOtherSessions(customerId, currentSessionId, nowFn());
     return serializeCustomer(updated);
@@ -746,10 +1013,14 @@ export function createCustomerAuthService({
   }
 
   return {
+    ensureCustomerAccount,
     loginWithPassword,
     requestOtp,
     verifyOtpAndLogin,
     confirmPasswordReset,
+    verifyRecoveryAndSendCredentials,
+    adminResendCredentials,
+    revokeAllSessionsForCustomer,
     authenticateRequest,
     updateProfile,
     changePassword,

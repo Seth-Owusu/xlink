@@ -3,7 +3,12 @@ import bcrypt from "bcryptjs";
 import { HttpError } from "./errors.js";
 import { requireAdmin } from "./admin.js";
 
-export function createLocalRouter({ localRepository, userRepository }) {
+export function createLocalRouter({
+  localRepository,
+  userRepository,
+  customerAuthService = null,
+  credentialSmsQueue = null,
+}) {
   const router = express.Router();
   const requireLocalAdmin = requireAdmin(userRepository);
 
@@ -23,7 +28,39 @@ export function createLocalRouter({ localRepository, userRepository }) {
         throw new HttpError(400, "Choose a package and enter a valid Mobile Money number and recipient.");
       }
       const result = await localRepository.createPurchase({ packageId, phone, recipientPhone, promotionCode, language });
-      response.status(201).json({ ...result, mode: "local-simulation" });
+      let accountProvisioned = false;
+      let credentialsSmsStatus = "not_needed";
+      if (customerAuthService?.ensureCustomerAccount) {
+        try {
+          const targetPhone = recipientPhone || phone;
+          const ensured = await customerAuthService.ensureCustomerAccount({
+            phoneNumber: targetPhone,
+            preferredLanguage: language || "en",
+          });
+          accountProvisioned = Boolean(ensured?.issuedCredentials);
+          if (ensured?.issuedCredentials && credentialSmsQueue?.enqueueAndSend) {
+            const delivery = await credentialSmsQueue.enqueueAndSend({
+              customerId: ensured.customer._id ?? ensured.customer.id,
+              recipientPhone: ensured.customer.phoneNumber,
+              username: ensured.issuedCredentials.username,
+              temporaryPassword: ensured.issuedCredentials.temporaryPassword,
+              purpose: "account_setup",
+              language: language || "en",
+              reference: result.reference,
+              idempotencyKey: `setup-${result.reference}`,
+            });
+            credentialsSmsStatus = delivery?.status || "queued";
+          }
+        } catch {
+          // Do not fail a completed purchase if credential SMS cannot be sent
+        }
+      }
+      response.status(201).json({
+        ...result,
+        mode: "local-simulation",
+        accountProvisioned,
+        credentialsSmsStatus,
+      });
     } catch (error) {
       next(asClientError(error));
     }

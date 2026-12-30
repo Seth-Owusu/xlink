@@ -111,6 +111,8 @@ export function createPaymentRouter({
   smsService = null,
   notificationService = null,
   usageAccountingService = null,
+  customerAuthService = null,
+  credentialSmsQueue = null,
   getSettings = null,
   paystackSecretKey = process.env.PAYSTACK_SECRET_KEY,
   credentialEncryptionKey = process.env.ACCESS_CREDENTIAL_ENCRYPTION_KEY,
@@ -642,6 +644,36 @@ export function createPaymentRouter({
           cmdId,
         );
       }
+      let credentialsSmsStatus = "not_needed";
+      if (activationStatus === "active" && customerAuthService?.ensureCustomerAccount) {
+        try {
+          const ensured = await customerAuthService.ensureCustomerAccount({
+            phoneNumber: paidTransaction.recipientPhone || paidTransaction.buyerPhone,
+            preferredLanguage: paidTransaction.preferredLanguage || "en",
+            existingCustomerId: paidTransaction.customerId || null,
+          });
+          if (ensured?.issuedCredentials && credentialSmsQueue?.enqueueAndSend) {
+            const delivery = await credentialSmsQueue.enqueueAndSend({
+              customerId: ensured.customer._id ?? ensured.customer.id,
+              recipientPhone: ensured.customer.phoneNumber || paidTransaction.recipientPhone || paidTransaction.buyerPhone,
+              username: ensured.issuedCredentials.username,
+              temporaryPassword: ensured.issuedCredentials.temporaryPassword,
+              purpose: "account_setup",
+              language: normalizeLanguage(paidTransaction.preferredLanguage),
+              reference: paidTransaction.reference,
+              idempotencyKey: `setup-${paidTransaction.reference}`,
+            });
+            credentialsSmsStatus = delivery?.status || "queued";
+          } else {
+            credentialsSmsStatus = ensured?.issuedCredentials ? "not_configured" : "existing_account";
+          }
+        } catch (accountErr) {
+          console.error("Automatic customer account setup encountered an error.", {
+            transactionId: String(paidTransaction._id ?? paidTransaction.id),
+            error: accountErr instanceof Error ? accountErr.name : "Error",
+          });
+        }
+      }
       const smsStatus = await sendPurchaseSms({
         transaction: { ...paidTransaction, activationStatus },
         smsSender,
@@ -708,6 +740,7 @@ export function createPaymentRouter({
         activated: activationStatus === "active",
         ...(activationUncertain ? { activationUncertain: true } : {}),
         smsStatus,
+        credentialsSmsStatus,
       });
     } catch (error) {
       next(error);

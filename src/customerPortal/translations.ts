@@ -21,8 +21,9 @@ export const customerTranslations = {
     hidePassword: "Hide password",
     signInBtn: "Sign in",
     signingIn: "Signing in...",
-    forgotPassword: "Forgot password?",
-    noEmailNote: "No email address required. Use your portal account, voucher code, or mobile number.",
+    forgotPassword: "Forgot username or password?",
+    rememberMe: "Keep me signed in on this device",
+    noEmailNote: "No email address required. Sign in with the username and password sent to your phone by SMS.",
 
     phoneLabel: "Mobile number (Ghana)",
     phonePlaceholder: "e.g. 024 123 4567",
@@ -36,8 +37,10 @@ export const customerTranslations = {
     resendCode: "Resend code",
     changePhone: "Change number",
 
-    resetHeading: "Reset your password",
-    resetSubheading: "Verify your mobile number via SMS to set a new password and optional username.",
+    resetHeading: "Recover username or password",
+    resetSubheading: "Enter the mobile number used during purchase. After SMS verification, we will text your username and a new temporary password.",
+    verifyRecoveryBtn: "Verify & send new credentials",
+    recoveryDoneTitle: "Check your SMS inbox",
     resetUsernameLabel: "Portal username (optional)",
     resetUsernamePlaceholder: "Letters, numbers, dots, underscores",
     newPasswordLabel: "New password",
@@ -45,6 +48,11 @@ export const customerTranslations = {
     confirmResetBtn: "Update password",
     backToLogin: "Back to sign in",
     resetSuccess: "Password updated. You can now sign in.",
+
+    mustChangeHeading: "Change your temporary password",
+    mustChangeBody: "You signed in using a temporary password sent by SMS. Choose a new personal password to continue to your dashboard.",
+    tempPasswordLabel: "Temporary password (current)",
+    saveNewPasswordBtn: "Save new password & continue",
 
     // Nav
     navOverview: "Overview",
@@ -215,8 +223,9 @@ export const customerTranslations = {
     hidePassword: "Masquer le mot de passe",
     signInBtn: "Se connecter",
     signingIn: "Connexion...",
-    forgotPassword: "Mot de passe oublie ?",
-    noEmailNote: "Aucune adresse e-mail requise. Utilisez votre compte portail, code voucher ou numero mobile.",
+    forgotPassword: "Identifiant ou mot de passe oublie ?",
+    rememberMe: "Rester connecte sur cet appareil",
+    noEmailNote: "Aucune adresse e-mail requise. Connectez-vous avec l'identifiant et le mot de passe recus par SMS.",
 
     phoneLabel: "Numero mobile (Ghana)",
     phonePlaceholder: "ex. 024 123 4567",
@@ -230,8 +239,10 @@ export const customerTranslations = {
     resendCode: "Renvoyer le code",
     changePhone: "Changer de numero",
 
-    resetHeading: "Reinitialiser le mot de passe",
-    resetSubheading: "Verifiez votre numero mobile par SMS pour definir un nouveau mot de passe.",
+    resetHeading: "Recuperer identifiant ou mot de passe",
+    resetSubheading: "Entrez le numero mobile utilise lors de l'achat. Apres verification SMS, nous vous enverrons votre identifiant et un nouveau mot de passe temporaire.",
+    verifyRecoveryBtn: "Verifier et recevoir mes acces",
+    recoveryDoneTitle: "Consultez vos SMS",
     resetUsernameLabel: "Nom d'utilisateur du portail (optionnel)",
     resetUsernamePlaceholder: "Lettres, chiffres, points, tirets",
     newPasswordLabel: "Nouveau mot de passe",
@@ -239,6 +250,11 @@ export const customerTranslations = {
     confirmResetBtn: "Mettre a jour le mot de passe",
     backToLogin: "Retour a la connexion",
     resetSuccess: "Mot de passe mis a jour. Vous pouvez maintenant vous connecter.",
+
+    mustChangeHeading: "Changez votre mot de passe temporaire",
+    mustChangeBody: "Vous etes connecte avec un mot de passe temporaire envoye par SMS. Choisissez un nouveau mot de passe personnel pour acceder a votre tableau de bord.",
+    tempPasswordLabel: "Mot de passe temporaire (actuel)",
+    saveNewPasswordBtn: "Enregistrer et continuer",
 
     // Nav
     navOverview: "Apercu",

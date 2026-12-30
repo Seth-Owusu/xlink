@@ -31,9 +31,11 @@ import { CustomerOtp } from "./models/CustomerOtp.js";
 import { UsageSessionRecord } from "./models/UsageSessionRecord.js";
 import { UsageBucket } from "./models/UsageBucket.js";
 import { CustomerNotification } from "./models/CustomerNotification.js";
+import { CredentialSmsJob } from "./models/CredentialSmsJob.js";
 import { createNotificationService } from "./notificationService.js";
 import { createSmsService } from "./smsService.js";
 import { createCustomerAuthService } from "./customerAuth.js";
+import { createCredentialSmsQueue } from "./credentialSmsQueue.js";
 import { createUsageAccountingService } from "./usageAccounting.js";
 import {
   createMongoConnectorNonceRepository,
@@ -343,9 +345,17 @@ try {
     getSettings: loadSettingsForServices,
   });
 
+  const credentialSmsQueue = createCredentialSmsQueue({
+    devStorage: storage ?? null,
+    smsService,
+    smsSender,
+    getSettings: loadSettingsForServices,
+    encryptionKey: config.accessCredentialEncryptionKey,
+  });
   const customerAuthService = createCustomerAuthService({
     devStorage: storage ?? null,
     smsService,
+    credentialSmsQueue,
     credentialEncryptionKey: config.accessCredentialEncryptionKey,
     getSettings: loadSettingsForServices,
   });
@@ -366,6 +376,7 @@ try {
       UsageSessionRecord.createIndexes(),
       UsageBucket.createIndexes(),
       CustomerNotification.createIndexes(),
+      CredentialSmsJob.createIndexes(),
     ]).catch((indexErr) => {
       console.warn("Could not ensure notification/SMS/customer portal indexes.", {
         message: indexErr instanceof Error ? indexErr.message : String(indexErr),
@@ -399,6 +410,7 @@ try {
     smsService,
     notificationService,
     customerAuthService,
+    credentialSmsQueue,
     usageAccountingService,
     liveMonitorService,
     routerConnectorRouter,
@@ -421,6 +433,7 @@ try {
       usageAccountingService,
     });
     usageAccountingService.startWorker({ intervalMs: 60_000 });
+    credentialSmsQueue.startWorker({ intervalMs: 60_000 });
   }
   if (hasMongoConnection && durableCommandRepository) {
     const leaseSweepTimer = setInterval(() => {

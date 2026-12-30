@@ -48,6 +48,8 @@ export const DEFAULT_SMS_RULES = Object.freeze({
   otpLogin: true,
   otpPasswordReset: true,
   dataAlerts: true,
+  accountCredentials: true,
+  accountRecovery: true,
 });
 
 export const DEFAULT_NOTIFICATION_PREFERENCES = Object.freeze({
@@ -85,6 +87,22 @@ export const DEFAULT_SMS_TEMPLATES = [
     variables: ["brand", "code", "expiresMinutes"],
     en: "{{brand}}: Your password reset code is {{code}}. It expires in {{expiresMinutes}} minutes. If you did not request this, ignore this message.",
     fr: "{{brand}} : Votre code de reinitialisation du mot de passe est {{code}}. Il expire dans {{expiresMinutes}} minutes. Ignorez ce message si vous n'en etes pas l'auteur.",
+  },
+  {
+    key: "account_credentials",
+    category: "automated",
+    label: "Customer portal account setup credentials",
+    variables: ["brand", "username", "password"],
+    en: "{{brand}}\nYour package is activated successfully.\n\nUsername: {{username}}\nPassword: {{password}}\n\nLogin to your XLINK Customer Dashboard to monitor your data usage and subscription.",
+    fr: "{{brand}}\nVotre forfait est active avec succes.\n\nIdentifiant : {{username}}\nMot de passe : {{password}}\n\nConnectez-vous a votre espace client XLINK pour suivre votre consommation et votre abonnement.",
+  },
+  {
+    key: "account_recovery_credentials",
+    category: "automated",
+    label: "Customer account recovery credentials",
+    variables: ["brand", "username", "password"],
+    en: "{{brand}}\nYour account recovery is complete.\n\nUsername: {{username}}\nTemporary Password: {{password}}\n\nSign in and change your password immediately.",
+    fr: "{{brand}}\nLa recuperation de votre compte est terminee.\n\nIdentifiant : {{username}}\nMot de passe temporaire : {{password}}\n\nConnectez-vous et changez votre mot de passe immediatement.",
   },
   {
     key: "data_low",

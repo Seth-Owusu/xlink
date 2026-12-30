@@ -19,3 +19,4 @@ export { CustomerOtp } from "./CustomerOtp.js";
 export { UsageSessionRecord } from "./UsageSessionRecord.js";
 export { UsageBucket } from "./UsageBucket.js";
 export { CustomerNotification } from "./CustomerNotification.js";
+export { CredentialSmsJob } from "./CredentialSmsJob.js";

@@ -499,6 +499,8 @@ export function createAdminDataRouter({
   smsService = null,
   notificationService = null,
   usageAccountingService = null,
+  customerAuthService = null,
+  credentialSmsQueue = null,
   devStorage = null,
 } = {}) {
   const router = express.Router();
@@ -756,7 +758,7 @@ export function createAdminDataRouter({
         return;
       }
       const now = new Date();
-      const customers = await Customer.find().sort({ createdAt: -1 }).lean();
+      const customers = await Customer.find().select("+passwordHash").sort({ createdAt: -1 }).lean();
       const customerIds = customers.map((customer) => customer._id);
       const [purchases, accounts, usageTotals] = await Promise.all([
         Transaction.aggregate([
@@ -782,6 +784,13 @@ export function createAdminDataRouter({
         name: customer.name || "",
         preferredLanguage: normalizeLanguage(customer.preferredLanguage),
         status: customer.status,
+        hasPassword: Boolean(customer.passwordHash),
+        mustChangePassword: Boolean(customer.mustChangePassword),
+        credentialsSmsStatus: customer.credentialsSmsStatus || "not_sent",
+        credentialsSmsSentAt: customer.credentialsSmsSentAt || null,
+        credentialsSmsError: customer.credentialsSmsError || "",
+        credentialsSmsAttempts: customer.credentialsSmsAttempts || 0,
+        lastLoginAt: customer.lastLoginAt || null,
         createdAt: customer.createdAt,
         purchaseCount: purchaseMap.get(String(customer._id))?.purchaseCount ?? 0,
         totalPesewas: purchaseMap.get(String(customer._id))?.totalPesewas ?? 0,
@@ -834,14 +843,17 @@ export function createAdminDataRouter({
 
   router.get("/customers/:id", async (request, response, next) => {
     try {
+      const smsDeliveryHistory = credentialSmsQueue?.listDeliveryHistory
+        ? await credentialSmsQueue.listDeliveryHistory(request.params.id, 15).catch(() => [])
+        : [];
       if (!isDbReady() && devStorage?.devData) {
         const detail = devStorage.devData.getCustomerDetail(request.params.id);
         if (!detail) throw new HttpError(404, "Customer not found.");
-        response.json(detail);
+        response.json({ ...detail, smsDeliveryHistory });
         return;
       }
       if (!mongoose.isValidObjectId(request.params.id)) throw new HttpError(400, "Invalid customer identifier.");
-      const customer = await Customer.findById(request.params.id).lean();
+      const customer = await Customer.findById(request.params.id).select("+passwordHash").lean();
       if (!customer) throw new HttpError(404, "Customer not found.");
       const [transactions, accounts] = await Promise.all([
         Transaction.find({ customerId: customer._id }).sort({ createdAt: -1 }).lean(),
@@ -855,11 +867,45 @@ export function createAdminDataRouter({
           name: customer.name || "",
           preferredLanguage: normalizeLanguage(customer.preferredLanguage),
           status: customer.status,
+          hasPassword: Boolean(customer.passwordHash),
+          mustChangePassword: Boolean(customer.mustChangePassword),
+          credentialsSmsStatus: customer.credentialsSmsStatus || "not_sent",
+          credentialsSmsSentAt: customer.credentialsSmsSentAt || null,
+          credentialsSmsError: customer.credentialsSmsError || "",
+          credentialsSmsAttempts: customer.credentialsSmsAttempts || 0,
+          lastLoginAt: customer.lastLoginAt || null,
           createdAt: customer.createdAt,
         },
         transactions,
         accounts,
+        smsDeliveryHistory,
       });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.post("/customers/:id/resend-credentials-sms", async (request, response, next) => {
+    try {
+      requireManagement(request);
+      if (!customerAuthService?.adminResendCredentials) {
+        throw new HttpError(503, "Customer credential SMS service is unavailable.");
+      }
+      if (isDbReady() && !mongoose.isValidObjectId(request.params.id)) {
+        throw new HttpError(400, "Invalid customer identifier.");
+      }
+      const result = await customerAuthService.adminResendCredentials(request.params.id);
+      if (auditRepository?.create && mongoose.isValidObjectId(request.admin.id)) {
+        await auditRepository.create({
+          actorId: request.admin.id,
+          action: "customer.credentials_sms.resend",
+          resourceType: "customer",
+          resourceId: String(request.params.id),
+          metadata: { deliveryStatus: result.deliveryStatus, queued: result.queued },
+          ipAddress: request.ip,
+        }).catch(() => {});
+      }
+      response.json(result);
     } catch (error) {
       next(error);
     }
@@ -871,7 +917,11 @@ export function createAdminDataRouter({
       if (!isDbReady() && devStorage?.devData) {
         const customer = devStorage.devData.updateCustomer(request.params.id, request.body);
         if (!customer) throw new HttpError(404, "Customer not found.");
-        response.json({ customer });
+        if (request.body?.status === "disabled" && customerAuthService?.revokeAllSessionsForCustomer) {
+          await customerAuthService.revokeAllSessionsForCustomer(request.params.id).catch(() => {});
+        }
+        const { passwordHash: _pwHash, ...safeCustomer } = customer;
+        response.json({ customer: { ...safeCustomer, id: String(customer._id ?? customer.id) } });
         return;
       }
       if (!mongoose.isValidObjectId(request.params.id)) throw new HttpError(400, "Invalid customer identifier.");
@@ -907,9 +957,12 @@ export function createAdminDataRouter({
         { returnDocument: "after", runValidators: true },
       );
       if (!customer) throw new HttpError(404, "Customer not found.");
+      if (update.status === "disabled" && customerAuthService?.revokeAllSessionsForCustomer) {
+        await customerAuthService.revokeAllSessionsForCustomer(String(customer._id)).catch(() => {});
+      }
       await AuditLog.create({
         actorId: request.admin.id,
-        action: "customer.update",
+        action: update.status === "disabled" ? "customer.suspend" : update.status === "active" ? "customer.reactivate" : "customer.update",
         resourceType: "customer",
         resourceId: String(customer._id),
         ipAddress: request.ip,

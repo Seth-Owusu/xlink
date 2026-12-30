@@ -944,6 +944,40 @@ export async function updateAdminCustomer(
   });
 }
 
+export interface AdminCustomerSmsDeliveryItem {
+  id: string;
+  purpose: string;
+  recipientPhone: string;
+  language: string;
+  status: string;
+  attempts: number;
+  maxAttempts: number;
+  lastError: string;
+  reference: string | null;
+  nextAttemptAt: string | null;
+  sentAt: string | null;
+  createdAt: string | null;
+}
+
+export async function getAdminCustomerDetail(id: string): Promise<{
+  customer: Record<string, unknown>;
+  transactions: Array<Record<string, unknown>>;
+  accounts: Array<Record<string, unknown>>;
+  smsDeliveryHistory: AdminCustomerSmsDeliveryItem[];
+}> {
+  return adminDataRequest(`/customers/${encodeURIComponent(id)}`);
+}
+
+export async function resendAdminCustomerCredentialsSms(id: string): Promise<{
+  ok: boolean;
+  deliveryStatus: string;
+  queued: boolean;
+}> {
+  return adminDataRequest(`/customers/${encodeURIComponent(id)}/resend-credentials-sms`, {
+    method: "POST",
+  });
+}
+
 export interface AdminSmsStatus {
   provider: string;
   configured: boolean;
