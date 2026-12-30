@@ -21,12 +21,14 @@ import {
   extendAdminConnection,
   generateAdminVouchers,
   getAdminConnections,
+  getAdminCustomerUsage,
   getAdminCustomers,
   getAdminPackages,
   getAdminTransactions,
   getAdminVouchers,
   updateAdminCustomer,
   updateAdminPackage,
+  type AdminCustomerUsageResponse,
   type AdminIdentity,
   type AdminPackage,
 } from "../adminApi";
@@ -52,7 +54,39 @@ export function CustomersPage() {
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState<"all" | "active" | "disabled">("all");
   const [selected, setSelected] = useState<Record<string, unknown> | null>(null);
+  const [selectedUsage, setSelectedUsage] = useState<AdminCustomerUsageResponse | null>(null);
+  const [usageLoading, setUsageLoading] = useState(false);
   const [busy, setBusy] = useState(false);
+
+  function formatUsageBytes(bytes: number | null | undefined) {
+    const n = Number(bytes ?? 0);
+    if (!Number.isFinite(n) || n <= 0) return "0 MB";
+    if (n >= 1024 ** 3) return `${(n / 1024 ** 3).toFixed(2)} GB`;
+    if (n >= 1024 ** 2) return `${(n / 1024 ** 2).toFixed(1)} MB`;
+    return `${Math.max(1, Math.round(n / 1024))} KB`;
+  }
+
+  useEffect(() => {
+    if (!selected?.id) {
+      setSelectedUsage(null);
+      return;
+    }
+    let cancelled = false;
+    setUsageLoading(true);
+    getAdminCustomerUsage(String(selected.id))
+      .then((res) => {
+        if (!cancelled) setSelectedUsage(res);
+      })
+      .catch(() => {
+        if (!cancelled) setSelectedUsage(null);
+      })
+      .finally(() => {
+        if (!cancelled) setUsageLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selected?.id]);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
@@ -82,8 +116,9 @@ export function CustomersPage() {
     const q = search.trim().toLowerCase();
     return customers.filter((row) => {
       const phone = String(row.phoneNumber ?? "").toLowerCase();
+      const username = String(row.username ?? "").toLowerCase();
       const name = String(row.name ?? "").toLowerCase();
-      const matchQuery = !q || phone.includes(q) || name.includes(q);
+      const matchQuery = !q || phone.includes(q) || username.includes(q) || name.includes(q);
       const matchFilter = filter === "all" || String(row.status) === filter;
       return matchQuery && matchFilter;
     });
@@ -167,7 +202,7 @@ export function CustomersPage() {
             className="xl-input xl-input--search"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search by phone number or name"
+            placeholder="Search by username, phone number, or name"
             aria-label="Search customers"
           />
         </div>
@@ -209,6 +244,7 @@ export function CustomersPage() {
                   <th>Language</th>
                   <th>Status</th>
                   <th className="xl-num">Orders</th>
+                  <th className="xl-num">Data used</th>
                   <th className="xl-num">Total spent</th>
                   <th>Active sessions</th>
                   <th>Joined</th>
@@ -219,11 +255,16 @@ export function CustomersPage() {
                 {filtered.map((row) => {
                   const lang = String(row.preferredLanguage ?? "en").toLowerCase() === "fr" ? "fr" : "en";
                   const name = String(row.name ?? "").trim();
+                  const uname = String(row.username ?? "").trim();
                   return (
                     <tr key={String(row.id)}>
                       <td>
-                        <strong>{name || String(row.phoneNumber ?? "—")}</strong>
-                        {name && <span className="xl-cell-sub xl-mono">{String(row.phoneNumber ?? "")}</span>}
+                        <strong>{name || uname || String(row.phoneNumber ?? "—")}</strong>
+                        {(name || uname) && (
+                          <span className="xl-cell-sub xl-mono">
+                            {uname ? `@${uname} · ` : ""}{String(row.phoneNumber ?? "")}
+                          </span>
+                        )}
                       </td>
                       <td>{lang.toUpperCase()}</td>
                       <td>
@@ -232,6 +273,7 @@ export function CustomersPage() {
                         </span>
                       </td>
                       <td className="xl-num">{String(row.purchaseCount ?? 0)}</td>
+                      <td className="xl-num xl-tabular">{formatUsageBytes(Number(row.totalBytesUsed ?? 0))}</td>
                       <td className="xl-num"><strong>{formatGhs(Number(row.totalPesewas ?? 0))}</strong></td>
                       <td>
                         <span className={`xl-status xl-status--${Number(row.activeSessions ?? 0) > 0 ? "ok" : "neutral"}`}>
@@ -316,6 +358,45 @@ export function CustomersPage() {
             </dl>
 
             <div className="xl-panel xl-panel--flush">
+              <div className="xl-panel-head">
+                <h3>Data usage & accounting</h3>
+                {selectedUsage && (
+                  <span className={`xl-status xl-status--${selectedUsage.overview.accounting.status === "live" ? "ok" : selectedUsage.overview.accounting.status === "unavailable" ? "warn" : "neutral"}`}>
+                    {selectedUsage.overview.accounting.status === "live"
+                      ? "Live router data"
+                      : selectedUsage.overview.accounting.status === "unavailable"
+                        ? "Router unavailable"
+                        : "Last recorded"}
+                  </span>
+                )}
+              </div>
+              {usageLoading ? (
+                <div style={{ padding: 16 }}><div className="xl-skeleton" style={{ height: 32 }} /></div>
+              ) : !selectedUsage ? (
+                <div className="xl-empty"><p>Usage accounting is unavailable right now.</p></div>
+              ) : (
+                <div style={{ padding: 16 }}>
+                  <dl className="xl-kv-grid" style={{ marginBottom: selectedUsage.discrepancies.length > 0 ? 12 : 0 }}>
+                    <div><dt>Download</dt><dd className="xl-tabular">{formatUsageBytes(selectedUsage.overview.totals.downloadBytes)}</dd></div>
+                    <div><dt>Upload</dt><dd className="xl-tabular">{formatUsageBytes(selectedUsage.overview.totals.uploadBytes)}</dd></div>
+                    <div><dt>Total used</dt><dd className="xl-tabular"><strong>{formatUsageBytes(selectedUsage.overview.totals.totalBytes)}</strong></dd></div>
+                    <div><dt>Allowance</dt><dd className="xl-tabular">{selectedUsage.overview.totals.dataLimitBytes ? formatUsageBytes(selectedUsage.overview.totals.dataLimitBytes) : "Unlimited"}</dd></div>
+                    <div><dt>Remaining</dt><dd className="xl-tabular">{selectedUsage.overview.totals.remainingBytes !== null ? formatUsageBytes(selectedUsage.overview.totals.remainingBytes) : "—"}</dd></div>
+                    <div><dt>Last sync</dt><dd>{selectedUsage.overview.accounting.lastSyncAt ? formatDateTime(selectedUsage.overview.accounting.lastSyncAt) : "Not yet synced"}</dd></div>
+                  </dl>
+                  {selectedUsage.discrepancies.length > 0 && (
+                    <div className="xl-notice xl-notice--warn" style={{ marginTop: 8 }}>
+                      <div className="xl-notice-body">
+                        <AlertTriangle size={15} />
+                        <span>{selectedUsage.discrepancies.length} session counter reset(s) flagged for review.</span>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <div className="xl-panel xl-panel--flush">
               <div className="xl-panel-head"><h3>Access & sessions</h3></div>
               {selectedConnections.length === 0 ? (
                 <div className="xl-empty"><p>No hotspot sessions recorded for this customer.</p></div>
@@ -392,6 +473,7 @@ export function PackagesPage({ admin }: { admin: AdminIdentity }) {
   const [downloadKbps, setDownloadKbps] = useState("");
   const [uploadKbps, setUploadKbps] = useState("");
   const [deviceLimit, setDeviceLimit] = useState("");
+  const [dataLimitGb, setDataLimitGb] = useState("");
   const [sessionPolicy, setSessionPolicy] = useState<"single" | "multiple">("single");
 
   const load = useCallback(async () => {
@@ -422,6 +504,7 @@ export function PackagesPage({ admin }: { admin: AdminIdentity }) {
     setDownloadKbps("");
     setUploadKbps("");
     setDeviceLimit("1");
+    setDataLimitGb("");
     setSessionPolicy("single");
     setError(null);
     setFormOpen(true);
@@ -447,6 +530,7 @@ export function PackagesPage({ admin }: { admin: AdminIdentity }) {
     setDownloadKbps(pkg.speedLimits?.downloadKbps ? String(pkg.speedLimits.downloadKbps) : "");
     setUploadKbps(pkg.speedLimits?.uploadKbps ? String(pkg.speedLimits.uploadKbps) : "");
     setDeviceLimit(pkg.deviceLimit ? String(pkg.deviceLimit) : "");
+    setDataLimitGb(pkg.dataLimitBytes ? String(Number((pkg.dataLimitBytes / (1024 ** 3)).toFixed(2))) : "");
     setSessionPolicy(pkg.sessionPolicy === "multiple" ? "multiple" : "single");
     setError(null);
     setFormOpen(true);
@@ -476,6 +560,9 @@ export function PackagesPage({ admin }: { admin: AdminIdentity }) {
         downloadKbps: downloadKbps.trim() ? Math.round(Number(downloadKbps)) : null,
       },
       deviceLimit: deviceLimit.trim() ? Math.round(Number(deviceLimit)) : null,
+      dataLimitBytes: dataLimitGb.trim() && Number(dataLimitGb) > 0
+        ? Math.round(Number(dataLimitGb) * (1024 ** 3))
+        : null,
       sessionPolicy,
     };
     setSaving(true);
@@ -607,6 +694,10 @@ export function PackagesPage({ admin }: { admin: AdminIdentity }) {
                     <input id="xl-pkg-dev" className="xl-input xl-tabular" type="number" min="1" value={deviceLimit} onChange={(e) => setDeviceLimit(e.target.value)} placeholder="1" />
                   </div>
                   <div className="xl-field">
+                    <label htmlFor="xl-pkg-data">Data allowance (GB)</label>
+                    <input id="xl-pkg-data" className="xl-input xl-tabular" type="number" min="0.1" step="0.1" value={dataLimitGb} onChange={(e) => setDataLimitGb(e.target.value)} placeholder="Leave blank for unlimited" />
+                  </div>
+                  <div className="xl-field">
                     <label htmlFor="xl-pkg-sess">Session policy</label>
                     <select id="xl-pkg-sess" className="xl-select" value={sessionPolicy} onChange={(e) => setSessionPolicy(e.target.value === "multiple" ? "multiple" : "single")}>
                       <option value="single">Single device at a time</option>
@@ -614,7 +705,7 @@ export function PackagesPage({ admin }: { admin: AdminIdentity }) {
                     </select>
                   </div>
                 </div>
-                <p className="xl-help">Note: data-cap allowances and featured package pinning are not yet supported by the backend database schema.</p>
+                <p className="xl-help">Optional data allowance is enforced in customer usage dashboards and MikroTik accounting reconciliation.</p>
               </div>
             </details>
 

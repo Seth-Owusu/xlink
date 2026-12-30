@@ -251,6 +251,11 @@ export function createMikroTikService({
     },
     getActiveHotspotUsers: () => request("/rest/ip/hotspot/active"),
     getHotspotUsers: () => request("/rest/ip/hotspot/user"),
+    getActivePppoeSessions: () =>
+      request("/rest/ppp/active").catch((error) => {
+        if (error?.diagnosticCode === "REST_NOT_FOUND") return [];
+        throw error;
+      }),
     async createHotspotUser({ username, password: accountPassword, profile, limitUptime }) {
       const body = {
         name: username,

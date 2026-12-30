@@ -54,6 +54,7 @@ export function extractHotspotAccountIdentity(transaction, credentials = null) {
         ? transaction.accessUsername.trim()
         : null;
   const durationSeconds = transaction?.packageSnapshot?.durationSeconds;
+  const dataLimitBytes = transaction?.packageSnapshot?.dataLimitBytes ?? null;
 
   return {
     transactionId,
@@ -62,6 +63,7 @@ export function extractHotspotAccountIdentity(transaction, credentials = null) {
     customerId,
     usernameReference,
     durationSeconds,
+    dataLimitBytes,
   };
 }
 
@@ -162,6 +164,9 @@ async function reconcileExistingAccount({
         usernameReference: identity.usernameReference,
         activatedAt: effectiveActivatedAt,
         expiresAt: effectiveExpiresAt,
+        ...(identity.dataLimitBytes !== undefined && identity.dataLimitBytes !== null
+          ? { dataLimitBytes: identity.dataLimitBytes }
+          : {}),
         accessStatus: "active",
       },
     );
@@ -233,6 +238,7 @@ export async function syncPaidHotspotAccount({
     routerId: identity.routerId,
     packageId: identity.packageId,
     usernameReference: identity.usernameReference,
+    dataLimitBytes: identity.dataLimitBytes ?? null,
     activatedAt: status === "active" ? activatedAt : null,
     expiresAt:
       status === "active"

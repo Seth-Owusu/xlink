@@ -45,6 +45,9 @@ export const DEFAULT_SMS_RULES = Object.freeze({
   paymentFailure: false,
   accountSuspension: true,
   accountReactivation: true,
+  otpLogin: true,
+  otpPasswordReset: true,
+  dataAlerts: true,
 });
 
 export const DEFAULT_NOTIFICATION_PREFERENCES = Object.freeze({
@@ -66,7 +69,55 @@ export const DEFAULT_NOTIFICATION_PREFERENCES = Object.freeze({
 });
 
 export const DEFAULT_SMS_TEMPLATES = [
-  // Automated customer event templates (9)
+  // Automated customer event templates
+  {
+    key: "otp_login",
+    category: "automated",
+    label: "Customer login verification code",
+    variables: ["brand", "code", "expiresMinutes"],
+    en: "{{brand}}: Your login verification code is {{code}}. It expires in {{expiresMinutes}} minutes. Do not share this code.",
+    fr: "{{brand}} : Votre code de verification de connexion est {{code}}. Il expire dans {{expiresMinutes}} minutes. Ne le partagez pas.",
+  },
+  {
+    key: "otp_password_reset",
+    category: "automated",
+    label: "Customer password reset code",
+    variables: ["brand", "code", "expiresMinutes"],
+    en: "{{brand}}: Your password reset code is {{code}}. It expires in {{expiresMinutes}} minutes. If you did not request this, ignore this message.",
+    fr: "{{brand}} : Votre code de reinitialisation du mot de passe est {{code}}. Il expire dans {{expiresMinutes}} minutes. Ignorez ce message si vous n'en etes pas l'auteur.",
+  },
+  {
+    key: "data_low",
+    category: "automated",
+    label: "Low data allowance warning",
+    variables: ["brand", "packageName", "remaining"],
+    en: "{{brand}}: Your {{packageName}} data allowance is running low ({{remaining}} left). Visit the portal to buy more data.",
+    fr: "{{brand}} : Votre volume de donnees {{packageName}} est presque epuise ({{remaining}} restant). Visitez le portail pour recharger.",
+  },
+  {
+    key: "data_warning_80",
+    category: "automated",
+    label: "80% data consumed warning",
+    variables: ["brand", "packageName", "remaining"],
+    en: "{{brand}}: You have used 80% of your {{packageName}} data ({{remaining}} remaining). Renew anytime on the portal.",
+    fr: "{{brand}} : Vous avez consomme 80% de votre forfait {{packageName}} ({{remaining}} restant). Rechargez sur le portail.",
+  },
+  {
+    key: "data_warning_90",
+    category: "automated",
+    label: "90% data consumed warning",
+    variables: ["brand", "packageName", "remaining"],
+    en: "{{brand}}: You have used 90% of your {{packageName}} data ({{remaining}} remaining). Buy more data to stay connected.",
+    fr: "{{brand}} : Vous avez consomme 90% de votre forfait {{packageName}} ({{remaining}} restant). Achetez un forfait pour rester connecte.",
+  },
+  {
+    key: "data_exhausted",
+    category: "automated",
+    label: "Data allowance exhausted",
+    variables: ["brand", "packageName"],
+    en: "{{brand}}: Your {{packageName}} data allowance has been exhausted. Visit the portal to purchase a new package.",
+    fr: "{{brand}} : Votre volume de donnees {{packageName}} est epuise. Visitez le portail pour acheter un nouveau forfait.",
+  },
   {
     key: "payment_success",
     category: "automated",

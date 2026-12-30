@@ -56,7 +56,7 @@ test("all 9 automated and 6 admin EN/FR SMS templates render without translating
     "admin_promotion",
   ];
 
-  assert.equal(DEFAULT_SMS_TEMPLATES.length, 15);
+  assert.equal(DEFAULT_SMS_TEMPLATES.length, 21);
   for (const key of [...automatedKeys, ...adminKeys]) {
     const tpl = DEFAULT_SMS_TEMPLATES.find((t) => t.key === key);
     assert.ok(tpl, `Missing template ${key}`);

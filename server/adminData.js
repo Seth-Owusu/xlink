@@ -498,6 +498,7 @@ export function createAdminDataRouter({
   liveMonitorService = createLiveNetworkMonitorService({ accessProvisioning }),
   smsService = null,
   notificationService = null,
+  usageAccountingService = null,
   devStorage = null,
 } = {}) {
   const router = express.Router();
@@ -739,16 +740,25 @@ export function createAdminDataRouter({
     }
   });
 
-  router.get("/customers", async (_request, response, next) => {
+  router.get("/customers", async (request, response, next) => {
     try {
+      const search = String(request.query.search ?? "").trim().toLowerCase();
       if (!isDbReady() && devStorage?.devData) {
-        response.json(devStorage.devData.getCustomers());
+        const result = devStorage.devData.getCustomers();
+        const filtered = search
+          ? result.customers.filter((c) =>
+              String(c.phoneNumber ?? "").toLowerCase().includes(search) ||
+              String(c.username ?? "").toLowerCase().includes(search) ||
+              String(c.name ?? "").toLowerCase().includes(search),
+            )
+          : result.customers;
+        response.json({ customers: filtered });
         return;
       }
       const now = new Date();
       const customers = await Customer.find().sort({ createdAt: -1 }).lean();
       const customerIds = customers.map((customer) => customer._id);
-      const [purchases, accounts] = await Promise.all([
+      const [purchases, accounts, usageTotals] = await Promise.all([
         Transaction.aggregate([
           { $match: { customerId: { $in: customerIds } } },
           { $group: { _id: "$customerId", purchaseCount: { $sum: 1 }, totalPesewas: { $sum: "$amountPesewas" } } },
@@ -757,22 +767,66 @@ export function createAdminDataRouter({
           { $match: { customerId: { $in: customerIds }, accessStatus: "active", expiresAt: { $gt: now } } },
           { $group: { _id: "$customerId", activeSessions: { $sum: 1 } } },
         ]),
+        HotspotAccount.aggregate([
+          { $match: { customerId: { $in: customerIds } } },
+          { $group: { _id: "$customerId", totalBytesUsed: { $sum: { $ifNull: ["$totalBytes", 0] } } } },
+        ]),
       ]);
       const purchaseMap = new Map(purchases.map((row) => [String(row._id), row]));
       const accountMap = new Map(accounts.map((row) => [String(row._id), row]));
-      response.json({
-        customers: customers.map((customer) => ({
-          id: String(customer._id),
-          phoneNumber: customer.phoneNumber,
-          name: customer.name || "",
-          preferredLanguage: normalizeLanguage(customer.preferredLanguage),
-          status: customer.status,
-          createdAt: customer.createdAt,
-          purchaseCount: purchaseMap.get(String(customer._id))?.purchaseCount ?? 0,
-          totalPesewas: purchaseMap.get(String(customer._id))?.totalPesewas ?? 0,
-          activeSessions: accountMap.get(String(customer._id))?.activeSessions ?? 0,
-        })),
-      });
+      const usageMap = new Map(usageTotals.map((row) => [String(row._id), row]));
+      const rows = customers.map((customer) => ({
+        id: String(customer._id),
+        phoneNumber: customer.phoneNumber,
+        username: customer.username || null,
+        name: customer.name || "",
+        preferredLanguage: normalizeLanguage(customer.preferredLanguage),
+        status: customer.status,
+        createdAt: customer.createdAt,
+        purchaseCount: purchaseMap.get(String(customer._id))?.purchaseCount ?? 0,
+        totalPesewas: purchaseMap.get(String(customer._id))?.totalPesewas ?? 0,
+        activeSessions: accountMap.get(String(customer._id))?.activeSessions ?? 0,
+        totalBytesUsed: usageMap.get(String(customer._id))?.totalBytesUsed ?? 0,
+      }));
+      const filtered = search
+        ? rows.filter((c) =>
+            String(c.phoneNumber ?? "").toLowerCase().includes(search) ||
+            String(c.username ?? "").toLowerCase().includes(search) ||
+            String(c.name ?? "").toLowerCase().includes(search),
+          )
+        : rows;
+      response.json({ customers: filtered });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.get("/accounting/status", async (_request, response, next) => {
+    try {
+      if (!usageAccountingService) {
+        response.json({
+          sync: { lastRunAt: null, lastSuccessAt: null, lastError: "Accounting service unavailable.", available: false },
+          health: { totalActive: 0, liveCount: 0, unavailableCount: 0, discrepantCount: 0 },
+          discrepancies: [],
+        });
+        return;
+      }
+      response.json(await usageAccountingService.getAdminAccountingStatus());
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.get("/customers/:id/usage", async (request, response, next) => {
+    try {
+      if (!usageAccountingService) {
+        throw new HttpError(503, "Usage accounting service is unavailable.");
+      }
+      if (isDbReady() && !mongoose.isValidObjectId(request.params.id)) {
+        throw new HttpError(400, "Invalid customer identifier.");
+      }
+      const usage = await usageAccountingService.getAdminCustomerUsage(request.params.id);
+      response.json(usage);
     } catch (error) {
       next(error);
     }
@@ -797,6 +851,7 @@ export function createAdminDataRouter({
         customer: {
           id: String(customer._id),
           phoneNumber: customer.phoneNumber,
+          username: customer.username || null,
           name: customer.name || "",
           preferredLanguage: normalizeLanguage(customer.preferredLanguage),
           status: customer.status,

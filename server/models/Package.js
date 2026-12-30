@@ -38,6 +38,12 @@ const packageSchema = new mongoose.Schema(
       min: 1,
       validate: integerValidator,
     },
+    dataLimitBytes: {
+      type: Number,
+      min: 1,
+      validate: integerValidator,
+      default: null,
+    },
     speedLimits: {
       uploadKbps: {
         type: Number,

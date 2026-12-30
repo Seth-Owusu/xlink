@@ -14,3 +14,8 @@ export { RouterGatewayAgentStatus } from "./RouterGatewayAgentStatus.js";
 export { RouterGatewayJob } from "./RouterGatewayJob.js";
 export { SmsMessage } from "./SmsMessage.js";
 export { SmsBatch } from "./SmsBatch.js";
+export { CustomerSession } from "./CustomerSession.js";
+export { CustomerOtp } from "./CustomerOtp.js";
+export { UsageSessionRecord } from "./UsageSessionRecord.js";
+export { UsageBucket } from "./UsageBucket.js";
+export { CustomerNotification } from "./CustomerNotification.js";

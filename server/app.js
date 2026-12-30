@@ -11,6 +11,9 @@ import { createAdminRouter } from "./admin.js";
 import { createLocalRouter } from "./local.js";
 import { createPaymentRouter } from "./payments.js";
 import { createAdminDataRouter } from "./adminData.js";
+import { createCustomerPortalRouter } from "./customerPortalRoutes.js";
+import { createCustomerAuthService } from "./customerAuth.js";
+import { createUsageAccountingService } from "./usageAccounting.js";
 import {
   createMongoRouterEnrollmentRepository,
   createRouterEnrollmentRouter,
@@ -82,6 +85,8 @@ export function createApp({
   smsSender,
   smsService = null,
   notificationService = null,
+  customerAuthService = null,
+  usageAccountingService = null,
   paystackSecretKey = process.env.PAYSTACK_SECRET_KEY,
   credentialEncryptionKey = process.env.ACCESS_CREDENTIAL_ENCRYPTION_KEY,
   paystackCallbackUrl = process.env.PAYSTACK_CALLBACK_URL,
@@ -127,6 +132,18 @@ export function createApp({
     throw new Error("A persistent MongoDB session store is required in production.");
   }
   const developmentData = devStorage?.devData ?? devData ?? localRepository?.devData;
+  const effectiveCustomerAuthService = customerAuthService ?? createCustomerAuthService({
+    devStorage: devStorage ?? null,
+    smsService,
+    credentialEncryptionKey,
+    getSettings: publicSettingsRepository,
+  });
+  const effectiveUsageAccountingService = usageAccountingService ?? createUsageAccountingService({
+    devStorage: devStorage ?? null,
+    accessProvisioning,
+    smsService,
+    getSettings: publicSettingsRepository,
+  });
 
   const app = express();
   const enrollmentService = routerEnrollmentService ?? createRouterEnrollmentService({
@@ -183,6 +200,7 @@ export function createApp({
       smsSender,
       smsService,
       notificationService,
+      usageAccountingService: effectiveUsageAccountingService,
       getSettings: publicSettingsRepository,
       paystackSecretKey,
       credentialEncryptionKey,
@@ -251,6 +269,7 @@ export function createApp({
           pricePesewas: plan.pricePesewas,
           currency: plan.currency,
           validityHours: plan.durationSeconds / 3600,
+          ...(plan.dataLimitBytes != null ? { dataLimitBytes: plan.dataLimitBytes } : {}),
           benefits: plan.benefits ?? [],
         })),
       );
@@ -404,7 +423,19 @@ export function createApp({
       routerGatewayService,
       smsService,
       notificationService,
+      usageAccountingService: effectiveUsageAccountingService,
       devStorage: devStorage ?? (developmentData ? { devData: developmentData } : null),
+    }),
+  );
+  app.use(
+    "/api/customer",
+    requireAllowedMutationOrigin(allowedOrigins),
+    createCustomerPortalRouter({
+      customerAuthService: effectiveCustomerAuthService,
+      usageAccountingService: effectiveUsageAccountingService,
+      packageRepository,
+      localRepository,
+      secureCookies,
     }),
   );
 

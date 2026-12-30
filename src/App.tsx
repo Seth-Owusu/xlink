@@ -49,6 +49,8 @@ import {
   SettingsPage,
 } from "./admin/OperationsPages";
 import { SmsPage } from "./admin/SmsPage";
+import { CustomerLoginPage } from "./customerPortal/CustomerLoginPage";
+import { CustomerPortalPage } from "./customerPortal/CustomerPortalPage";
 import {
   exchangeAutoConnectToken,
   fetchPackages,
@@ -2567,7 +2569,9 @@ export default function App() {
           <Route path="/how-it-works" element={<InfoPage page="how-it-works" />} />
           <Route path="/support" element={<InfoPage page="support" />} />
           <Route path="/payment/return" element={<PaymentReturnPage />} />
-          <Route path="/login" element={<LoginPage />} />
+          <Route path="/login" element={<CustomerLoginPage />} />
+          <Route path="/hotspot-login" element={<LoginPage />} />
+          <Route path="/portal/*" element={<CustomerPortalPage />} />
           <Route path="/admin/login" element={<AdminLoginPage />} />
           <Route path="/admin/*" element={<AdminRoot />} />
           <Route path="*" element={<Navigate to="/" replace />} />

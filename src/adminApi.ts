@@ -9,6 +9,7 @@ export interface AdminIdentity {
 
 export interface AdminPackage extends HotspotPackage {
   durationSeconds: number;
+  dataLimitBytes?: number | null;
   enabled: boolean;
   deviceLimit?: number | null;
   speedLimits?: {
@@ -1389,3 +1390,101 @@ export function subscribeLiveNetworkStream(
     eventSource.close();
   };
 }
+
+export interface AdminCustomerUsageResponse {
+  overview: {
+    totals: {
+      dataLimitBytes: number | null;
+      downloadBytes: number;
+      uploadBytes: number;
+      totalBytes: number;
+      remainingBytes: number | null;
+      percentUsed: number | null;
+    };
+    session: {
+      active: boolean;
+      activeCount: number;
+      routerName: string | null;
+      routerLocation: string | null;
+      lastConnectedAt: string | null;
+    };
+    accounting: {
+      status: "live" | "recorded" | "unavailable";
+      lastSyncAt: string | null;
+      error: string | null;
+    };
+  };
+  packages: Array<{
+    id: string;
+    packageName: string;
+    maskedVoucherRef: string;
+    dataLimitBytes: number | null;
+    downloadBytes: number;
+    uploadBytes: number;
+    totalBytes: number;
+    remainingBytes: number | null;
+    status: string;
+    accountingSource: string;
+    lastAccountingSyncAt: string | null;
+    expiresAt: string | null;
+  }>;
+  usageByDate: Array<{
+    date: string;
+    downloadBytes: number;
+    uploadBytes: number;
+    totalBytes: number;
+    source: string;
+  }>;
+  sessions: Array<{
+    id: string;
+    protocol: string;
+    maskedVoucherRef: string;
+    startedAt: string;
+    endedAt: string | null;
+    active: boolean;
+    downloadBytes: number;
+    uploadBytes: number;
+    totalBytes: number;
+    discrepancyDetected: boolean;
+  }>;
+  discrepancies: Array<{
+    id: string;
+    protocol: string;
+    maskedVoucherRef: string;
+    totalBytes: number;
+    discrepancyDetected: boolean;
+  }>;
+}
+
+export async function getAdminCustomerUsage(customerId: string): Promise<AdminCustomerUsageResponse> {
+  return adminDataRequest<AdminCustomerUsageResponse>(
+    `/customers/${encodeURIComponent(customerId)}/usage`,
+  );
+}
+
+export async function getAdminAccountingStatus(): Promise<{
+  sync: {
+    lastRunAt: string | null;
+    lastSuccessAt: string | null;
+    lastError: string | null;
+    available: boolean | null;
+  };
+  health: {
+    totalActive: number;
+    liveCount: number;
+    unavailableCount: number;
+    discrepantCount: number;
+  };
+  discrepancies: Array<{
+    id: string;
+    customerId: string | null;
+    usernameReference: string;
+    protocol: string;
+    reason: string;
+    totalBytes: number;
+    lastSeenAt: string;
+  }>;
+}> {
+  return adminDataRequest("/accounting/status");
+}
+

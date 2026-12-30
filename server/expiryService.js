@@ -48,6 +48,7 @@ export async function runAccountExpiry({
   customerRepository = defaultCustomerRepository,
   smsService = null,
   notificationService = null,
+  usageAccountingService = null,
 } = {}) {
   const expiredAccounts = await hotspotAccountRepository.findDueAccounts(now);
 
@@ -123,6 +124,20 @@ export async function runAccountExpiry({
           idempotencyKey: `exp-sms-${String(account._id)}`,
         });
       }
+      if (usageAccountingService?.notifyCustomer && account.customerId) {
+        const pkgName = account.packageName || "Wi-Fi";
+        void usageAccountingService.notifyCustomer({
+          customerId: account.customerId,
+          hotspotAccountId: account._id,
+          type: "expired",
+          severity: "warning",
+          titleEn: "Subscription expired",
+          titleFr: "Abonnement expire",
+          messageEn: `Your ${pkgName} subscription has expired.`,
+          messageFr: `Votre abonnement ${pkgName} a expire.`,
+          dedupeKey: `expired-${String(account._id)}`,
+        }).catch(() => {});
+      }
       expired += 1;
     } catch {
       retried += 1;
@@ -157,6 +172,20 @@ export async function runAccountExpiry({
           },
           idempotencyKey: `rem-sms-${String(account._id)}-${new Date(account.expiresAt).getTime()}`,
         });
+        if (usageAccountingService?.notifyCustomer) {
+          const pkgName = account.packageName || "Wi-Fi";
+          void usageAccountingService.notifyCustomer({
+            customerId: account.customerId,
+            hotspotAccountId: account._id,
+            type: "expiring_soon",
+            severity: "warning",
+            titleEn: "Subscription expiring soon",
+            titleFr: "Abonnement bientot expire",
+            messageEn: `Your ${pkgName} subscription is expiring soon.`,
+            messageFr: `Votre abonnement ${pkgName} expire bientot.`,
+            dedupeKey: `expiring-soon-${String(account._id)}-${new Date(account.expiresAt).getTime()}`,
+          }).catch(() => {});
+        }
       }
     } catch {
       // Reminder failures never block expiry processing.
@@ -175,6 +204,7 @@ export function startAccountExpiryWorker({
   customerRepository,
   smsService,
   notificationService,
+  usageAccountingService,
 } = {}) {
   let running = false;
   const run = async () => {
@@ -189,6 +219,7 @@ export function startAccountExpiryWorker({
         customerRepository,
         smsService,
         notificationService,
+        usageAccountingService,
       });
     } catch (error) {
       console.error("Account expiry worker failed.", {

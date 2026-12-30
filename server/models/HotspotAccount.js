@@ -32,11 +32,58 @@ const hotspotAccountSchema = new mongoose.Schema(
     expiresAt: { type: Date, default: null },
     accessStatus: {
       type: String,
-      enum: ["pending", "active", "expired", "revoked", "failed"],
+      enum: ["pending", "active", "expired", "exhausted", "revoked", "failed"],
       default: "pending",
       required: true,
     },
     sessionReference: { type: String, trim: true, maxlength: 120 },
+    dataLimitBytes: {
+      type: Number,
+      min: 1,
+      default: null,
+    },
+    totalDownloadBytes: {
+      type: Number,
+      min: 0,
+      default: 0,
+    },
+    totalUploadBytes: {
+      type: Number,
+      min: 0,
+      default: 0,
+    },
+    totalBytes: {
+      type: Number,
+      min: 0,
+      default: 0,
+    },
+    sessionActive: {
+      type: Boolean,
+      default: false,
+    },
+    lastConnectedAt: {
+      type: Date,
+      default: null,
+    },
+    lastDisconnectedAt: {
+      type: Date,
+      default: null,
+    },
+    lastAccountingSyncAt: {
+      type: Date,
+      default: null,
+    },
+    lastAccountingSource: {
+      type: String,
+      enum: ["live-mikrotik", "recorded", "unavailable"],
+      default: "unavailable",
+    },
+    lastAccountingError: {
+      type: String,
+      trim: true,
+      maxlength: 240,
+      default: null,
+    },
   },
   { timestamps: true, strict: "throw" },
 );

@@ -16,6 +16,7 @@ const allowedPackageFields = new Set([
   "pricePesewas",
   "currency",
   "durationSeconds",
+  "dataLimitBytes",
   "speedLimits",
   "deviceLimit",
   "sessionPolicy",
@@ -100,6 +101,13 @@ function sanitizePackageBody(body, { creating = false, existing = {} } = {}) {
     throw new HttpError(400, "Package enabled must be a boolean.");
   }
   if (
+    body.dataLimitBytes !== undefined &&
+    body.dataLimitBytes !== null &&
+    (!Number.isSafeInteger(body.dataLimitBytes) || body.dataLimitBytes < 1)
+  ) {
+    throw new HttpError(400, "Data allowance must be a positive whole number of bytes or null.");
+  }
+  if (
     body.deviceLimit !== undefined &&
     body.deviceLimit !== null &&
     (!Number.isSafeInteger(body.deviceLimit) || body.deviceLimit < 1)
@@ -152,6 +160,7 @@ function serializePackage(plan) {
     currency: plan.currency,
     validityHours: plan.durationSeconds / 3600,
     durationSeconds: plan.durationSeconds,
+    dataLimitBytes: plan.dataLimitBytes ?? null,
     speedLimits: plan.speedLimits,
     deviceLimit: plan.deviceLimit,
     sessionPolicy: plan.sessionPolicy,

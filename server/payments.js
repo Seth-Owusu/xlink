@@ -110,6 +110,7 @@ export function createPaymentRouter({
   smsSender,
   smsService = null,
   notificationService = null,
+  usageAccountingService = null,
   getSettings = null,
   paystackSecretKey = process.env.PAYSTACK_SECRET_KEY,
   credentialEncryptionKey = process.env.ACCESS_CREDENTIAL_ENCRYPTION_KEY,
@@ -240,6 +241,7 @@ export function createPaymentRouter({
         packageSnapshot: {
           name: plan.name,
           durationSeconds: plan.durationSeconds,
+          dataLimitBytes: plan.dataLimitBytes ?? null,
         },
         amountPesewas: plan.pricePesewas,
         compensationRatePercent,
@@ -674,6 +676,31 @@ export function createPaymentRouter({
             metadata: { reference: paidTransaction.reference, activationUncertain },
             dedupeKey: `activation-failed-${paidTransaction.reference}`,
           });
+        }
+      }
+      if (usageAccountingService?.notifyCustomer && paidTransaction.customerId) {
+        const pkgName = paidTransaction.packageSnapshot?.name || "Wi-Fi Package";
+        void usageAccountingService.notifyCustomer({
+          customerId: paidTransaction.customerId,
+          type: "payment_success",
+          severity: "info",
+          titleEn: "Payment successful",
+          titleFr: "Paiement reussi",
+          messageEn: `Your payment for ${pkgName} (${formatSmsAmount(paidTransaction.amountPesewas, "en")}) succeeded. Ref: ${paidTransaction.reference}.`,
+          messageFr: `Votre paiement pour ${pkgName} (${formatSmsAmount(paidTransaction.amountPesewas, "fr")}) a reussi. Ref : ${paidTransaction.reference}.`,
+          dedupeKey: `payment-success-${paidTransaction.reference}`,
+        }).catch(() => {});
+        if (activationStatus === "active") {
+          void usageAccountingService.notifyCustomer({
+            customerId: paidTransaction.customerId,
+            type: "package_activated",
+            severity: "info",
+            titleEn: "Package activated",
+            titleFr: "Forfait active",
+            messageEn: `Your ${pkgName} package is now active and ready to use.`,
+            messageFr: `Votre forfait ${pkgName} est maintenant actif et pret a etre utilise.`,
+            dedupeKey: `package-activated-${paidTransaction.reference}`,
+          }).catch(() => {});
         }
       }
       response.status(200).json({

@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { createAccessCredentials } from "./accessCredentials.js";
 import { initialPackages } from "./initialPackageSeed.js";
 import {
@@ -45,6 +45,11 @@ export function createDevelopmentStorage({ email, passwordHash }) {
   const notifications = [];
   const smsMessages = [];
   const smsBatches = [];
+  const customerSessions = new Map();
+  const customerOtps = [];
+  const usageSessionRecords = new Map();
+  const usageBuckets = new Map();
+  const customerNotifications = [];
   const settings = {
     images: {},
     support: { phone: "", hours: "" },
@@ -201,6 +206,7 @@ export function createDevelopmentStorage({ email, passwordHash }) {
       packageSnapshot: {
         name: plan.name,
         durationSeconds: plan.durationSeconds,
+        dataLimitBytes: plan.dataLimitBytes ?? null,
       },
       amountPesewas,
       compensationRatePercent,
@@ -221,15 +227,65 @@ export function createDevelopmentStorage({ email, passwordHash }) {
       packageId: String(plan._id),
       packageName: plan.name,
       username: loginCredentials.username,
+      usernameReference: loginCredentials.username,
       passwordHash: hashCredential(loginCredentials.password),
+      dataLimitBytes: plan.dataLimitBytes ?? null,
+      totalDownloadBytes: 0,
+      totalUploadBytes: 0,
+      totalBytes: 0,
+      sessionActive: false,
+      lastConnectedAt: null,
+      lastDisconnectedAt: null,
+      lastAccountingSyncAt: null,
+      lastAccountingSource: "unavailable",
+      lastAccountingError: null,
       activatedAt: now,
       expiresAt,
       accessStatus: "active",
+      createdAt: now,
     };
 
     transaction.preferredLanguage = preferredLanguage;
     transactions.push(transaction);
     accounts.push(account);
+    if (customer?._id) {
+      const paymentDedupe = `payment-success-${reference}`;
+      if (!customerNotifications.some((n) => n.dedupeKey === paymentDedupe)) {
+        customerNotifications.unshift({
+          _id: randomBytes(12).toString("hex"),
+          customerId: customer._id,
+          hotspotAccountId: account._id,
+          type: "payment_success",
+          severity: "info",
+          titleEn: "Payment successful",
+          titleFr: "Paiement reussi",
+          messageEn: `Payment confirmed for ${plan.name} (${(amountPesewas / 100).toFixed(2)} GHS). Ref: ${reference}.`,
+          messageFr: `Paiement confirme pour ${plan.name} (${(amountPesewas / 100).toFixed(2)} GHS). Ref : ${reference}.`,
+          dedupeKey: paymentDedupe,
+          smsStatus: "skipped",
+          readAt: null,
+          createdAt: now,
+        });
+      }
+      const activationDedupe = `package-activated-${account._id}`;
+      if (!customerNotifications.some((n) => n.dedupeKey === activationDedupe)) {
+        customerNotifications.unshift({
+          _id: randomBytes(12).toString("hex"),
+          customerId: customer._id,
+          hotspotAccountId: account._id,
+          type: "package_activated",
+          severity: "info",
+          titleEn: "Package activated",
+          titleFr: "Forfait active",
+          messageEn: `Your ${plan.name} package is active and ready to use.`,
+          messageFr: `Votre forfait ${plan.name} est actif et pret a etre utilise.`,
+          dedupeKey: activationDedupe,
+          smsStatus: "skipped",
+          readAt: null,
+          createdAt: now,
+        });
+      }
+    }
     recordAudit(
       paymentMethod === "local-voucher" ? "access.voucher-issued" : "purchase.local-simulated",
       paymentMethod === "local-voucher" ? "voucher-access" : "transaction",
@@ -275,6 +331,340 @@ export function createDevelopmentStorage({ email, passwordHash }) {
     notifications,
     smsMessages,
     smsBatches,
+    customerAuthStore: {
+      async findCustomerById(id) {
+        const c = customers.get(String(id));
+        return c ? copy(c) : null;
+      },
+      async findCustomerByUsername(username) {
+        const normalized = String(username || "").trim().toLowerCase();
+        if (!normalized) return null;
+        const c = [...customers.values()].find((item) => item.username === normalized);
+        return c ? copy(c) : null;
+      },
+      async findCustomerByPhone(phoneNumber) {
+        const c = [...customers.values()].find((item) => item.phoneNumber === phoneNumber);
+        return c ? copy(c) : null;
+      },
+      async findOrCreateCustomerByPhone(phoneNumber, preferredLanguage = "en") {
+        let c = [...customers.values()].find((item) => item.phoneNumber === phoneNumber);
+        if (!c) {
+          c = {
+            _id: randomBytes(12).toString("hex"),
+            phoneNumber,
+            name: "",
+            username: null,
+            passwordHash: null,
+            preferredLanguage: normalizeLanguage(preferredLanguage),
+            status: "active",
+            createdAt: new Date(),
+          };
+          customers.set(c._id, c);
+        }
+        return copy(c);
+      },
+      async updateCustomer(id, update) {
+        const c = customers.get(String(id));
+        if (!c) return null;
+        Object.assign(c, update);
+        return copy(c);
+      },
+      async findVoucherCredentialMatch(identifier, password) {
+        const accessUsername = String(identifier || "").trim().toUpperCase();
+        const account = accounts.find((item) => item.username === accessUsername);
+        if (!account) return null;
+        const providedHash = Buffer.from(hashCredential(String(password ?? "")), "hex");
+        const storedHash = Buffer.from(String(account.passwordHash ?? ""), "hex");
+        if (providedHash.length !== storedHash.length || !timingSafeEqual(providedHash, storedHash)) {
+          return null;
+        }
+        let customer = account.customerId ? customers.get(account.customerId) : null;
+        if (!customer) {
+          // Ensure voucher-only accounts can still open a scoped portal session
+          customer = {
+            _id: randomBytes(12).toString("hex"),
+            phoneNumber: null,
+            name: "",
+            username: null,
+            passwordHash: null,
+            preferredLanguage: normalizeLanguage(settings.defaultLanguage),
+            status: "active",
+            createdAt: new Date(),
+          };
+          customers.set(customer._id, customer);
+          account.customerId = customer._id;
+          const tx = transactions.find((t) => t._id === account.transactionId);
+          if (tx) tx.customerId = customer._id;
+        }
+        return {
+          customer: copy(customer),
+          accessUsername,
+          transactionId: account.transactionId ? String(account.transactionId) : null,
+        };
+      },
+      async createSession(doc) {
+        const id = randomBytes(12).toString("hex");
+        const session = { ...doc, _id: id, id, createdAt: doc.createdAt ?? new Date() };
+        customerSessions.set(id, session);
+        return copy(session);
+      },
+      async findActiveSessionByTokenHash(tokenHash, now = new Date()) {
+        const found = [...customerSessions.values()].find(
+          (s) => s.tokenHash === tokenHash && !s.revokedAt && new Date(s.expiresAt) > now,
+        );
+        return found ? copy(found) : null;
+      },
+      async touchSession(id, now = new Date()) {
+        const s = customerSessions.get(String(id));
+        if (s) s.lastSeenAt = now;
+      },
+      async listSessionsByCustomer(customerId, now = new Date()) {
+        return [...customerSessions.values()]
+          .filter((s) => String(s.customerId) === String(customerId) && !s.revokedAt && new Date(s.expiresAt) > now)
+          .sort((a, b) => new Date(b.lastSeenAt).getTime() - new Date(a.lastSeenAt).getTime())
+          .slice(0, 25)
+          .map(copy);
+      },
+      async revokeSessionById(sessionId, customerId, now = new Date()) {
+        const s = customerSessions.get(String(sessionId));
+        if (!s || String(s.customerId) !== String(customerId) || s.revokedAt) return false;
+        s.revokedAt = now;
+        return true;
+      },
+      async revokeOtherSessions(customerId, keepSessionId, now = new Date()) {
+        let count = 0;
+        for (const s of customerSessions.values()) {
+          if (
+            String(s.customerId) === String(customerId) &&
+            !s.revokedAt &&
+            (!keepSessionId || String(s._id) !== String(keepSessionId))
+          ) {
+            s.revokedAt = now;
+            count += 1;
+          }
+        }
+        return count;
+      },
+      async revokeSessionByTokenHash(tokenHash, now = new Date()) {
+        for (const s of customerSessions.values()) {
+          if (s.tokenHash === tokenHash && !s.revokedAt) {
+            s.revokedAt = now;
+          }
+        }
+      },
+      async findLatestOtp(phoneNumber, purpose) {
+        const matches = customerOtps
+          .filter((o) => o.phoneNumber === phoneNumber && o.purpose === purpose && !o.consumedAt)
+          .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+        return matches[0] ? copy(matches[0]) : null;
+      },
+      async countRecentOtps(phoneNumber, since) {
+        return customerOtps.filter(
+          (o) => o.phoneNumber === phoneNumber && new Date(o.createdAt) >= since,
+        ).length;
+      },
+      async createOtp(doc) {
+        const entry = { ...doc, _id: randomBytes(12).toString("hex"), createdAt: new Date() };
+        customerOtps.push(entry);
+        return copy(entry);
+      },
+      async incrementOtpAttempts(id) {
+        const entry = customerOtps.find((o) => String(o._id) === String(id));
+        if (!entry) return null;
+        entry.attempts = (entry.attempts ?? 0) + 1;
+        return copy(entry);
+      },
+      async consumeOtp(id, now = new Date()) {
+        const entry = customerOtps.find((o) => String(o._id) === String(id) && !o.consumedAt);
+        if (!entry) return false;
+        entry.consumedAt = now;
+        return true;
+      },
+      async invalidatePendingOtps(phoneNumber, purpose, now = new Date()) {
+        for (const entry of customerOtps) {
+          if (entry.phoneNumber === phoneNumber && entry.purpose === purpose && !entry.consumedAt) {
+            entry.consumedAt = now;
+          }
+        }
+      },
+    },
+    accountingStore: {
+      async listAccountsByCustomer(customerId) {
+        return accounts
+          .filter((a) => String(a.customerId) === String(customerId))
+          .sort((a, b) => new Date(b.createdAt || b.activatedAt || 0).getTime() - new Date(a.createdAt || a.activatedAt || 0).getTime())
+          .map(copy);
+      },
+      async listTransactionsByCustomer(customerId) {
+        return transactions
+          .filter((t) => String(t.customerId) === String(customerId))
+          .sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime())
+          .map(copy);
+      },
+      async findAccountByUsername(usernameReference) {
+        const ref = String(usernameReference || "").trim().toUpperCase();
+        const found = accounts.find(
+          (a) => String(a.usernameReference || a.username || "").toUpperCase() === ref,
+        );
+        return found ? copy(found) : null;
+      },
+      async listAllActiveAccounts() {
+        return accounts
+          .filter((a) => ["active", "exhausted"].includes(a.accessStatus))
+          .map(copy);
+      },
+      async updateAccount(id, update) {
+        const acc = accounts.find((a) => String(a._id) === String(id));
+        if (!acc) return null;
+        Object.assign(acc, update);
+        return copy(acc);
+      },
+      async listPackagesByIds(ids) {
+        const idSet = new Set(ids.map(String));
+        return [...packages.values()].filter((p) => idSet.has(String(p._id))).map(copy);
+      },
+      async listRoutersByIds(ids) {
+        const idSet = new Set(ids.map(String));
+        return [...routerRecords.values()].filter((r) => idSet.has(String(r._id))).map(copy);
+      },
+      async findCustomerById(customerId) {
+        const c = customers.get(String(customerId));
+        return c ? copy(c) : null;
+      },
+      async findUsageSession({ routerSessionKey, usernameReference, protocol }) {
+        const key = `${protocol}::${usernameReference}::${routerSessionKey}`;
+        const found = usageSessionRecords.get(key);
+        return found ? copy(found) : null;
+      },
+      async upsertUsageSession(filter, doc) {
+        const key = `${filter.protocol}::${filter.usernameReference}::${filter.routerSessionKey}`;
+        const existing = usageSessionRecords.get(key);
+        const merged = {
+          ...(existing || { _id: randomBytes(12).toString("hex") }),
+          ...doc,
+        };
+        usageSessionRecords.set(key, merged);
+        return copy(merged);
+      },
+      async listActiveUsageSessions({ routerId = null, protocol = null } = {}) {
+        return [...usageSessionRecords.values()]
+          .filter((s) => s.active && (!routerId || String(s.routerId) === String(routerId)) && (!protocol || s.protocol === protocol))
+          .map(copy);
+      },
+      async listUsageSessionsByCustomer(customerId, { accountId = null, limit = 100 } = {}) {
+        return [...usageSessionRecords.values()]
+          .filter((s) => String(s.customerId) === String(customerId) && (!accountId || String(s.hotspotAccountId) === String(accountId)))
+          .sort((a, b) => new Date(b.lastSeenAt || 0).getTime() - new Date(a.lastSeenAt || 0).getTime())
+          .slice(0, limit)
+          .map(copy);
+      },
+      async listDiscrepantSessions(limit = 50) {
+        return [...usageSessionRecords.values()]
+          .filter((s) => s.discrepancyDetected)
+          .sort((a, b) => new Date(b.lastSeenAt || 0).getTime() - new Date(a.lastSeenAt || 0).getTime())
+          .slice(0, limit)
+          .map(copy);
+      },
+      async incrementUsageBucket({
+        customerId,
+        hotspotAccountId,
+        transactionId,
+        routerId,
+        usernameReference,
+        bucketType,
+        bucketStart,
+        deltaDownloadBytes,
+        deltaUploadBytes,
+        source,
+        now,
+      }) {
+        const key = `${usernameReference}::${bucketType}::${new Date(bucketStart).toISOString()}`;
+        const existing = usageBuckets.get(key) || {
+          _id: randomBytes(12).toString("hex"),
+          customerId: customerId ?? null,
+          hotspotAccountId: hotspotAccountId ?? null,
+          transactionId: transactionId ?? null,
+          routerId: routerId ?? null,
+          usernameReference,
+          bucketType,
+          bucketStart: new Date(bucketStart),
+          downloadBytes: 0,
+          uploadBytes: 0,
+          totalBytes: 0,
+          sampleCount: 0,
+          source,
+          lastUpdatedAt: now,
+        };
+        existing.downloadBytes += deltaDownloadBytes;
+        existing.uploadBytes += deltaUploadBytes;
+        existing.totalBytes += deltaDownloadBytes + deltaUploadBytes;
+        existing.sampleCount += 1;
+        existing.source = source;
+        existing.lastUpdatedAt = now;
+        usageBuckets.set(key, existing);
+        return copy(existing);
+      },
+      async listUsageBuckets({ customerId, bucketType, from, to, accountId = null }) {
+        const fromMs = new Date(from).getTime();
+        const toMs = new Date(to).getTime();
+        return [...usageBuckets.values()]
+          .filter((b) => {
+            if (String(b.customerId) !== String(customerId)) return false;
+            if (b.bucketType !== bucketType) return false;
+            if (accountId && String(b.hotspotAccountId) !== String(accountId)) return false;
+            const ms = new Date(b.bucketStart).getTime();
+            return ms >= fromMs && ms <= toMs;
+          })
+          .sort((a, b) => new Date(a.bucketStart).getTime() - new Date(b.bucketStart).getTime())
+          .map(copy);
+      },
+      async createCustomerNotification(input) {
+        if (input.dedupeKey && customerNotifications.some((n) => n.dedupeKey === input.dedupeKey)) {
+          return null;
+        }
+        const entry = {
+          ...input,
+          _id: randomBytes(12).toString("hex"),
+          readAt: null,
+          createdAt: new Date(),
+        };
+        customerNotifications.unshift(entry);
+        return copy(entry);
+      },
+      async listCustomerNotifications(customerId, { limit = 50 } = {}) {
+        return customerNotifications
+          .filter((n) => String(n.customerId) === String(customerId))
+          .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+          .slice(0, limit)
+          .map(copy);
+      },
+      async markNotificationRead(customerId, id, now = new Date()) {
+        const n = customerNotifications.find(
+          (item) => String(item._id) === String(id) && String(item.customerId) === String(customerId),
+        );
+        if (!n) return null;
+        n.readAt = now;
+        return copy(n);
+      },
+      async markAllNotificationsRead(customerId, now = new Date()) {
+        let count = 0;
+        for (const n of customerNotifications) {
+          if (String(n.customerId) === String(customerId) && !n.readAt) {
+            n.readAt = now;
+            count += 1;
+          }
+        }
+        return count;
+      },
+      async countAccountingHealth() {
+        return {
+          totalActive: accounts.filter((a) => a.accessStatus === "active").length,
+          liveCount: accounts.filter((a) => a.lastAccountingSource === "live-mikrotik").length,
+          unavailableCount: accounts.filter((a) => a.lastAccountingSource === "unavailable").length,
+          discrepantCount: [...usageSessionRecords.values()].filter((s) => s.discrepancyDetected).length,
+        };
+      },
+    },
     routerEnrollmentRepository: {
       async findRouterById(id) {
         const router = routerRecords.get(id);
@@ -985,6 +1375,7 @@ export function createDevelopmentStorage({ email, passwordHash }) {
             return {
               id: String(c._id),
               phoneNumber: c.phoneNumber,
+              username: c.username || null,
               name: c.name || "",
               preferredLanguage: normalizeLanguage(c.preferredLanguage),
               status: c.status,
@@ -997,6 +1388,9 @@ export function createDevelopmentStorage({ email, passwordHash }) {
               latestExpiresAt: customerAcc[customerAcc.length - 1]?.expiresAt || null,
               hasPaid: customerTx.length > 0,
               latestPackageId: customerTx[customerTx.length - 1]?.packageId || "",
+              totalBytesUsed: accounts
+                .filter((a) => a.customerId === c._id)
+                .reduce((sum, a) => sum + (a.totalBytes || 0), 0),
             };
           }),
         };
@@ -1008,6 +1402,7 @@ export function createDevelopmentStorage({ email, passwordHash }) {
           customer: {
             id: String(c._id),
             phoneNumber: c.phoneNumber,
+            username: c.username || null,
             name: c.name || "",
             preferredLanguage: normalizeLanguage(c.preferredLanguage),
             status: c.status,

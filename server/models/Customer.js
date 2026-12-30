@@ -20,6 +20,27 @@ const customerSchema = new mongoose.Schema(
       default: "en",
       required: true,
     },
+    username: {
+      type: String,
+      trim: true,
+      lowercase: true,
+      match: /^[a-z0-9._-]{3,40}$/,
+      sparse: true,
+    },
+    passwordHash: {
+      type: String,
+      select: false,
+      default: null,
+      maxlength: 200,
+    },
+    passwordUpdatedAt: {
+      type: Date,
+      default: null,
+    },
+    lastLoginAt: {
+      type: Date,
+      default: null,
+    },
     status: {
       type: String,
       enum: ["active", "disabled"],
@@ -33,6 +54,10 @@ const customerSchema = new mongoose.Schema(
 customerSchema.index(
   { phoneNumber: 1 },
   { unique: true, sparse: true, name: "unique_customer_phone" },
+);
+customerSchema.index(
+  { username: 1 },
+  { unique: true, sparse: true, name: "unique_customer_username" },
 );
 
 export const Customer = mongoose.model("Customer", customerSchema);

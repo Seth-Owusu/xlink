@@ -26,8 +26,15 @@ import { RouterGatewayJob } from "./models/RouterGatewayJob.js";
 import { Notification } from "./models/Notification.js";
 import { SmsMessage } from "./models/SmsMessage.js";
 import { SmsBatch } from "./models/SmsBatch.js";
+import { CustomerSession } from "./models/CustomerSession.js";
+import { CustomerOtp } from "./models/CustomerOtp.js";
+import { UsageSessionRecord } from "./models/UsageSessionRecord.js";
+import { UsageBucket } from "./models/UsageBucket.js";
+import { CustomerNotification } from "./models/CustomerNotification.js";
 import { createNotificationService } from "./notificationService.js";
 import { createSmsService } from "./smsService.js";
+import { createCustomerAuthService } from "./customerAuth.js";
+import { createUsageAccountingService } from "./usageAccounting.js";
 import {
   createMongoConnectorNonceRepository,
   createMongoRouterCommandRepository,
@@ -336,13 +343,31 @@ try {
     getSettings: loadSettingsForServices,
   });
 
+  const customerAuthService = createCustomerAuthService({
+    devStorage: storage ?? null,
+    smsService,
+    credentialEncryptionKey: config.accessCredentialEncryptionKey,
+    getSettings: loadSettingsForServices,
+  });
+  const usageAccountingService = createUsageAccountingService({
+    devStorage: storage ?? null,
+    accessProvisioning,
+    smsService,
+    getSettings: loadSettingsForServices,
+  });
+
   if (hasMongoConnection) {
     await Promise.all([
       Notification.createIndexes(),
       SmsMessage.createIndexes(),
       SmsBatch.createIndexes(),
+      CustomerSession.createIndexes(),
+      CustomerOtp.createIndexes(),
+      UsageSessionRecord.createIndexes(),
+      UsageBucket.createIndexes(),
+      CustomerNotification.createIndexes(),
     ]).catch((indexErr) => {
-      console.warn("Could not ensure notification/SMS indexes.", {
+      console.warn("Could not ensure notification/SMS/customer portal indexes.", {
         message: indexErr instanceof Error ? indexErr.message : String(indexErr),
       });
     });
@@ -373,6 +398,8 @@ try {
     smsSender,
     smsService,
     notificationService,
+    customerAuthService,
+    usageAccountingService,
     liveMonitorService,
     routerConnectorRouter,
     routerGatewayAgentRouter,
@@ -391,7 +418,9 @@ try {
       accessProvisioning,
       smsService,
       notificationService,
+      usageAccountingService,
     });
+    usageAccountingService.startWorker({ intervalMs: 60_000 });
   }
   if (hasMongoConnection && durableCommandRepository) {
     const leaseSweepTimer = setInterval(() => {

@@ -40,6 +40,7 @@ const transactionSchema = new mongoose.Schema(
     packageSnapshot: {
       name: { type: String, required: true },
       durationSeconds: { type: Number, required: true, min: 1 },
+      dataLimitBytes: { type: Number, min: 1, default: null },
     },
     amountPesewas: {
       type: Number,
