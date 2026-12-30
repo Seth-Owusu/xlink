@@ -1012,9 +1012,14 @@ export function createCustomerAuthService({
     await effectiveStore.revokeSessionByTokenHash(hashToken(rawToken), nowFn());
   }
 
+  async function issueSessionForCustomer(customer, { authMethod = "voucher", rememberMe = false, userAgent = "", ipAddress = "" } = {}) {
+    return issueSession({ customer, authMethod, rememberMe, userAgent, ipAddress });
+  }
+
   return {
     ensureCustomerAccount,
     loginWithPassword,
+    issueSessionForCustomer,
     requestOtp,
     verifyOtpAndLogin,
     confirmPasswordReset,

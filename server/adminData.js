@@ -501,6 +501,7 @@ export function createAdminDataRouter({
   usageAccountingService = null,
   customerAuthService = null,
   credentialSmsQueue = null,
+  voucherService = null,
   devStorage = null,
 } = {}) {
   const router = express.Router();
@@ -1248,8 +1249,29 @@ export function createAdminDataRouter({
     }
   });
 
-  router.get("/vouchers", async (_request, response, next) => {
+  function deriveRequestOrigin(request) {
+    const originHeader = request.get("origin");
+    if (originHeader && /^https?:\/\//i.test(originHeader)) {
+      return originHeader.replace(/\/+$/, "");
+    }
+    const forwardedHost = request.get("x-forwarded-host")?.split(",")[0]?.trim();
+    const host = forwardedHost || request.get("host");
+    if (!host) return "";
+    const proto = request.get("x-forwarded-proto")?.split(",")[0]?.trim() || request.protocol || "https";
+    return `${proto}://${host}`;
+  }
+
+  router.get("/vouchers", async (request, response, next) => {
     try {
+      if (voucherService) {
+        const result = await voucherService.listVouchers({
+          search: typeof request.query.search === "string" ? request.query.search : "",
+          status: typeof request.query.status === "string" ? request.query.status : "all",
+          packageId: typeof request.query.packageId === "string" ? request.query.packageId : "all",
+        });
+        response.json(result);
+        return;
+      }
       if (!isDbReady() && devStorage?.devData) {
         response.json(devStorage.devData.getVouchers());
         return;
@@ -1271,10 +1293,35 @@ export function createAdminDataRouter({
     }
   });
 
+  router.get("/vouchers/:id", async (request, response, next) => {
+    try {
+      if (!voucherService) {
+        throw new HttpError(501, "Voucher details are unavailable.");
+      }
+      response.json(await voucherService.getVoucherDetail(request.params.id));
+    } catch (error) {
+      next(error);
+    }
+  });
+
   router.post("/vouchers/generate", async (request, response, next) => {
     try {
       requireManagement(request);
       if (request.admin.role === "support") throw new HttpError(403, "Support accounts cannot generate vouchers.");
+      if (voucherService) {
+        const { packageId, quantity = 1, expiresAt = null, usageLimit = 1 } = request.body ?? {};
+        const result = await voucherService.generateVoucherBatch({
+          packageId,
+          quantity,
+          expiresAt,
+          usageLimit,
+          actorId: request.admin.id,
+          origin: deriveRequestOrigin(request),
+          ipAddress: request.ip || "",
+        });
+        response.status(201).json(result);
+        return;
+      }
       if (!isDbReady() && devStorage?.devData) {
         const { packageId, quantity = 1, expiresAt = null } = request.body ?? {};
         const result = devStorage.devData.generateVouchers({ packageId, quantity, expiresAt, actorId: request.admin.id });
@@ -1345,6 +1392,15 @@ export function createAdminDataRouter({
     try {
       requireManagement(request);
       if (request.admin.role === "support") throw new HttpError(403, "Support accounts cannot disable vouchers.");
+      if (voucherService) {
+        const result = await voucherService.revokeVoucher({
+          id: request.params.id,
+          actorId: request.admin.id,
+          ipAddress: request.ip || "",
+        });
+        response.json({ disabled: true, ...result });
+        return;
+      }
       if (!isDbReady() && devStorage?.devData) {
         const disabled = devStorage.devData.disableVoucher(request.params.id, request.admin.id);
         if (!disabled) throw new HttpError(404, "Voucher not found.");
@@ -1366,6 +1422,74 @@ export function createAdminDataRouter({
         ipAddress: request.ip,
       });
       response.json({ disabled: true });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.post("/vouchers/:id/revoke", async (request, response, next) => {
+    try {
+      requireManagement(request);
+      if (request.admin.role === "support") throw new HttpError(403, "Support accounts cannot revoke vouchers.");
+      if (!voucherService) throw new HttpError(501, "Voucher revocation is unavailable.");
+      const result = await voucherService.revokeVoucher({
+        id: request.params.id,
+        actorId: request.admin.id,
+        ipAddress: request.ip || "",
+      });
+      response.json(result);
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.post("/vouchers/:id/qr/regenerate", async (request, response, next) => {
+    try {
+      requireManagement(request);
+      if (request.admin.role === "support") throw new HttpError(403, "Support accounts cannot regenerate QR codes.");
+      if (!voucherService) throw new HttpError(501, "QR code regeneration is unavailable.");
+      const result = await voucherService.regenerateQrToken({
+        id: request.params.id,
+        actorId: request.admin.id,
+        origin: deriveRequestOrigin(request),
+        ipAddress: request.ip || "",
+      });
+      response.json(result);
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.post("/vouchers/:id/qr/revoke", async (request, response, next) => {
+    try {
+      requireManagement(request);
+      if (request.admin.role === "support") throw new HttpError(403, "Support accounts cannot revoke QR codes.");
+      if (!voucherService) throw new HttpError(501, "QR code revocation is unavailable.");
+      const result = await voucherService.revokeQrToken({
+        id: request.params.id,
+        actorId: request.admin.id,
+        ipAddress: request.ip || "",
+      });
+      response.json(result);
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.post("/vouchers/:id/resend-sms", async (request, response, next) => {
+    try {
+      requireManagement(request);
+      if (request.admin.role === "support") throw new HttpError(403, "Support accounts cannot resend voucher SMS.");
+      if (!voucherService) throw new HttpError(501, "Voucher SMS resend is unavailable.");
+      const phoneOverride = typeof request.body?.phone === "string" ? request.body.phone.trim() : "";
+      const result = await voucherService.resendVoucherSms({
+        id: request.params.id,
+        phoneOverride,
+        actorId: request.admin.id,
+        origin: deriveRequestOrigin(request),
+        ipAddress: request.ip || "",
+      });
+      response.json(result);
     } catch (error) {
       next(error);
     }

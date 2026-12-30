@@ -1,15 +1,18 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { Link, useNavigate } from "react-router-dom";
-import { ArrowLeft, Eye, EyeOff, KeyRound, Smartphone, Wifi } from "lucide-react";
+import { ArrowLeft, Eye, EyeOff, KeyRound, QrCode, Smartphone, Wifi } from "lucide-react";
 import {
   getCustomerMe,
   loginCustomerPassword,
+  loginCustomerQr,
   requestCustomerOtp,
   requestCustomerRecovery,
   verifyCustomerOtp,
   verifyCustomerRecovery,
   type PortalLanguage,
 } from "../customerApi";
+import { extractQrTokenFromScan } from "../voucherApi";
+import { QrScanner } from "../voucher/QrScanner";
 import { getCustomerTranslations } from "./translations";
 import { readStoredPortalLanguage, writeStoredPortalLanguage } from "./utils";
 
@@ -18,7 +21,7 @@ export function CustomerLoginPage() {
   const [lang, setLang] = useState<PortalLanguage>(() => readStoredPortalLanguage());
   const t = getCustomerTranslations(lang);
 
-  const [mode, setMode] = useState<"password" | "phone" | "reset">("password");
+  const [mode, setMode] = useState<"password" | "phone" | "qr" | "reset">("password");
   const [identifier, setIdentifier] = useState("");
   const [password, setPassword] = useState("");
   const [rememberMe, setRememberMe] = useState(false);
@@ -34,8 +37,40 @@ export function CustomerLoginPage() {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
+  const handleQrTokenLogin = useCallback(async (rawScan: string) => {
+    const token = extractQrTokenFromScan(rawScan);
+    if (!token) {
+      setError(t.errorGeneric);
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    setNotice(t.qrValidating);
+    try {
+      await loginCustomerQr(token);
+      navigate("/portal", { replace: true });
+    } catch (cause) {
+      setNotice(null);
+      setError(cause instanceof Error ? cause.message : t.errorGeneric);
+    } finally {
+      setBusy(false);
+    }
+  }, [navigate, t.errorGeneric, t.qrValidating]);
+
   useEffect(() => {
     let active = true;
+    const params = new URLSearchParams(window.location.search);
+    const qrParam = params.get("qr");
+    if (qrParam) {
+      params.delete("qr");
+      const cleanUrl = `${window.location.pathname}${params.toString() ? `?${params.toString()}` : ""}${window.location.hash}`;
+      window.history.replaceState({}, document.title, cleanUrl);
+      setMode("qr");
+      void handleQrTokenLogin(qrParam);
+      return () => {
+        active = false;
+      };
+    }
     getCustomerMe()
       .then(() => {
         if (active) navigate("/portal", { replace: true });
@@ -46,7 +81,7 @@ export function CustomerLoginPage() {
     return () => {
       active = false;
     };
-  }, [navigate]);
+  }, [handleQrTokenLogin, navigate]);
 
   useEffect(() => {
     if (cooldown <= 0) return;
@@ -61,7 +96,7 @@ export function CustomerLoginPage() {
     writeStoredPortalLanguage(next);
   }
 
-  function switchMode(next: "password" | "phone" | "reset") {
+  function switchMode(next: "password" | "phone" | "qr" | "reset") {
     setMode(next);
     setError(null);
     setNotice(null);
@@ -190,6 +225,16 @@ export function CustomerLoginPage() {
               >
                 <Smartphone size={14} aria-hidden="true" />
                 <span>{t.tabPhone}</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mode === "qr"}
+                className={mode === "qr" ? "cp-auth-tab is-active" : "cp-auth-tab"}
+                onClick={() => switchMode("qr")}
+              >
+                <QrCode size={14} aria-hidden="true" />
+                <span>{t.tabQr}</span>
               </button>
             </div>
           )}
@@ -330,6 +375,26 @@ export function CustomerLoginPage() {
                 </button>
               )}
             </form>
+          )}
+
+          {mode === "qr" && (
+            <QrScanner
+              busy={busy}
+              onScan={(decoded) => void handleQrTokenLogin(decoded)}
+              onManualFallback={() => switchMode("password")}
+              labels={{
+                start: t.qrStartScan,
+                stop: t.qrStopScan,
+                starting: t.qrStarting,
+                retry: t.qrRetry,
+                manualFallback: t.qrManualFallback,
+                hint: t.qrHint,
+                httpsWarning: t.qrHttpsWarning,
+                unsupported: t.qrUnsupported,
+                denied: t.qrDenied,
+                unavailable: t.qrUnavailable,
+              }}
+            />
           )}
 
           {mode === "reset" && (

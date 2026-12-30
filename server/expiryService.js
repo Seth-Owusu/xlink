@@ -17,10 +17,21 @@ const defaultHotspotAccountRepository = {
       accessStatus: "active",
       expiresAt: { $gt: now, $lte: until },
     }).lean(),
+  findExhaustedAccounts: () =>
+    HotspotAccount.find({
+      accessStatus: "active",
+      dataLimitBytes: { $gt: 0 },
+      $expr: { $gte: ["$totalBytes", "$dataLimitBytes"] },
+    }).lean(),
   markExpired: (id, now) =>
     HotspotAccount.updateOne(
       { _id: id, accessStatus: "active", expiresAt: { $lte: now } },
       { $set: { accessStatus: "expired" } },
+    ),
+  markExhausted: (id) =>
+    HotspotAccount.updateOne(
+      { _id: id, accessStatus: "active" },
+      { $set: { accessStatus: "exhausted" } },
     ),
 };
 
@@ -192,7 +203,99 @@ export async function runAccountExpiry({
     }
   }
 
-  return { expired, pendingRouterRetry: retried };
+  // Enforce data-allowance exhaustion alongside time-based expiry
+  let exhausted = 0;
+  if (typeof hotspotAccountRepository.findExhaustedAccounts === "function") {
+    const exhaustedAccounts = await hotspotAccountRepository.findExhaustedAccounts();
+    for (const account of exhaustedAccounts) {
+      try {
+        const routerId = account.routerId?._id ?? account.routerId ?? null;
+        if (!routerId || !mongoose.isValidObjectId(routerId)) {
+          throw new Error("Hotspot account is missing a valid assigned router.");
+        }
+        if (accessProvisioning?.disconnect) {
+          const commandId = `exh-${String(account._id)}`.slice(0, 64);
+          await accessProvisioning.disconnect(account.usernameReference, {
+            routerId,
+            sourceType: "hotspot-account",
+            sourceId: String(account._id),
+            commandId,
+          });
+        }
+        const updateResult = typeof hotspotAccountRepository.markExhausted === "function"
+          ? await hotspotAccountRepository.markExhausted(account._id)
+          : null;
+        if (updateResult && updateResult.modifiedCount === 0) {
+          continue;
+        }
+        if (owner) {
+          await auditRepository.create({
+            actorId: owner._id,
+            action: "hotspot.exhausted",
+            resourceType: "hotspot-account",
+            resourceId: String(account._id),
+            metadata: {
+              routerId: String(routerId),
+              dataLimitBytes: account.dataLimitBytes,
+              totalBytes: account.totalBytes,
+            },
+          });
+        }
+        const customer =
+          account.customerId && (notificationService || smsService)
+            ? await customerRepository.findById(account.customerId).catch(() => null)
+            : null;
+        const language = normalizeLanguage(customer?.preferredLanguage);
+        if (notificationService) {
+          void notificationService.create({
+            type: "data_exhausted",
+            severity: "low",
+            title: "Data allowance exhausted",
+            message: `Hotspot account ${account.usernameReference}${customer?.phoneNumber ? ` (${customer.phoneNumber})` : ""} reached its data limit.`,
+            link: "/admin/customers",
+            metadata: { accountId: String(account._id), customerPhone: customer?.phoneNumber || null },
+            dedupeKey: `exhausted-${String(account._id)}`,
+          });
+        }
+        if (smsService && customer?.phoneNumber) {
+          void smsService.sendAutomated({
+            ruleKey: "subscriptionExpired",
+            templateKey: "subscription_expired",
+            to: customer.phoneNumber,
+            language,
+            customerId: customer._id ?? customer.id,
+            customerName: customer.name || "",
+            variables: {
+              packageName: account.packageName || "Wi-Fi",
+              username: account.usernameReference || "",
+            },
+            idempotencyKey: `exhaust-sms-${String(account._id)}`,
+          });
+        }
+        if (usageAccountingService?.notifyCustomer && account.customerId) {
+          const pkgName = account.packageName || "Wi-Fi";
+          void usageAccountingService.notifyCustomer({
+            customerId: account.customerId,
+            hotspotAccountId: account._id,
+            type: "data_exhausted",
+            severity: "warning",
+            titleEn: "Data allowance exhausted",
+            titleFr: "Forfait de donnees epuise",
+            messageEn: `You have used all data in your ${pkgName} package.`,
+            messageFr: `Vous avez epuise toutes les donnees de votre forfait ${pkgName}.`,
+            dedupeKey: `exhausted-${String(account._id)}`,
+          }).catch(() => {});
+        }
+        exhausted += 1;
+      } catch {
+        retried += 1;
+      }
+    }
+  }
+
+  return typeof hotspotAccountRepository.findExhaustedAccounts === "function"
+    ? { expired, exhausted, pendingRouterRetry: retried }
+    : { expired, pendingRouterRetry: retried };
 }
 
 export function startAccountExpiryWorker({

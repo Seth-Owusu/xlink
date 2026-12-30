@@ -4,10 +4,14 @@ import {
   AlertTriangle,
   CheckCircle2,
   Download,
+  Eye,
   Plus,
   Printer,
+  QrCode,
+  RefreshCw,
   Search,
   Send,
+  ShieldOff,
   Ticket,
   Users,
   X,
@@ -16,7 +20,6 @@ import {
   blockAdminConnection,
   createAdminPackage,
   disableAdminPackage,
-  disableAdminVoucher,
   disconnectAdminConnection,
   extendAdminConnection,
   generateAdminVouchers,
@@ -26,8 +29,13 @@ import {
   getAdminCustomers,
   getAdminPackages,
   getAdminTransactions,
+  getAdminVoucherDetail,
   getAdminVouchers,
+  regenerateAdminVoucherQr,
   resendAdminCustomerCredentialsSms,
+  resendAdminVoucherSms,
+  revokeAdminVoucher,
+  revokeAdminVoucherQr,
   updateAdminCustomer,
   updateAdminPackage,
   type AdminCustomerSmsDeliveryItem,
@@ -35,6 +43,14 @@ import {
   type AdminIdentity,
   type AdminPackage,
 } from "../adminApi";
+import {
+  formatVoucherData,
+  formatVoucherDuration,
+  type IssuedVoucher,
+  type VoucherRecord,
+} from "../voucherApi";
+import { VoucherCard } from "../voucher/VoucherCard";
+import { downloadBulkVouchersPdf } from "../voucher/voucherPdf";
 import {
   downloadCsvFile,
   formatDateTime,
@@ -1039,15 +1055,21 @@ export function PackagesPage({ admin }: { admin: AdminIdentity }) {
  * VOUCHERS
  * ========================================================================= */
 export function VouchersPage() {
-  const [vouchers, setVouchers] = useState<Array<Record<string, unknown>>>([]);
+  const [vouchers, setVouchers] = useState<VoucherRecord[]>([]);
   const [packages, setPackages] = useState<AdminPackage[]>([]);
-  const [generated, setGenerated] = useState<Array<Record<string, unknown>>>([]);
+  const [generated, setGenerated] = useState<IssuedVoucher[]>([]);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [search, setSearch] = useState("");
-  const [filter, setFilter] = useState("all");
+  const [statusFilter, setStatusFilter] = useState("all");
+  const [packageFilter, setPackageFilter] = useState("all");
+
+  const [detail, setDetail] = useState<VoucherRecord | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [regenCard, setRegenCard] = useState<IssuedVoucher | null>(null);
+  const [smsPhone, setSmsPhone] = useState("");
 
   const loadAll = useCallback(async () => {
     setLoading(true);
@@ -1072,6 +1094,7 @@ export function VouchersPage() {
     const form = event.currentTarget;
     const values = new FormData(form);
     const expiresRaw = String(values.get("expiresAt") ?? "");
+    const usageLimitRaw = Number(values.get("usageLimit") || 1);
     setBusy(true);
     setError(null);
     setNotice(null);
@@ -1079,10 +1102,13 @@ export function VouchersPage() {
       const result = await generateAdminVouchers({
         packageId: String(values.get("packageId")),
         quantity: Number(values.get("quantity")),
+        usageLimit: Number.isFinite(usageLimitRaw) && usageLimitRaw >= 1 ? Math.floor(usageLimitRaw) : 1,
         expiresAt: expiresRaw ? new Date(`${expiresRaw}T23:59:59.999Z`).toISOString() : null,
       });
       setGenerated(result.vouchers);
-      setNotice(`${result.vouchers.length} unique voucher ${result.vouchers.length === 1 ? "code" : "codes"} generated.`);
+      setNotice(
+        `${result.vouchers.length} unique voucher ${result.vouchers.length === 1 ? "code" : "codes"} generated with signed QR login codes.`,
+      );
       form.reset();
       await loadAll();
     } catch (cause) {
@@ -1092,16 +1118,99 @@ export function VouchersPage() {
     }
   }
 
-  async function handleDisable(id: string) {
-    if (!window.confirm("Disable this voucher? Customers will not be able to redeem it.")) return;
+  async function openDetail(id: string) {
+    setDetailLoading(true);
+    setRegenCard(null);
+    setSmsPhone("");
+    setError(null);
+    try {
+      const res = await getAdminVoucherDetail(id);
+      setDetail(res.voucher);
+      setSmsPhone(res.voucher.customerPhone || "");
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Unable to load voucher details.");
+    } finally {
+      setDetailLoading(false);
+    }
+  }
+
+  async function handleRevoke(id: string) {
+    if (!window.confirm("Revoke this voucher and its QR login code? It will no longer authenticate.")) return;
     setBusy(true);
     setError(null);
     try {
-      await disableAdminVoucher(id);
-      setNotice("Voucher disabled.");
+      const res = await revokeAdminVoucher(id);
+      setNotice("Voucher revoked.");
+      if (detail && detail.id === id) setDetail(res.voucher);
       await loadAll();
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Unable to disable voucher.");
+      setError(cause instanceof Error ? cause.message : "Unable to revoke voucher.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleRegenerateQr(target: VoucherRecord) {
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await regenerateAdminVoucherQr(target.id);
+      setDetail(res.voucher);
+      setRegenCard({
+        id: res.voucher.id,
+        voucherCode: res.voucher.voucherCode || "—",
+        username: res.voucher.username || "—",
+        packageName: res.voucher.packageName || "Wi-Fi Package",
+        dataLimitBytes: res.voucher.dataLimitBytes ?? null,
+        durationSeconds: res.voucher.durationSeconds ?? null,
+        pricePesewas: res.voucher.pricePesewas,
+        currency: res.voucher.currency || "GHS",
+        expiresAt: res.voucher.expiresAt ?? null,
+        qrAvailable: true,
+        qrExpiresAt: res.qrExpiresAt,
+        qrLoginUrl: res.qrLoginUrl,
+        qrDataUrl: res.qrDataUrl,
+      });
+      setNotice("New signed QR code generated. The previous QR code is now invalidated.");
+      await loadAll();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Unable to regenerate QR code.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleRevokeQr(id: string) {
+    if (!window.confirm("Revoke the active QR login token for this voucher?")) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await revokeAdminVoucherQr(id);
+      setDetail(res.voucher);
+      setRegenCard(null);
+      setNotice("QR login code revoked.");
+      await loadAll();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Unable to revoke QR code.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleResendSms(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!detail) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await resendAdminVoucherSms(detail.id, smsPhone.trim());
+      setNotice(
+        res.sent
+          ? `Voucher information sent via SMS to ${res.recipientPhone}.`
+          : `SMS status: ${res.status} (${res.recipientPhone}).`,
+      );
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Unable to send voucher SMS.");
     } finally {
       setBusy(false);
     }
@@ -1110,11 +1219,19 @@ export function VouchersPage() {
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return vouchers.filter((v) => {
-      const matchSearch = !q || String(v.packageName ?? "").toLowerCase().includes(q) || String(v.id ?? "").toLowerCase().includes(q);
-      const matchFilter = filter === "all" || String(v.status) === filter;
-      return matchSearch && matchFilter;
+      const matchSearch =
+        !q ||
+        String(v.voucherCode ?? "").toLowerCase().includes(q) ||
+        String(v.username ?? "").toLowerCase().includes(q) ||
+        String(v.packageName ?? "").toLowerCase().includes(q) ||
+        String(v.customerPhone ?? "").toLowerCase().includes(q) ||
+        String(v.customerName ?? "").toLowerCase().includes(q) ||
+        String(v.id ?? "").toLowerCase().includes(q);
+      const matchStatus = statusFilter === "all" || String(v.status) === statusFilter;
+      const matchPkg = packageFilter === "all" || String(v.packageId) === packageFilter;
+      return matchSearch && matchStatus && matchPkg;
     });
-  }, [vouchers, search, filter]);
+  }, [vouchers, search, statusFilter, packageFilter]);
 
   const enabledPackages = packages.filter((p) => p.enabled);
 
@@ -1122,20 +1239,30 @@ export function VouchersPage() {
     <>
       <div className="xl-page-head xl-no-print">
         <div>
-          <h1>Vouchers</h1>
-          <p>Generate single codes or print batches for cash sales. Codes are created securely on the server.</p>
+          <h1>Vouchers &amp; QR Codes</h1>
+          <p>
+            Generate single or bulk vouchers with signed single-use QR login codes, track redemptions, and revoke or rotate access tokens.
+          </p>
         </div>
       </div>
 
-      {error && <div className="xl-notice xl-notice--error xl-no-print" role="alert"><div className="xl-notice-body"><AlertTriangle size={16} /><span>{error}</span></div></div>}
-      {notice && <div className="xl-notice xl-notice--ok xl-no-print" role="status"><div className="xl-notice-body"><CheckCircle2 size={16} /><span>{notice}</span></div></div>}
+      {error && (
+        <div className="xl-notice xl-notice--error xl-no-print" role="alert">
+          <div className="xl-notice-body"><AlertTriangle size={16} /><span>{error}</span></div>
+        </div>
+      )}
+      {notice && (
+        <div className="xl-notice xl-notice--ok xl-no-print" role="status">
+          <div className="xl-notice-body"><CheckCircle2 size={16} /><span>{notice}</span></div>
+        </div>
+      )}
 
       <form className="xl-panel xl-no-print" onSubmit={handleGenerate}>
         <div className="xl-panel-head">
           <h2>Generate vouchers</h2>
-          <span className="xl-panel-meta">Up to 100 per batch</span>
+          <span className="xl-panel-meta">Up to 100 per batch · includes QR login codes</span>
         </div>
-        <div className="xl-form-grid--3">
+        <div className="xl-form-grid--4">
           <div className="xl-field">
             <label htmlFor="xl-v-pkg">Package *</label>
             <select id="xl-v-pkg" name="packageId" className="xl-select" required disabled={enabledPackages.length === 0}>
@@ -1152,7 +1279,11 @@ export function VouchersPage() {
           </div>
           <div className="xl-field">
             <label htmlFor="xl-v-qty">Quantity *</label>
-            <input id="xl-v-qty" name="quantity" className="xl-input xl-tabular" type="number" min="1" max="100" defaultValue="10" required />
+            <input id="xl-v-qty" name="quantity" className="xl-input xl-tabular" type="number" min="1" max="100" defaultValue="1" required />
+          </div>
+          <div className="xl-field">
+            <label htmlFor="xl-v-limit">Usage limit</label>
+            <input id="xl-v-limit" name="usageLimit" className="xl-input xl-tabular" type="number" min="1" max="50" defaultValue="1" required />
           </div>
           <div className="xl-field">
             <label htmlFor="xl-v-exp">Expiry date (optional)</label>
@@ -1162,47 +1293,66 @@ export function VouchersPage() {
         <div className="xl-form-actions">
           <button type="submit" className="xl-btn xl-btn--primary" disabled={busy || enabledPackages.length === 0}>
             <Ticket size={15} aria-hidden="true" />
-            {busy ? "Generating…" : "Generate vouchers"}
+            {busy ? "Generating…" : "Generate vouchers & QR codes"}
           </button>
-          <span className="xl-help">Note: printable codes are shown once below. QR/barcode rendering is not installed in this build.</span>
+          <span className="xl-help">
+            Passwords are shown once below after generation. QR codes contain short-lived signed tokens, never plaintext passwords.
+          </span>
         </div>
       </form>
 
       {generated.length > 0 && (
-        <section className="xl-panel">
+        <section className="xl-panel xl-print-area">
           <div className="xl-panel-head xl-no-print">
             <div>
-              <h2>Generated codes ({generated.length})</h2>
-              <p>Print or download now — codes are hashed in the database for security.</p>
+              <h2>Generated vouchers ({generated.length})</h2>
+              <p>Download PDF, print, or export CSV now — passwords are hashed on save and cannot be retrieved later.</p>
             </div>
             <div className="xl-page-actions">
+              <button
+                type="button"
+                className="xl-btn xl-btn--sm"
+                onClick={() => downloadBulkVouchersPdf(generated)}
+              >
+                <Download size={14} aria-hidden="true" />
+                Download PDF sheet
+              </button>
               <button
                 type="button"
                 className="xl-btn xl-btn--sm"
                 onClick={() =>
                   downloadCsvFile(
                     "xlink-generated-vouchers.csv",
-                    ["Code", "Package"],
-                    generated.map((v) => [String(v.code ?? ""), String(v.packageName ?? "")]),
+                    ["Voucher Code", "Username", "Password", "Package", "Price (GHS)", "Data", "Validity", "Expires"],
+                    generated.map((v) => [
+                      String(v.voucherCode || v.code || ""),
+                      String(v.username || ""),
+                      String(v.password || ""),
+                      String(v.packageName || ""),
+                      (Number(v.pricePesewas || 0) / 100).toFixed(2),
+                      formatVoucherData(v.dataLimitBytes),
+                      formatVoucherDuration(v.durationSeconds),
+                      v.expiresAt ? formatDateTime(String(v.expiresAt)) : "On activation",
+                    ]),
                   )
                 }
               >
                 <Download size={14} aria-hidden="true" />
-                Download CSV
+                CSV
               </button>
               <button type="button" className="xl-btn xl-btn--sm xl-btn--primary" onClick={() => window.print()}>
                 <Printer size={14} aria-hidden="true" />
                 Print sheet
               </button>
+              <button type="button" className="xl-btn xl-btn--sm" onClick={() => setGenerated([])}>
+                <X size={14} aria-hidden="true" />
+                Dismiss
+              </button>
             </div>
           </div>
-          <div className="xl-voucher-grid">
+          <div className="xl-vcard-grid">
             {generated.map((v) => (
-              <div className="xl-voucher-card" key={String(v.id)}>
-                <span>XLINK Wi-Fi Voucher</span>
-                <strong>{String(v.code)}</strong>
-                <span>{String(v.packageName ?? "")}</span>
-              </div>
+              <VoucherCard key={v.id} voucher={v} compact />
             ))}
           </div>
         </section>
@@ -1211,8 +1361,26 @@ export function VouchersPage() {
       <div className="xl-toolbar xl-no-print">
         <div className="xl-search-wrap">
           <Search size={15} className="xl-search-icon" aria-hidden="true" />
-          <input className="xl-input xl-input--search" value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search by package" aria-label="Search vouchers" />
+          <input
+            className="xl-input xl-input--search"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Search code, username, customer, package"
+            aria-label="Search vouchers"
+          />
         </div>
+        <select
+          className="xl-select"
+          style={{ width: "auto", minWidth: 160 }}
+          value={packageFilter}
+          onChange={(e) => setPackageFilter(e.target.value)}
+          aria-label="Filter by package"
+        >
+          <option value="all">All packages</option>
+          {packages.map((p) => (
+            <option key={p.id} value={p.id}>{p.name}</option>
+          ))}
+        </select>
         <div className="xl-tabs" role="tablist" aria-label="Filter voucher status">
           {([
             ["all", "All"],
@@ -1220,9 +1388,17 @@ export function VouchersPage() {
             ["active", "Active"],
             ["used", "Redeemed"],
             ["expired", "Expired"],
-            ["disabled", "Disabled"],
+            ["revoked", "Revoked"],
+            ["exhausted", "Exhausted"],
           ] as const).map(([key, label]) => (
-            <button key={key} type="button" role="tab" aria-selected={filter === key} className={`xl-tab${filter === key ? " xl-tab--active" : ""}`} onClick={() => setFilter(key)}>
+            <button
+              key={key}
+              type="button"
+              role="tab"
+              aria-selected={statusFilter === key}
+              className={`xl-tab${statusFilter === key ? " xl-tab--active" : ""}`}
+              onClick={() => setStatusFilter(key)}
+            >
               {label}
             </button>
           ))}
@@ -1232,14 +1408,20 @@ export function VouchersPage() {
           className="xl-btn xl-btn--sm"
           onClick={() =>
             downloadCsvFile(
-              "xlink-vouchers.csv",
-              ["Package", "Status", "Uses", "Expires", "Created"],
+              "xlink-vouchers-report.csv",
+              ["Voucher Code", "Customer", "Username", "Package", "Price (GHS)", "Status", "Uses", "QR Status", "Created", "Redeemed", "Expires"],
               filtered.map((r) => [
+                String(r.voucherCode ?? "—"),
+                String(r.customerPhone || r.customerName || "—"),
+                String(r.username ?? "—"),
                 String(r.packageName ?? "—"),
+                (Number(r.pricePesewas || 0) / 100).toFixed(2),
                 String(r.status ?? ""),
                 `${String(r.usageCount ?? 0)}/${String(r.usageLimit ?? 1)}`,
-                r.expiresAt ? formatDateTime(String(r.expiresAt)) : "No expiry",
+                String(r.qrStatus ?? (r.qrAvailable ? "available" : "unavailable")),
                 formatDateTime(String(r.createdAt ?? "")),
+                r.redeemedAt ? formatDateTime(String(r.redeemedAt)) : "—",
+                r.expiresAt ? formatDateTime(String(r.expiresAt)) : "On activation",
               ]),
             )
           }
@@ -1259,40 +1441,70 @@ export function VouchersPage() {
         ) : filtered.length === 0 ? (
           <div className="xl-empty">
             <Ticket size={22} aria-hidden="true" />
-            <strong>No vouchers match your filter</strong>
-            <p>Generate a batch above to sell Wi-Fi access codes.</p>
+            <strong>No vouchers match your filters</strong>
+            <p>Generate a batch above or adjust your search and status filters.</p>
           </div>
         ) : (
           <div className="xl-table-wrap">
             <table className="xl-table">
               <thead>
                 <tr>
+                  <th>Voucher code</th>
+                  <th>Customer</th>
+                  <th>Username</th>
                   <th>Package</th>
-                  <th>Status</th>
-                  <th className="xl-num">Uses</th>
-                  <th>Expires</th>
+                  <th className="xl-num">Price</th>
                   <th>Created</th>
-                  <th>Action</th>
+                  <th>Redeemed</th>
+                  <th>Expires</th>
+                  <th>Status</th>
+                  <th>QR</th>
+                  <th>Actions</th>
                 </tr>
               </thead>
               <tbody>
                 {filtered.map((row) => (
-                  <tr key={String(row.id)}>
-                    <td><strong>{String(row.packageName ?? "—")}</strong></td>
+                  <tr key={row.id}>
+                    <td className="xl-mono"><strong>{row.voucherCode || "—"}</strong></td>
+                    <td>{row.customerPhone || row.customerName || "—"}</td>
+                    <td className="xl-mono">{row.username || "—"}</td>
+                    <td>{row.packageName || "—"}</td>
+                    <td className="xl-num xl-tabular">{formatGhs(row.pricePesewas || 0)}</td>
+                    <td>{formatDateTime(row.createdAt)}</td>
+                    <td>{row.redeemedAt ? formatDateTime(row.redeemedAt) : "—"}</td>
+                    <td>{row.expiresAt ? formatDateTime(row.expiresAt) : "On activation"}</td>
                     <td>
                       <span className={`xl-status xl-status--${statusTone(row.status)}`}>
                         {plainStatusLabel(row.status)}
                       </span>
                     </td>
-                    <td className="xl-num">{String(row.usageCount ?? 0)}/{String(row.usageLimit ?? 1)}</td>
-                    <td>{row.expiresAt ? formatDateTime(String(row.expiresAt)) : "No expiry"}</td>
-                    <td>{formatDateTime(String(row.createdAt ?? ""))}</td>
                     <td>
-                      {row.status !== "disabled" ? (
-                        <button type="button" className="xl-btn xl-btn--sm xl-btn--danger" disabled={busy} onClick={() => void handleDisable(String(row.id))}>
-                          Disable
+                      <span className={`xl-status xl-status--${row.qrAvailable ? "ok" : row.qrRevoked ? "bad" : "neutral"}`}>
+                        {row.qrAvailable ? "Ready" : row.qrStatus ? plainStatusLabel(row.qrStatus) : "Off"}
+                      </span>
+                    </td>
+                    <td>
+                      <div className="xl-table-actions">
+                        <button
+                          type="button"
+                          className="xl-btn xl-btn--sm"
+                          disabled={detailLoading}
+                          onClick={() => void openDetail(row.id)}
+                        >
+                          <Eye size={13} aria-hidden="true" />
+                          View
                         </button>
-                      ) : "—"}
+                        {!["revoked", "disabled"].includes(row.status) && (
+                          <button
+                            type="button"
+                            className="xl-btn xl-btn--sm xl-btn--danger"
+                            disabled={busy}
+                            onClick={() => void handleRevoke(row.id)}
+                          >
+                            Revoke
+                          </button>
+                        )}
+                      </div>
                     </td>
                   </tr>
                 ))}
@@ -1301,6 +1513,141 @@ export function VouchersPage() {
           </div>
         )}
       </section>
+
+      {detail && (
+        <div className="xl-modal-backdrop xl-no-print" onMouseDown={() => setDetail(null)}>
+          <div
+            className="xl-modal xl-modal--wide"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="xl-voucher-detail-title"
+            onMouseDown={(e) => e.stopPropagation()}
+          >
+            <div className="xl-modal-head">
+              <div>
+                <h2 id="xl-voucher-detail-title">Voucher {detail.voucherCode || detail.id}</h2>
+                <p>No password hashes or stored credentials are displayed. Use customer recovery for lost passwords.</p>
+              </div>
+              <button type="button" className="xl-btn xl-btn--sm" onClick={() => setDetail(null)} aria-label="Close">
+                <X size={16} />
+              </button>
+            </div>
+
+            <div className="xl-modal-body">
+              <div className="xl-detail-grid">
+                <div><span>Status</span><strong className={`xl-status xl-status--${statusTone(detail.status)}`}>{plainStatusLabel(detail.status)}</strong></div>
+                <div><span>Package</span><strong>{detail.packageName || "—"}</strong></div>
+                <div><span>Username</span><strong className="xl-mono">{detail.username || "—"}</strong></div>
+                <div><span>Price</span><strong>{formatGhs(detail.pricePesewas || 0)}</strong></div>
+                <div><span>Data</span><strong>{formatVoucherData(detail.dataLimitBytes)}</strong></div>
+                <div><span>Validity</span><strong>{formatVoucherDuration(detail.durationSeconds)}</strong></div>
+                <div><span>Customer</span><strong>{detail.customerPhone || detail.customerName || "Unassigned"}</strong></div>
+                <div><span>Uses</span><strong>{detail.usageCount}/{detail.usageLimit}</strong></div>
+                <div><span>QR Status</span><strong>{detail.qrAvailable ? `Active (v${detail.qrTokenVersion ?? 1})` : plainStatusLabel(detail.qrStatus || "unavailable")}</strong></div>
+                <div><span>QR Expires</span><strong>{detail.qrExpiresAt ? formatDateTime(detail.qrExpiresAt) : "—"}</strong></div>
+              </div>
+
+              <div className="xl-detail-actions">
+                {!["disabled", "revoked", "expired", "exhausted"].includes(detail.status) && (
+                  <button
+                    type="button"
+                    className="xl-btn xl-btn--primary xl-btn--sm"
+                    disabled={busy}
+                    onClick={() => void handleRegenerateQr(detail)}
+                  >
+                    <RefreshCw size={14} aria-hidden="true" />
+                    Regenerate QR code
+                  </button>
+                )}
+                {detail.qrAvailable && (
+                  <button
+                    type="button"
+                    className="xl-btn xl-btn--sm"
+                    disabled={busy}
+                    onClick={() => void handleRevokeQr(detail.id)}
+                  >
+                    <ShieldOff size={14} aria-hidden="true" />
+                    Revoke QR
+                  </button>
+                )}
+                {!["revoked", "disabled"].includes(detail.status) && (
+                  <button
+                    type="button"
+                    className="xl-btn xl-btn--danger xl-btn--sm"
+                    disabled={busy}
+                    onClick={() => void handleRevoke(detail.id)}
+                  >
+                    Revoke voucher
+                  </button>
+                )}
+              </div>
+
+              {regenCard && (
+                <div className="xl-regen-wrap">
+                  <p className="xl-help"><QrCode size={14} aria-hidden="true" /> Freshly signed single-use QR card:</p>
+                  <VoucherCard voucher={regenCard} />
+                </div>
+              )}
+
+              <form className="xl-sms-resend-row" onSubmit={handleResendSms}>
+                <div className="xl-field" style={{ flex: 1 }}>
+                  <label htmlFor="xl-v-sms-phone">Resend voucher info via SMS</label>
+                  <input
+                    id="xl-v-sms-phone"
+                    className="xl-input"
+                    type="tel"
+                    placeholder="024 123 4567"
+                    value={smsPhone}
+                    onChange={(e) => setSmsPhone(e.target.value)}
+                  />
+                </div>
+                <button
+                  type="submit"
+                  className="xl-btn xl-btn--sm"
+                  disabled={busy || !smsPhone.trim() || ["disabled", "revoked", "expired", "exhausted"].includes(detail.status)}
+                >
+                  <Send size={14} aria-hidden="true" />
+                  Send SMS
+                </button>
+              </form>
+
+              <div className="xl-attempts-section">
+                <h3>Redemption &amp; sign-in attempts</h3>
+                {!detail.redemptionAttempts || detail.redemptionAttempts.length === 0 ? (
+                  <p className="xl-help">No redemption attempts recorded yet.</p>
+                ) : (
+                  <div className="xl-table-wrap">
+                    <table className="xl-table">
+                      <thead>
+                        <tr>
+                          <th>Time</th>
+                          <th>Method</th>
+                          <th>Outcome</th>
+                          <th>Reason</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {detail.redemptionAttempts.slice().reverse().map((attempt, idx) => (
+                          <tr key={`${attempt.attemptedAt}-${idx}`}>
+                            <td>{formatDateTime(attempt.attemptedAt)}</td>
+                            <td>{attempt.method}</td>
+                            <td>
+                              <span className={`xl-status xl-status--${attempt.outcome === "success" ? "ok" : "bad"}`}>
+                                {attempt.outcome}
+                              </span>
+                            </td>
+                            <td>{attempt.reason}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </>
   );
 }

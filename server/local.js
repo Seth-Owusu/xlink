@@ -8,6 +8,7 @@ export function createLocalRouter({
   userRepository,
   customerAuthService = null,
   credentialSmsQueue = null,
+  voucherService = null,
 }) {
   const router = express.Router();
   const requireLocalAdmin = requireAdmin(userRepository);
@@ -55,8 +56,35 @@ export function createLocalRouter({
           // Do not fail a completed purchase if credential SMS cannot be sent
         }
       }
+      let voucher = null;
+      if (voucherService?.issueVoucherForPurchase) {
+        try {
+          const originHeader = request.get("origin");
+          const forwardedHost = request.get("x-forwarded-host")?.split(",")[0]?.trim();
+          const host = forwardedHost || request.get("host");
+          const proto = request.get("x-forwarded-proto")?.split(",")[0]?.trim() || request.protocol || "https";
+          const origin = originHeader && /^https?:\/\//i.test(originHeader)
+            ? originHeader.replace(/\/+$/, "")
+            : host
+              ? `${proto}://${host}`
+              : "";
+          voucher = await voucherService.issueVoucherForPurchase({
+            customerId: result.customerId,
+            transactionId: result.transactionId,
+            hotspotAccountId: result.hotspotAccountId,
+            packageId: result.packageId || packageId,
+            credentials: { username: result.username, password: result.password },
+            amountPesewas: result.amountPesewas,
+            expiresAt: result.expiresAt,
+            origin,
+          });
+        } catch {
+          // Do not fail completed purchase if QR voucher rendering hits an unexpected error
+        }
+      }
       response.status(201).json({
         ...result,
+        ...(voucher ? { voucher: { ...voucher, password: result.password } } : {}),
         mode: "local-simulation",
         accountProvisioned,
         credentialsSmsStatus,

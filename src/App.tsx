@@ -14,6 +14,7 @@ import {
   EyeOff,
   FileText,
   Headphones,
+  KeyRound,
   LayoutDashboard,
   LogIn,
   Menu,
@@ -21,6 +22,7 @@ import {
   Network,
   Package,
   Plus,
+  QrCode,
   Router as RouterIcon,
   Settings,
   ShieldCheck,
@@ -51,6 +53,17 @@ import {
 import { SmsPage } from "./admin/SmsPage";
 import { CustomerLoginPage } from "./customerPortal/CustomerLoginPage";
 import { CustomerPortalPage } from "./customerPortal/CustomerPortalPage";
+import {
+  extractQrTokenFromScan,
+  formatVoucherData,
+  formatVoucherDuration,
+  loginWithQrToken,
+  loginWithVoucherCode,
+  loginWithVoucherCredentials,
+  type VoucherAuthResult,
+} from "./voucherApi";
+import { QrScanner } from "./voucher/QrScanner";
+import { VoucherCard } from "./voucher/VoucherCard";
 import {
   exchangeAutoConnectToken,
   fetchPackages,
@@ -88,7 +101,6 @@ import {
   disableLocalPromotion,
   disableLocalStaff,
   disableLocalVoucher,
-  getLocalCustomerAccess,
   getLocalWorkspace,
   isLocalSimulationEnabled,
   updateLocalSettings,
@@ -887,9 +899,15 @@ function PurchaseNotice({
         {purchase ? (
           <div className="local-purchase-result" role="status">
             <p>{t("receipt.subtitle")}</p>
-            <CopyableCredential label={t("receipt.username")} value={purchase.username} />
-            <CopyableCredential label={t("receipt.password")} value={purchase.password} />
-            <CopyableLogin username={purchase.username} password={purchase.password} />
+            {purchase.voucher ? (
+              <VoucherCard voucher={{ ...purchase.voucher, password: purchase.password }} />
+            ) : (
+              <>
+                <CopyableCredential label={t("receipt.username")} value={purchase.username} />
+                <CopyableCredential label={t("receipt.password")} value={purchase.password} />
+                <CopyableLogin username={purchase.username} password={purchase.password} />
+              </>
+            )}
             <p>{t("purchase.phoneLabel")}: {purchase.phoneNumber}</p>
             <p>{t("receipt.reference")}: {purchase.reference}</p>
             <p>{t("receipt.expires")}: {formatDateTime(purchase.expiresAt)}</p>
@@ -924,28 +942,90 @@ function PurchaseNotice({
 function LoginPage() {
   const { t, formatDateTime } = useLanguage();
   const [localMode, setLocalMode] = useState(false);
-  const [loadingMode, setLoadingMode] = useState(true);
+  const [tab, setTab] = useState<"voucher" | "credentials" | "qr">("voucher");
+  const [voucherCode, setVoucherCode] = useState("");
+  const [voucherPassword, setVoucherPassword] = useState("");
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
-  const [accounts, setAccounts] = useState<Array<{ packageName: string; expiresAt: string }>>([]);
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [authResult, setAuthResult] = useState<VoucherAuthResult | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
-    isLocalSimulationEnabled()
-      .then(setLocalMode)
-      .catch((cause) => setError(cause instanceof Error ? cause.message : t("login.errorFallback")))
-      .finally(() => setLoadingMode(false));
+    isLocalSimulationEnabled().then(setLocalMode).catch(() => {});
+  }, []);
+
+  const readHotspotChapContext = () => {
+    try {
+      const raw = window.sessionStorage.getItem(hotspotLoginContextKey);
+      if (!raw) return {};
+      const parsed = JSON.parse(raw) as { chapId?: string; chapChallenge?: string };
+      if (parsed?.chapId && parsed?.chapChallenge) {
+        return { chapId: parsed.chapId, chapChallenge: parsed.chapChallenge };
+      }
+    } catch {
+      // ignore invalid session storage
+    }
+    return {};
+  };
+
+  const handleQrDecoded = useCallback(async (rawScan: string) => {
+    const token = extractQrTokenFromScan(rawScan);
+    if (!token) {
+      setError("This QR code does not contain a valid XLINK login token.");
+      return;
+    }
+    setSubmitting(true);
+    setError(null);
+    setAuthResult(null);
+    setStatusMessage("Validating QR login code…");
+    try {
+      const result = await loginWithQrToken(token);
+      setAuthResult(result);
+      setStatusMessage(
+        result.routerConfirmed
+          ? "Connected! MikroTik confirmed your hotspot session."
+          : result.routerNotice || "Voucher authenticated and session started.",
+      );
+    } catch (cause) {
+      setStatusMessage(null);
+      setError(cause instanceof Error ? cause.message : t("login.errorFallback"));
+    } finally {
+      setSubmitting(false);
+    }
   }, [t]);
 
-  async function handleAccess(event: FormEvent<HTMLFormElement>) {
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const qrParam = params.get("qr");
+    if (qrParam) {
+      params.delete("qr");
+      const cleanUrl = `${window.location.pathname}${params.toString() ? `?${params.toString()}` : ""}${window.location.hash}`;
+      window.history.replaceState({}, document.title, cleanUrl);
+      setTab("qr");
+      void handleQrDecoded(qrParam);
+    }
+  }, [handleQrDecoded]);
+
+  async function handleVoucherSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setSubmitting(true);
     setError(null);
-    setAccounts([]);
+    setStatusMessage(null);
+    setAuthResult(null);
     try {
-      const result = await getLocalCustomerAccess(username, password);
-      setAccounts(result.accounts);
+      const result = await loginWithVoucherCode({
+        voucherCode: voucherCode.trim(),
+        password: voucherPassword.trim(),
+        ...readHotspotChapContext(),
+      });
+      setAuthResult(result);
+      setStatusMessage(
+        result.routerConfirmed
+          ? "Connected! MikroTik confirmed your hotspot session."
+          : result.routerNotice || "Voucher authenticated and session started.",
+      );
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : t("login.errorFallback"));
     } finally {
@@ -953,36 +1033,212 @@ function LoginPage() {
     }
   }
 
+  async function handleCredentialsSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setSubmitting(true);
+    setError(null);
+    setStatusMessage(null);
+    setAuthResult(null);
+    try {
+      const result = await loginWithVoucherCredentials({
+        username: username.trim(),
+        password: password.trim(),
+        ...readHotspotChapContext(),
+      });
+      setAuthResult(result);
+      setStatusMessage(
+        result.routerConfirmed
+          ? "Connected! MikroTik confirmed your hotspot session."
+          : result.routerNotice || "Signed in successfully.",
+      );
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : t("login.errorFallback"));
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  function switchTab(next: "voucher" | "credentials" | "qr") {
+    setTab(next);
+    setError(null);
+    setStatusMessage(null);
+  }
+
   return (
     <div className="info-page login-page">
       <SiteHeader />
       <main className="unavailable-page">
-        <div>
+        <div className="xl-hotspot-login-wrap">
           <p className="eyebrow"><span /> {t("login.eyebrow").toUpperCase()}</p>
           <h1>{t("login.title")}</h1>
-          {loadingMode ? <p role="status">{t("packages.loading")}</p> : localMode ? (
-            <section className="customer-access-panel">
-              <p className="local-mode-notice">{t("login.localNotice")}</p>
-              <form className="local-checkout-form" onSubmit={handleAccess}>
-                <label>{t("login.usernameLabel")}<input autoComplete="username" placeholder={t("login.usernamePlaceholder")} value={username} onChange={(event) => setUsername(event.target.value.toUpperCase())} minLength={8} maxLength={8} pattern="[A-Z0-9]{8}" required /></label>
-                <label>{t("login.passwordLabel")}<input type="password" autoComplete="current-password" placeholder={t("login.passwordPlaceholder")} value={password} onChange={(event) => setPassword(event.target.value.toUpperCase())} minLength={8} maxLength={16} pattern="[A-Z0-9]{8,16}" required /></label>
-                <button className="purchase-button" type="submit" disabled={submitting}>{submitting ? t("login.checking") : t("login.submit")}</button>
-                {accounts.length > 0 && (
-                  <div role="status">
-                    {accounts.map((account) => (
-                      <p key={`${account.packageName}-${account.expiresAt}`}>
-                        <strong>{account.packageName}</strong> — {t("login.expiresAt")}: {formatDateTime(account.expiresAt)}
-                      </p>
-                    ))}
+          <p className="xl-hotspot-subtitle">
+            Connect to XLINK Wi-Fi using your voucher code, username &amp; password, or by scanning the QR code on your voucher.
+          </p>
+
+          <section className="customer-access-panel xl-hotspot-card">
+            {localMode && <p className="local-mode-notice">{t("login.localNotice")}</p>}
+
+            <div className="xl-login-tabs" role="tablist" aria-label="Sign-in methods">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === "voucher"}
+                className={`xl-login-tab${tab === "voucher" ? " is-active" : ""}`}
+                onClick={() => switchTab("voucher")}
+              >
+                <Ticket size={15} aria-hidden="true" />
+                <span>Voucher</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === "credentials"}
+                className={`xl-login-tab${tab === "credentials" ? " is-active" : ""}`}
+                onClick={() => switchTab("credentials")}
+              >
+                <KeyRound size={15} aria-hidden="true" />
+                <span>Username</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === "qr"}
+                className={`xl-login-tab${tab === "qr" ? " is-active" : ""}`}
+                onClick={() => switchTab("qr")}
+              >
+                <QrCode size={15} aria-hidden="true" />
+                <span>Scan QR</span>
+              </button>
+            </div>
+
+            {error && <p className="admin-feedback admin-feedback--error" role="alert">{error}</p>}
+            {statusMessage && !error && (
+              <p className="xl-hotspot-status" role="status">{statusMessage}</p>
+            )}
+
+            {authResult && (
+              <div className="xl-hotspot-success" role="status">
+                <strong>Access verified</strong>
+                <dl className="xl-hotspot-summary">
+                  {authResult.voucher?.packageName || authResult.account?.packageName ? (
+                    <div>
+                      <dt>Package</dt>
+                      <dd>{authResult.voucher?.packageName || authResult.account?.packageName}</dd>
+                    </div>
+                  ) : null}
+                  {authResult.voucher?.voucherCode ? (
+                    <div>
+                      <dt>Voucher code</dt>
+                      <dd>{authResult.voucher.voucherCode}</dd>
+                    </div>
+                  ) : null}
+                  {authResult.account?.username || authResult.voucher?.username ? (
+                    <div>
+                      <dt>Username</dt>
+                      <dd>{authResult.account?.username || authResult.voucher?.username}</dd>
+                    </div>
+                  ) : null}
+                  {authResult.voucher?.dataLimitBytes !== undefined ? (
+                    <div>
+                      <dt>Allowance</dt>
+                      <dd>{formatVoucherData(authResult.voucher.dataLimitBytes)}</dd>
+                    </div>
+                  ) : null}
+                  {authResult.voucher?.durationSeconds ? (
+                    <div>
+                      <dt>Validity</dt>
+                      <dd>{formatVoucherDuration(authResult.voucher.durationSeconds)}</dd>
+                    </div>
+                  ) : null}
+                  {authResult.account?.expiresAt || authResult.voucher?.expiresAt ? (
+                    <div>
+                      <dt>Expires</dt>
+                      <dd>{formatDateTime(String(authResult.account?.expiresAt || authResult.voucher?.expiresAt))}</dd>
+                    </div>
+                  ) : null}
+                  <div>
+                    <dt>Router status</dt>
+                    <dd>{authResult.routerConfirmed ? "Confirmed by MikroTik" : "Pending router / local test"}</dd>
                   </div>
-                )}
+                </dl>
+                <div className="xl-hotspot-success-actions">
+                  <Link className="purchase-button" to="/portal">
+                    Open Customer Portal <ArrowRight size={16} />
+                  </Link>
+                </div>
+              </div>
+            )}
+
+            {!authResult && tab === "voucher" && (
+              <form className="local-checkout-form" onSubmit={handleVoucherSubmit}>
+                <label>
+                  Voucher code
+                  <input
+                    autoComplete="off"
+                    placeholder="XL-XXXX-XXXX"
+                    value={voucherCode}
+                    onChange={(event) => setVoucherCode(event.target.value.toUpperCase())}
+                    required
+                  />
+                </label>
+                <label>
+                  {t("login.passwordLabel")}
+                  <input
+                    type="password"
+                    autoComplete="current-password"
+                    placeholder="Enter voucher password"
+                    value={voucherPassword}
+                    onChange={(event) => setVoucherPassword(event.target.value)}
+                    required
+                  />
+                </label>
+                <button className="purchase-button" type="submit" disabled={submitting}>
+                  {submitting ? "Connecting…" : "Connect"}
+                </button>
               </form>
-              {error && <p className="admin-feedback admin-feedback--error" role="alert">{error}</p>}
-            </section>
-          ) : (
-            <p>{error ?? t("login.subtitle")}</p>
-          )}
-          <Link className="purchase-button unavailable-back" to="/">{t("return.backHome")} <ArrowRight size={18} /></Link>
+            )}
+
+            {!authResult && tab === "credentials" && (
+              <form className="local-checkout-form" onSubmit={handleCredentialsSubmit}>
+                <label>
+                  {t("login.usernameLabel")}
+                  <input
+                    autoComplete="username"
+                    placeholder="Enter username"
+                    value={username}
+                    onChange={(event) => setUsername(event.target.value)}
+                    required
+                  />
+                </label>
+                <label>
+                  {t("login.passwordLabel")}
+                  <input
+                    type="password"
+                    autoComplete="current-password"
+                    placeholder="Enter password"
+                    value={password}
+                    onChange={(event) => setPassword(event.target.value)}
+                    required
+                  />
+                </label>
+                <button className="purchase-button" type="submit" disabled={submitting}>
+                  {submitting ? "Connecting…" : "Connect"}
+                </button>
+              </form>
+            )}
+
+            {!authResult && tab === "qr" && (
+              <QrScanner
+                busy={submitting}
+                onScan={(decoded) => void handleQrDecoded(decoded)}
+                onManualFallback={() => switchTab("voucher")}
+              />
+            )}
+          </section>
+
+          <Link className="purchase-button unavailable-back" to="/">
+            {t("return.backHome")} <ArrowRight size={18} />
+          </Link>
         </div>
       </main>
     </div>

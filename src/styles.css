@@ -8788,3 +8788,485 @@ a:focus-visible {
     font-size: 16.5px;
   }
 }
+
+/* =========================================================================
+ * VOUCHER CARD, QR SCANNER & UNIFIED HOTSPOT LOGIN
+ * ========================================================================= */
+.xl-hotspot-login-wrap {
+  width: 100%;
+  max-width: 520px;
+  margin: 0 auto;
+}
+
+.xl-hotspot-subtitle {
+  margin: 8px 0 18px;
+  color: #475569;
+  font-size: 14.5px;
+  line-height: 1.5;
+}
+
+.xl-hotspot-card {
+  width: 100%;
+  text-align: left;
+  padding: 20px;
+  border-radius: 16px;
+  border: 1px solid #e2e8f0;
+  background: #ffffff;
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.08);
+}
+
+.xl-login-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  padding: 4px;
+  margin-bottom: 16px;
+  border-radius: 12px;
+  background: #f1f5f9;
+}
+
+.xl-login-tab {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 38px;
+  padding: 0 10px;
+  border: none;
+  border-radius: 9px;
+  background: transparent;
+  color: #475569;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease, box-shadow 140ms ease;
+}
+
+.xl-login-tab.is-active {
+  background: #ffffff;
+  color: #0f172a;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.12);
+}
+
+.xl-hotspot-status {
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid #bae6fd;
+  background: #f0f9ff;
+  color: #0c4a6e;
+  font-size: 13px;
+}
+
+.xl-hotspot-success {
+  display: grid;
+  gap: 12px;
+  padding: 14px;
+  border-radius: 12px;
+  border: 1px solid #a7f3d0;
+  background: #ecfdf5;
+  color: #064e3b;
+}
+
+.xl-hotspot-summary {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin: 0;
+}
+
+.xl-hotspot-summary dt {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  color: #047857;
+}
+
+.xl-hotspot-summary dd {
+  margin: 2px 0 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: #064e3b;
+}
+
+.xl-hotspot-success-actions {
+  display: flex;
+  justify-content: flex-start;
+}
+
+/* QR Camera Scanner */
+.xl-qr-scanner {
+  display: grid;
+  gap: 12px;
+}
+
+.xl-qr-viewport {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 4 / 3;
+  overflow: hidden;
+  border-radius: 14px;
+  background: #0f172a;
+  border: 1px solid #cbd5e1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.xl-qr-video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  opacity: 0;
+  transition: opacity 160ms ease;
+}
+
+.xl-qr-video.is-active {
+  opacity: 1;
+}
+
+.xl-qr-canvas {
+  display: none;
+}
+
+.xl-qr-placeholder {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 20px;
+  text-align: center;
+  color: #e2e8f0;
+  font-size: 13.5px;
+  line-height: 1.45;
+  max-width: 300px;
+}
+
+.xl-qr-reticle {
+  position: relative;
+  z-index: 2;
+  width: 62%;
+  aspect-ratio: 1;
+  box-shadow: 0 0 0 9999px rgba(15, 23, 42, 0.35);
+  border-radius: 8px;
+}
+
+.xl-qr-corner {
+  position: absolute;
+  width: 24px;
+  height: 24px;
+  border-color: #14b8a6;
+  border-style: solid;
+  border-width: 0;
+}
+
+.xl-qr-corner--tl { top: -2px; left: -2px; border-top-width: 3px; border-left-width: 3px; border-top-left-radius: 6px; }
+.xl-qr-corner--tr { top: -2px; right: -2px; border-top-width: 3px; border-right-width: 3px; border-top-right-radius: 6px; }
+.xl-qr-corner--bl { bottom: -2px; left: -2px; border-bottom-width: 3px; border-left-width: 3px; border-bottom-left-radius: 6px; }
+.xl-qr-corner--br { bottom: -2px; right: -2px; border-bottom-width: 3px; border-right-width: 3px; border-bottom-right-radius: 6px; }
+
+.xl-qr-scanline {
+  position: absolute;
+  left: 6%;
+  right: 6%;
+  height: 2px;
+  background: #2dd4bf;
+  box-shadow: 0 0 10px #14b8a6;
+  animation: xl-scan 2s ease-in-out infinite;
+}
+
+@keyframes xl-scan {
+  0%, 100% { top: 8%; }
+  50% { top: 90%; }
+}
+
+.xl-qr-spin {
+  animation: xl-spin 1s linear infinite;
+}
+
+@keyframes xl-spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+.xl-qr-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: center;
+}
+
+.xl-qr-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-height: 40px;
+  padding: 0 14px;
+  border-radius: 10px;
+  font-size: 13.5px;
+  font-weight: 600;
+  cursor: pointer;
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  color: #0f172a;
+}
+
+.xl-qr-btn--primary {
+  background: #0f172a;
+  border-color: #0f172a;
+  color: #ffffff;
+}
+
+.xl-qr-btn--secondary {
+  background: #f8fafc;
+  color: #0f172a;
+}
+
+.xl-qr-btn--ghost {
+  background: transparent;
+  border-color: transparent;
+  color: #0f766e;
+}
+
+.xl-qr-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+/* Reusable Printable Voucher Card */
+.xl-vcard {
+  border: 1px solid #cbd5e1;
+  border-radius: 14px;
+  overflow: hidden;
+  background: #ffffff;
+  color: #0f172a;
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.06);
+  break-inside: avoid;
+}
+
+.xl-vcard-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  background: #0f172a;
+  color: #ffffff;
+}
+
+.xl-vcard-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.xl-vcard-brand-name {
+  display: block;
+  font-size: 14px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+}
+
+.xl-vcard-brand-sub {
+  display: block;
+  font-size: 11px;
+  color: #cbd5e1;
+}
+
+.xl-vcard-price {
+  font-size: 15px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.xl-vcard-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 136px;
+  gap: 14px;
+  padding: 14px 16px;
+  align-items: start;
+}
+
+.xl-vcard-package {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
+  color: #0f172a;
+}
+
+.xl-vcard-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+  font-size: 12px;
+  color: #475569;
+}
+
+.xl-vcard-code-box {
+  margin-top: 12px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid #cbd5e1;
+  background: #f8fafc;
+}
+
+.xl-vcard-label {
+  display: block;
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: #64748b;
+}
+
+.xl-vcard-code {
+  display: block;
+  margin-top: 2px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 17px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  color: #0f172a;
+}
+
+.xl-vcard-creds {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin: 10px 0 0;
+}
+
+.xl-vcard-creds dt {
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: #64748b;
+}
+
+.xl-vcard-creds dd {
+  margin: 2px 0 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 13px;
+  font-weight: 700;
+  word-break: break-all;
+}
+
+.xl-vcard-expiry {
+  margin: 10px 0 0;
+  font-size: 11.5px;
+  color: #475569;
+}
+
+.xl-vcard-qr-col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+}
+
+.xl-vcard-qr-frame {
+  width: 126px;
+  height: 126px;
+  padding: 6px;
+  border-radius: 10px;
+  border: 1px solid #e2e8f0;
+  background: #ffffff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.xl-vcard-qr-img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.xl-vcard-qr-placeholder {
+  font-size: 11px;
+  color: #94a3b8;
+}
+
+.xl-vcard-qr-caption {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 6px;
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #334155;
+}
+
+.xl-vcard-qr-exp {
+  margin-top: 2px;
+  font-size: 10px;
+  color: #64748b;
+}
+
+.xl-vcard-footer {
+  padding: 10px 16px 12px;
+  border-top: 1px solid #e2e8f0;
+  background: #f8fafc;
+}
+
+.xl-vcard-instructions {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: #475569;
+}
+
+.xl-vcard-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.xl-vcard-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 0 11px;
+  border-radius: 8px;
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  color: #0f172a;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.xl-vcard-btn--primary {
+  background: #0f172a;
+  border-color: #0f172a;
+  color: #ffffff;
+}
+
+@media (max-width: 520px) {
+  .xl-vcard-body {
+    grid-template-columns: 1fr;
+  }
+  .xl-vcard-qr-col {
+    order: -1;
+  }
+  .xl-hotspot-summary {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media print {
+  .no-print {
+    display: none !important;
+  }
+}

@@ -37,6 +37,8 @@ import { createSmsService } from "./smsService.js";
 import { createCustomerAuthService } from "./customerAuth.js";
 import { createCredentialSmsQueue } from "./credentialSmsQueue.js";
 import { createUsageAccountingService } from "./usageAccounting.js";
+import { Voucher } from "./models/Voucher.js";
+import { createVoucherService } from "./voucherService.js";
 import {
   createMongoConnectorNonceRepository,
   createMongoRouterCommandRepository,
@@ -365,6 +367,18 @@ try {
     smsService,
     getSettings: loadSettingsForServices,
   });
+  const voucherService = createVoucherService({
+    signingSecret: process.env.QR_TOKEN_SECRET || sessionSecret,
+    portalBaseUrl: config.publicApiUrl || "",
+    devStorage: storage ?? null,
+    isDbReady: () => hasMongoConnection && mongoose.connection.readyState === 1,
+    accessProvisioning,
+    customerAuthService,
+    smsService,
+    notificationService,
+    getSettings: loadSettingsForServices,
+    paymentRouterId: config.routerConnectorRouterId,
+  });
 
   if (hasMongoConnection) {
     await Promise.all([
@@ -377,6 +391,7 @@ try {
       UsageBucket.createIndexes(),
       CustomerNotification.createIndexes(),
       CredentialSmsJob.createIndexes(),
+      Voucher.createIndexes(),
     ]).catch((indexErr) => {
       console.warn("Could not ensure notification/SMS/customer portal indexes.", {
         message: indexErr instanceof Error ? indexErr.message : String(indexErr),
@@ -412,6 +427,7 @@ try {
     customerAuthService,
     credentialSmsQueue,
     usageAccountingService,
+    voucherService,
     liveMonitorService,
     routerConnectorRouter,
     routerGatewayAgentRouter,

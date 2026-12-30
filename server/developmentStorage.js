@@ -326,12 +326,16 @@ export function createDevelopmentStorage({ email, passwordHash }) {
       username: loginCredentials.username,
       password: loginCredentials.password,
       reference,
+      packageId: String(plan._id),
       packageName: plan.name,
       amountPesewas,
       originalAmountPesewas: plan.pricePesewas,
       expiresAt,
       phoneNumber,
       preferredLanguage,
+      customerId: customer?._id ?? null,
+      transactionId: transaction._id,
+      hotspotAccountId: account._id,
     };
   }
 
@@ -1538,47 +1542,365 @@ export function createDevelopmentStorage({ email, passwordHash }) {
         };
       },
       getVouchers() {
-        return {
-          vouchers: [...vouchers.values()].map((v) => ({
-            id: String(v.username),
-            packageName: packages.get(v.packageId)?.name || null,
-            status: v.disabled
-              ? "disabled"
-              : v.usedAt
-                ? "used"
-                : v.expiresAt && new Date(v.expiresAt) < new Date()
-                  ? "expired"
-                  : "unused",
-            usageCount: v.usedAt ? 1 : 0,
-            usageLimit: 1,
-            expiresAt: v.expiresAt,
-            createdAt: v.createdAt || new Date(),
-          })),
+        return { vouchers: this.listRichVouchers(new Date()) };
+      },
+      createUniqueVoucherCode() {
+        const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+        let code;
+        do {
+          let body = "";
+          for (let i = 0; i < 8; i += 1) {
+            body += alphabet[randomBytes(1)[0] % alphabet.length];
+          }
+          code = `XL-${body.slice(0, 4)}-${body.slice(4, 8)}`;
+        } while (vouchers.has(code));
+        return code;
+      },
+      insertVoucherRecord(record) {
+        const id = randomBytes(12).toString("hex");
+        const entry = {
+          ...record,
+          _id: id,
+          id,
+          redemptions: [],
+          redemptionAttempts: [],
+          usedAt: record.source === "purchase" ? (record.redeemedAt ?? new Date()) : null,
         };
+        vouchers.set(record.voucherCode, entry);
+        return copy(entry);
+      },
+      findRawVoucherById(id) {
+        for (const v of vouchers.values()) {
+          if (String(v._id ?? v.id ?? v.username) === String(id)) return copy(v);
+        }
+        return null;
+      },
+      getRawVoucherById(id) {
+        return this.findRawVoucherById(id);
+      },
+      findRawVoucherByCode(code) {
+        const target = String(code ?? "").trim().toUpperCase();
+        const compact = target.replace(/[^A-Z0-9]/g, "");
+        for (const v of vouchers.values()) {
+          const vc = String(v.voucherCode ?? v.username ?? "").toUpperCase();
+          if (vc === target || vc.replace(/[^A-Z0-9]/g, "") === compact) {
+            const acct = v.hotspotAccountId
+              ? accounts.find((a) => String(a._id) === String(v.hotspotAccountId))
+              : null;
+            return {
+              ...copy(v),
+              accountStatus: acct
+                ? acct.accessStatus === "active" && acct.dataLimitBytes != null && acct.totalBytes >= acct.dataLimitBytes
+                  ? "exhausted"
+                  : acct.accessStatus
+                : null,
+            };
+          }
+        }
+        return null;
+      },
+      findRawVoucherByUsername(username) {
+        const target = String(username ?? "").trim().toUpperCase();
+        for (const v of vouchers.values()) {
+          if (String(v.username ?? "").toUpperCase() === target) {
+            const acct = v.hotspotAccountId
+              ? accounts.find((a) => String(a._id) === String(v.hotspotAccountId))
+              : null;
+            return {
+              ...copy(v),
+              accountStatus: acct
+                ? acct.accessStatus === "active" && acct.dataLimitBytes != null && acct.totalBytes >= acct.dataLimitBytes
+                  ? "exhausted"
+                  : acct.accessStatus
+                : null,
+            };
+          }
+        }
+        return null;
+      },
+      updateVoucherQr({ id, qrTokenId, qrTokenVersion, qrTokenHash, qrExpiresAt, qrRevokedAt, qrUsedAt }) {
+        for (const v of vouchers.values()) {
+          if (String(v._id ?? v.id ?? v.username) === String(id)) {
+            if (qrTokenId !== undefined) v.qrTokenId = qrTokenId;
+            if (qrTokenVersion !== undefined) v.qrTokenVersion = qrTokenVersion;
+            if (qrTokenHash !== undefined) v.qrTokenHash = qrTokenHash;
+            if (qrExpiresAt !== undefined) v.qrExpiresAt = qrExpiresAt;
+            if (qrRevokedAt !== undefined) v.qrRevokedAt = qrRevokedAt;
+            if (qrUsedAt !== undefined) v.qrUsedAt = qrUsedAt;
+            return copy(v);
+          }
+        }
+        return null;
+      },
+      logVoucherAttempt(id, entry) {
+        for (const v of vouchers.values()) {
+          if (String(v._id ?? v.id ?? v.username) === String(id)) {
+            if (!Array.isArray(v.redemptionAttempts)) v.redemptionAttempts = [];
+            v.redemptionAttempts.push({
+              method: entry.method,
+              outcome: entry.outcome,
+              reason: String(entry.reason || "").slice(0, 120),
+              ipAddress: String(entry.ipAddress || "").slice(0, 64),
+              attemptedAt: entry.attemptedAt ?? new Date(),
+            });
+            if (v.redemptionAttempts.length > 25) {
+              v.redemptionAttempts = v.redemptionAttempts.slice(-25);
+            }
+            return;
+          }
+        }
+      },
+      recordVoucherAudit({ actorId, action, resourceId, metadata, ipAddress }) {
+        auditEvents.push({
+          actorId: String(actorId ?? "system"),
+          action,
+          resourceType: "voucher",
+          resourceId: String(resourceId),
+          metadata: metadata || {},
+          ipAddress: String(ipAddress || ""),
+          createdAt: new Date(),
+        });
+      },
+      formatRichVoucher(v, now = new Date()) {
+        const plan = packages.get(String(v.packageId));
+        const customer = v.customerId ? customers.get(String(v.customerId)) : null;
+        const account = v.hotspotAccountId
+          ? accounts.find((a) => String(a._id) === String(v.hotspotAccountId))
+          : null;
+        const expiresAt = v.expiresAt ?? account?.expiresAt ?? null;
+        const usageCount = Number(v.usageCount ?? (v.usedAt ? 1 : 0));
+        const usageLimit = Number(v.usageLimit ?? 1);
+        const qrExpiresAt = v.qrExpiresAt ? new Date(v.qrExpiresAt) : null;
+        const qrAvailable = Boolean(
+          !v.disabled &&
+            !v.revokedAt &&
+            !v.qrRevokedAt &&
+            !v.qrUsedAt &&
+            v.qrTokenId &&
+            qrExpiresAt &&
+            qrExpiresAt > now &&
+            (!expiresAt || new Date(expiresAt) > now),
+        );
+        const accountStatus = account
+          ? account.accessStatus === "active" && account.dataLimitBytes != null && account.totalBytes >= account.dataLimitBytes
+            ? "exhausted"
+            : account.accessStatus
+          : null;
+        const status = v.revokedAt
+          ? "revoked"
+          : v.disabled
+            ? "disabled"
+            : expiresAt && new Date(expiresAt) <= now
+              ? "expired"
+              : accountStatus === "exhausted"
+                ? "exhausted"
+                : v.source === "purchase"
+                  ? "active"
+                  : usageCount >= usageLimit
+                    ? accountStatus === "active" ? "active" : "used"
+                    : v.redeemedAt || v.usedAt
+                      ? "active"
+                      : "unused";
+        return {
+          id: String(v._id ?? v.id ?? v.voucherCode ?? v.username),
+          voucherCode: v.voucherCode || v.username || null,
+          username: v.username || null,
+          customerId: v.customerId ? String(v.customerId) : null,
+          customerPhone: customer?.phoneNumber ?? null,
+          customerName: customer?.name ?? "",
+          transactionId: v.transactionId ? String(v.transactionId) : null,
+          hotspotAccountId: v.hotspotAccountId ? String(v.hotspotAccountId) : null,
+          packageId: String(v.packageId ?? ""),
+          packageName: v.packageSnapshot?.name || plan?.name || null,
+          dataLimitBytes: v.packageSnapshot?.dataLimitBytes ?? plan?.dataLimitBytes ?? null,
+          durationSeconds: v.packageSnapshot?.durationSeconds ?? plan?.durationSeconds ?? null,
+          speedLimits: {
+            uploadKbps: v.packageSnapshot?.uploadKbps ?? plan?.speedLimits?.uploadKbps ?? null,
+            downloadKbps: v.packageSnapshot?.downloadKbps ?? plan?.speedLimits?.downloadKbps ?? null,
+          },
+          deviceLimit: v.packageSnapshot?.deviceLimit ?? plan?.deviceLimit ?? null,
+          sessionPolicy: v.packageSnapshot?.sessionPolicy ?? plan?.sessionPolicy ?? "single",
+          pricePesewas: Number(v.pricePesewas ?? v.packageSnapshot?.pricePesewas ?? plan?.pricePesewas ?? 0),
+          currency: v.currency || "GHS",
+          source: v.source || "admin",
+          status,
+          usageCount,
+          usageLimit,
+          createdAt: v.createdAt || now,
+          redeemedAt: v.redeemedAt || v.usedAt || null,
+          expiresAt,
+          revokedAt: v.revokedAt || null,
+          qrAvailable,
+          qrTokenVersion: Number(v.qrTokenVersion ?? 1),
+          qrExpiresAt: v.qrExpiresAt || null,
+          qrRevoked: Boolean(v.qrRevokedAt),
+          qrUsedAt: v.qrUsedAt || null,
+          qrStatus: v.qrRevokedAt
+            ? "revoked"
+            : v.qrUsedAt
+              ? "used"
+              : qrExpiresAt && qrExpiresAt <= now
+                ? "expired"
+                : qrAvailable
+                  ? "active"
+                  : "unavailable",
+          redemptionAttempts: Array.isArray(v.redemptionAttempts)
+            ? v.redemptionAttempts.slice(-20).map(copy)
+            : [],
+        };
+      },
+      listRichVouchers(now = new Date()) {
+        return [...vouchers.values()]
+          .sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime())
+          .map((v) => this.formatRichVoucher(v, now));
+      },
+      getRichVoucherById(id, now = new Date()) {
+        for (const v of vouchers.values()) {
+          if (String(v._id ?? v.id ?? v.voucherCode ?? v.username) === String(id)) {
+            return this.formatRichVoucher(v, now);
+          }
+        }
+        return null;
+      },
+      redeemVoucherEntitlement({ voucherId, authMethod, ipAddress = "", now = new Date() }) {
+        let target = null;
+        for (const v of vouchers.values()) {
+          if (String(v._id ?? v.id ?? v.voucherCode ?? v.username) === String(voucherId)) {
+            target = v;
+            break;
+          }
+        }
+        if (!target) throw new Error("Voucher not found.");
+        if (authMethod === "qr" && target.qrUsedAt) {
+          throw new Error("This single-use QR login code has already been used.");
+        }
+        const plan = packages.get(String(target.packageId));
+        const durationSeconds = Number(target.packageSnapshot?.durationSeconds ?? plan?.durationSeconds ?? 86400);
+        const pkgName = target.packageSnapshot?.name || plan?.name || "Wi-Fi Package";
+        const dataLimitBytes = target.packageSnapshot?.dataLimitBytes ?? plan?.dataLimitBytes ?? null;
+
+        let customer = target.customerId ? customers.get(String(target.customerId)) : null;
+        if (!customer) {
+          customer = {
+            _id: randomBytes(12).toString("hex"),
+            phoneNumber: null,
+            name: "",
+            username: null,
+            passwordHash: null,
+            preferredLanguage: normalizeLanguage(settings.defaultLanguage),
+            status: "active",
+            createdAt: now,
+          };
+          customers.set(customer._id, customer);
+          target.customerId = customer._id;
+        } else if (customer.status === "disabled") {
+          throw new Error("This customer account is suspended.");
+        }
+
+        let account = target.hotspotAccountId
+          ? accounts.find((a) => String(a._id) === String(target.hotspotAccountId))
+          : null;
+        const expiresAt = target.expiresAt
+          ? new Date(target.expiresAt)
+          : new Date(now.getTime() + durationSeconds * 1000);
+        if (!account) {
+          account = {
+            _id: randomBytes(12).toString("hex"),
+            customerId: customer._id,
+            transactionId: target.transactionId || null,
+            packageId: String(target.packageId),
+            packageName: pkgName,
+            username: target.username || target.voucherCode,
+            usernameReference: target.username || target.voucherCode,
+            passwordHash: target.passwordHash,
+            dataLimitBytes,
+            totalDownloadBytes: 0,
+            totalUploadBytes: 0,
+            totalBytes: 0,
+            sessionActive: true,
+            lastConnectedAt: now,
+            lastDisconnectedAt: null,
+            lastAccountingSyncAt: now,
+            lastAccountingSource: "recorded",
+            lastAccountingError: null,
+            activatedAt: now,
+            expiresAt,
+            accessStatus: "active",
+            createdAt: now,
+          };
+          accounts.push(account);
+          target.hotspotAccountId = account._id;
+        } else {
+          account.sessionActive = true;
+          account.lastConnectedAt = now;
+        }
+
+        if (target.source !== "purchase") {
+          target.usageCount = Number(target.usageCount ?? 0) + 1;
+          target.usedAt = target.usedAt || now;
+          target.redeemedAt = target.redeemedAt || now;
+          target.expiresAt = account.expiresAt;
+        }
+        if (authMethod === "qr") {
+          target.qrUsedAt = now;
+        }
+        this.logVoucherAttempt(target._id ?? target.id ?? target.voucherCode, {
+          method: authMethod,
+          outcome: "success",
+          reason: "authenticated",
+          ipAddress,
+          attemptedAt: now,
+        });
+        recordAudit(`voucher.redeem.${authMethod}`, "voucher", target.voucherCode || target.username, customer._id);
+        return {
+          voucher: this.formatRichVoucher(target, now),
+          customer: copy(customer),
+          account: copy(account),
+        };
+      },
+      findLatestTransactionForAccount(username) {
+        return accounts.find((a) => a.username === username) || null;
       },
       generateVouchers({ packageId, quantity, expiresAt, actorId }) {
         const plan = packages.get(packageId);
         if (!plan || !plan.enabled) throw new Error("Package not found or disabled.");
-        const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
         const generated = [];
         for (let i = 0; i < quantity; i++) {
-          let code;
-          do {
-            code = Array.from(randomBytes(8), (byte) => alphabet[byte % alphabet.length]).join("");
-          } while (vouchers.has(code));
+          const code = this.createUniqueVoucherCode();
+          const creds = createAccessCredentials();
           const voucher = {
-            username: code,
+            _id: randomBytes(12).toString("hex"),
+            voucherCode: code,
+            username: creds.username,
             packageId,
-            passwordHash: hashCredential(code),
+            packageSnapshot: {
+              name: plan.name,
+              durationSeconds: plan.durationSeconds,
+              dataLimitBytes: plan.dataLimitBytes ?? null,
+              pricePesewas: plan.pricePesewas,
+              currency: "GHS",
+            },
+            pricePesewas: plan.pricePesewas,
+            currency: "GHS",
+            source: "admin",
+            usageLimit: 1,
+            usageCount: 0,
+            passwordHash: hashCredential(creds.password),
+            tokenHash: hashCredential(code),
             disabled: false,
+            revokedAt: null,
             usedAt: null,
             expiresAt: expiresAt ? new Date(expiresAt) : null,
             createdAt: new Date(),
+            redemptionAttempts: [],
           };
           vouchers.set(code, voucher);
           generated.push({
-            id: code,
+            id: voucher._id,
             code,
+            voucherCode: code,
+            username: creds.username,
+            password: creds.password,
             packageName: plan.name,
             expiresAt: voucher.expiresAt,
           });
@@ -1598,11 +1920,31 @@ export function createDevelopmentStorage({ email, passwordHash }) {
         return { vouchers: generated };
       },
       disableVoucher(id, actorId) {
-        const v = vouchers.get(id);
-        if (!v) return false;
-        v.disabled = true;
-        recordAudit("voucher.disable", "voucher", id, actorId);
-        return true;
+        for (const v of vouchers.values()) {
+          if (String(v._id ?? v.id ?? v.voucherCode ?? v.username) === String(id)) {
+            v.disabled = true;
+            v.qrRevokedAt = new Date();
+            v.qrTokenId = null;
+            v.qrTokenHash = null;
+            recordAudit("voucher.disable", "voucher", v.voucherCode || v.username || id, actorId);
+            return true;
+          }
+        }
+        return false;
+      },
+      revokeVoucher(id, actorId, now = new Date()) {
+        for (const v of vouchers.values()) {
+          if (String(v._id ?? v.id ?? v.voucherCode ?? v.username) === String(id)) {
+            v.disabled = true;
+            v.revokedAt = now;
+            v.qrRevokedAt = now;
+            v.qrTokenId = null;
+            v.qrTokenHash = null;
+            recordAudit("voucher.revoke", "voucher", v.voucherCode || v.username || id, actorId);
+            return this.formatRichVoucher(v, now);
+          }
+        }
+        return null;
       },
       getReports(start, end) {
         const startDate = start ? new Date(start) : null;

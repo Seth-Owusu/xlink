@@ -17,7 +17,7 @@ const customerSessionSchema = new mongoose.Schema(
     },
     authMethod: {
       type: String,
-      enum: ["password", "voucher", "otp"],
+      enum: ["password", "voucher", "otp", "qr"],
       required: true,
     },
     userAgent: {

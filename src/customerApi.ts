@@ -1,4 +1,5 @@
 import { getPublicApiUrl } from "./config";
+import type { IssuedVoucher } from "./voucherApi";
 
 export type PortalLanguage = "en" | "fr";
 
@@ -22,7 +23,7 @@ export interface CustomerProfile {
 
 export interface CustomerSessionInfo {
   id: string;
-  authMethod: "password" | "voucher" | "otp";
+  authMethod: "password" | "voucher" | "otp" | "qr";
   userAgent: string;
   ipAddress: string;
   lastSeenAt: string;
@@ -217,6 +218,21 @@ export function loginCustomerPassword(identifier: string, password: string, reme
   );
 }
 
+export function loginCustomerQr(token: string) {
+  return customerRequest<{
+    authenticated: boolean;
+    mode: string;
+    authMethod: string;
+    routerConfirmed: boolean;
+    routerNotice?: string;
+    customer?: CustomerProfile | null;
+    session?: CustomerSessionInfo | null;
+  }>("/auth/qr", {
+    method: "POST",
+    body: JSON.stringify({ token }),
+  });
+}
+
 export function requestCustomerRecovery(phone: string, language: PortalLanguage) {
   return customerRequest<{
     ok: boolean;
@@ -383,7 +399,9 @@ export function purchaseCustomerPackage(input: {
           packageName: string;
           amountPesewas: number;
           expiresAt: string;
+          voucher?: IssuedVoucher;
         };
+        voucher?: IssuedVoucher;
       }
     | {
         mode: "paystack";

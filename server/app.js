@@ -15,6 +15,7 @@ import { createCustomerPortalRouter } from "./customerPortalRoutes.js";
 import { createCustomerAuthService } from "./customerAuth.js";
 import { createCredentialSmsQueue } from "./credentialSmsQueue.js";
 import { createUsageAccountingService } from "./usageAccounting.js";
+import { createVoucherRouter } from "./voucherRoutes.js";
 import {
   createMongoRouterEnrollmentRepository,
   createRouterEnrollmentRouter,
@@ -89,6 +90,7 @@ export function createApp({
   customerAuthService = null,
   credentialSmsQueue = null,
   usageAccountingService = null,
+  voucherService = null,
   paystackSecretKey = process.env.PAYSTACK_SECRET_KEY,
   credentialEncryptionKey = process.env.ACCESS_CREDENTIAL_ENCRYPTION_KEY,
   paystackCallbackUrl = process.env.PAYSTACK_CALLBACK_URL,
@@ -213,6 +215,7 @@ export function createApp({
       usageAccountingService: effectiveUsageAccountingService,
       customerAuthService: effectiveCustomerAuthService,
       credentialSmsQueue: effectiveCredentialSmsQueue,
+      voucherService,
       getSettings: publicSettingsRepository,
       paystackSecretKey,
       credentialEncryptionKey,
@@ -438,6 +441,7 @@ export function createApp({
       usageAccountingService: effectiveUsageAccountingService,
       customerAuthService: effectiveCustomerAuthService,
       credentialSmsQueue: effectiveCredentialSmsQueue,
+      voucherService,
       devStorage: devStorage ?? (developmentData ? { devData: developmentData } : null),
     }),
   );
@@ -449,9 +453,20 @@ export function createApp({
       usageAccountingService: effectiveUsageAccountingService,
       packageRepository,
       localRepository,
+      voucherService,
       secureCookies,
     }),
   );
+  if (voucherService) {
+    app.use(
+      "/api/vouchers",
+      requireAllowedMutationOrigin(allowedOrigins),
+      createVoucherRouter({
+        voucherService,
+        secureCookies,
+      }),
+    );
+  }
 
   if (localRepository) {
     app.use(
@@ -462,6 +477,7 @@ export function createApp({
         userRepository,
         customerAuthService: effectiveCustomerAuthService,
         credentialSmsQueue: effectiveCredentialSmsQueue,
+        voucherService,
       }),
     );
   }

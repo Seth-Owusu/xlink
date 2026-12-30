@@ -1,4 +1,5 @@
 import { getPublicApiUrl } from "./config";
+import type { IssuedVoucher, VoucherRecord } from "./voucherApi";
 import type { HotspotPackage } from "./types";
 
 export interface AdminIdentity {
@@ -682,8 +683,21 @@ export async function getAdminTransactions(): Promise<{ transactions: Array<Reco
   return adminDataRequest("/transactions");
 }
 
-export async function getAdminVouchers(): Promise<{ vouchers: Array<Record<string, unknown>> }> {
-  return adminDataRequest("/vouchers");
+export async function getAdminVouchers(params: {
+  search?: string;
+  status?: string;
+  packageId?: string;
+} = {}): Promise<{ vouchers: VoucherRecord[] }> {
+  const query = new URLSearchParams();
+  if (params.search && params.search.trim()) query.set("search", params.search.trim());
+  if (params.status && params.status !== "all") query.set("status", params.status);
+  if (params.packageId && params.packageId !== "all") query.set("packageId", params.packageId);
+  const suffix = query.toString() ? `?${query.toString()}` : "";
+  return adminDataRequest<{ vouchers: VoucherRecord[] }>(`/vouchers${suffix}`);
+}
+
+export async function getAdminVoucherDetail(id: string): Promise<{ voucher: VoucherRecord }> {
+  return adminDataRequest<{ voucher: VoucherRecord }>(`/vouchers/${encodeURIComponent(id)}`);
 }
 
 
@@ -887,12 +901,45 @@ export async function deleteAdminStaff(id: string): Promise<void> {
   await adminDataRequest(`/staff/${encodeURIComponent(id)}`, { method: "DELETE" });
 }
 
-export async function generateAdminVouchers(input: { packageId: string; quantity: number; expiresAt: string | null }): Promise<{ vouchers: Array<Record<string, unknown>> }> {
+export async function generateAdminVouchers(input: {
+  packageId: string;
+  quantity: number;
+  expiresAt: string | null;
+  usageLimit?: number;
+}): Promise<{ vouchers: IssuedVoucher[] }> {
   return adminDataRequest("/vouchers/generate", { method: "POST", body: JSON.stringify(input) });
 }
 
 export async function disableAdminVoucher(id: string): Promise<void> {
   await adminDataRequest(`/vouchers/${encodeURIComponent(id)}/disable`, { method: "POST" });
+}
+
+export async function revokeAdminVoucher(id: string): Promise<{ revoked: boolean; voucher: VoucherRecord }> {
+  return adminDataRequest(`/vouchers/${encodeURIComponent(id)}/revoke`, { method: "POST" });
+}
+
+export async function regenerateAdminVoucherQr(id: string): Promise<{
+  voucher: VoucherRecord;
+  qrDataUrl: string;
+  qrLoginUrl: string;
+  qrExpiresAt: string;
+  qrTokenVersion: number;
+}> {
+  return adminDataRequest(`/vouchers/${encodeURIComponent(id)}/qr/regenerate`, { method: "POST" });
+}
+
+export async function revokeAdminVoucherQr(id: string): Promise<{ qrRevoked: boolean; voucher: VoucherRecord }> {
+  return adminDataRequest(`/vouchers/${encodeURIComponent(id)}/qr/revoke`, { method: "POST" });
+}
+
+export async function resendAdminVoucherSms(
+  id: string,
+  phone?: string,
+): Promise<{ sent: boolean; status: string; recipientPhone: string }> {
+  return adminDataRequest(`/vouchers/${encodeURIComponent(id)}/resend-sms`, {
+    method: "POST",
+    body: JSON.stringify(phone ? { phone } : {}),
+  });
 }
 
 export async function updateAdminSettings(input: Record<string, unknown>): Promise<{ settings: Record<string, unknown> }> {

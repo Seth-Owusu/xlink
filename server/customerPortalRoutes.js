@@ -39,6 +39,7 @@ export function createCustomerPortalRouter({
   usageAccountingService,
   packageRepository,
   localRepository = null,
+  voucherService = null,
   secureCookies = false,
 } = {}) {
   const router = express.Router();
@@ -90,6 +91,37 @@ export function createCustomerPortalRouter({
         customer: result.customer,
         session: result.session,
       });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.post("/auth/qr", authLimiter, async (request, response, next) => {
+    try {
+      if (!voucherService?.authenticateWithQrToken) {
+        throw new HttpError(503, "QR code sign-in is unavailable.");
+      }
+      const body = request.body ?? {};
+      if (
+        typeof body !== "object" ||
+        Array.isArray(body) ||
+        Object.keys(body).some((key) => key !== "token") ||
+        typeof body.token !== "string" ||
+        body.token.trim().length < 20 ||
+        body.token.trim().length > 1024
+      ) {
+        throw new HttpError(400, "Provide a valid QR login code.");
+      }
+      const result = await voucherService.authenticateWithQrToken({
+        token: body.token.trim(),
+        ipAddress: request.ip || "",
+        userAgent: request.get("user-agent") || "",
+      });
+      if (result.rawToken) {
+        setCustomerSessionCookie(response, request, result.rawToken, cookieOpts);
+      }
+      const { rawToken: _omit, ...safePayload } = result;
+      response.json(safePayload);
     } catch (error) {
       next(error);
     }
@@ -465,9 +497,39 @@ export function createCustomerPortalRouter({
           recipientPhone: request.customer.phoneNumber || effectivePhone,
           language: effectiveLanguage,
         });
+        let voucher = null;
+        if (voucherService?.issueVoucherForPurchase) {
+          try {
+            const originHeader = request.get("origin");
+            const forwardedHost = request.get("x-forwarded-host")?.split(",")[0]?.trim();
+            const host = forwardedHost || request.get("host");
+            const proto = request.get("x-forwarded-proto")?.split(",")[0]?.trim() || request.protocol || "https";
+            const origin = originHeader && /^https?:\/\//i.test(originHeader)
+              ? originHeader.replace(/\/+$/, "")
+              : host
+                ? `${proto}://${host}`
+                : "";
+            voucher = await voucherService.issueVoucherForPurchase({
+              customerId: purchase.customerId || request.customer._id || request.customer.id,
+              transactionId: purchase.transactionId,
+              hotspotAccountId: purchase.hotspotAccountId,
+              packageId: purchase.packageId || packageId,
+              credentials: { username: purchase.username, password: purchase.password },
+              amountPesewas: purchase.amountPesewas,
+              expiresAt: purchase.expiresAt,
+              origin,
+            });
+          } catch {
+            // Do not fail a completed purchase if voucher issuance hits an unexpected error
+          }
+        }
         response.status(201).json({
           mode: "local-simulation",
-          purchase,
+          purchase: {
+            ...purchase,
+            ...(voucher ? { voucher: { ...voucher, password: purchase.password } } : {}),
+          },
+          ...(voucher ? { voucher: { ...voucher, password: purchase.password } } : {}),
         });
         return;
       }

@@ -1,4 +1,5 @@
 import { getPublicApiUrl } from "./config";
+import type { IssuedVoucher } from "./voucherApi";
 
 export interface LocalPurchaseResult {
   username: string;
@@ -10,6 +11,7 @@ export interface LocalPurchaseResult {
   amountPesewas: number;
   originalAmountPesewas: number;
   mode: "local-simulation";
+  voucher?: IssuedVoucher;
 }
 
 export interface LocalAccount {

@@ -113,6 +113,7 @@ export function createPaymentRouter({
   usageAccountingService = null,
   customerAuthService = null,
   credentialSmsQueue = null,
+  voucherService = null,
   getSettings = null,
   paystackSecretKey = process.env.PAYSTACK_SECRET_KEY,
   credentialEncryptionKey = process.env.ACCESS_CREDENTIAL_ENCRYPTION_KEY,
@@ -593,7 +594,7 @@ export function createPaymentRouter({
         }
         routerActivated = true;
         const cmdId = typeof activation === "object" ? activation.commandId ?? undefined : undefined;
-        await syncPaidHotspotAccount({
+        const synced = await syncPaidHotspotAccount({
           transaction: paidTransaction,
           credentials,
           status: "active",
@@ -607,6 +608,24 @@ export function createPaymentRouter({
           cmdId,
         );
         activationStatus = "active";
+        if (voucherService?.issueVoucherForPurchase) {
+          try {
+            await voucherService.issueVoucherForPurchase({
+              customerId: paidTransaction.customerId ?? null,
+              transactionId: paidTransaction._id ?? paidTransaction.id,
+              hotspotAccountId: synced?.account?._id ?? synced?.account?.id ?? null,
+              packageId: paidTransaction.packageId,
+              credentials,
+              amountPesewas: paidTransaction.amountPesewas,
+              expiresAt: synced?.account?.expiresAt ?? null,
+            });
+          } catch (voucherErr) {
+            console.error("Could not issue voucher for paid transaction.", {
+              transactionId: String(paidTransaction._id ?? paidTransaction.id),
+              error: voucherErr instanceof Error ? voucherErr.name : "Error",
+            });
+          }
+        }
       } catch (error) {
         activationUncertain =
           !routerActivated &&

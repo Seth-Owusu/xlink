@@ -48,6 +48,8 @@ import {
   SingleDirectionBarChart,
 } from "./CustomerCharts";
 import { getCustomerTranslations } from "./translations";
+import type { IssuedVoucher } from "../voucherApi";
+import { VoucherCard } from "../voucher/VoucherCard";
 import {
   formatBytes,
   formatDateTime,
@@ -117,6 +119,7 @@ export function CustomerPortalPage() {
     password: string;
     reference: string;
     packageName: string;
+    voucher?: IssuedVoucher | null;
   } | null>(null);
 
   // Account forms
@@ -288,11 +291,15 @@ export function CustomerPortalPage() {
         language: lang,
       });
       if (res.mode === "local-simulation") {
+        const issuedVoucher = res.voucher || res.purchase.voucher || null;
         setPurchaseReceipt({
           username: res.purchase.username,
           password: res.purchase.password,
           reference: res.purchase.reference,
           packageName: res.purchase.packageName,
+          voucher: issuedVoucher
+            ? { ...issuedVoucher, password: res.purchase.password }
+            : null,
         });
         setNotice(t.purchaseComplete);
         await loadCore();
@@ -803,12 +810,16 @@ export function CustomerPortalPage() {
               {purchaseReceipt && (
                 <div className="cp-panel cp-receipt">
                   <h2>{t.credentialsReady}</h2>
-                  <dl className="cp-kv-grid">
-                    <div><dt>{t.colPackage}</dt><dd>{purchaseReceipt.packageName}</dd></div>
-                    <div><dt>{t.colReference}</dt><dd className="cp-mono">{purchaseReceipt.reference}</dd></div>
-                    <div><dt>{t.usernameLabel}</dt><dd className="cp-mono"><strong>{purchaseReceipt.username}</strong></dd></div>
-                    <div><dt>{t.passwordLabel}</dt><dd className="cp-mono"><strong>{purchaseReceipt.password}</strong></dd></div>
-                  </dl>
+                  {purchaseReceipt.voucher ? (
+                    <VoucherCard voucher={purchaseReceipt.voucher} />
+                  ) : (
+                    <dl className="cp-kv-grid">
+                      <div><dt>{t.colPackage}</dt><dd>{purchaseReceipt.packageName}</dd></div>
+                      <div><dt>{t.colReference}</dt><dd className="cp-mono">{purchaseReceipt.reference}</dd></div>
+                      <div><dt>{t.usernameLabel}</dt><dd className="cp-mono"><strong>{purchaseReceipt.username}</strong></dd></div>
+                      <div><dt>{t.passwordLabel}</dt><dd className="cp-mono"><strong>{purchaseReceipt.password}</strong></dd></div>
+                    </dl>
+                  )}
                 </div>
               )}
 

@@ -21,6 +21,7 @@ import {
   type AdminDashboardData,
   type AdminNetworkRouterStatus,
 } from "../adminApi";
+import type { VoucherRecord } from "../voucherApi";
 import {
   formatDateTime,
   formatGhs,
@@ -213,7 +214,7 @@ export function OverviewPage() {
   const [dashboard, setDashboard] = useState<AdminDashboardData | null>(null);
   const [transactions, setTransactions] = useState<TxRecord[]>([]);
   const [routers, setRouters] = useState<AdminNetworkRouterStatus[]>([]);
-  const [vouchers, setVouchers] = useState<Array<Record<string, unknown>>>([]);
+  const [vouchers, setVouchers] = useState<VoucherRecord[]>([]);
   const [alerts, setAlerts] = useState<Array<{ id?: string; severity: string; title: string; message?: string; count: number }>>([]);
   const [businessName, setBusinessName] = useState("XLINK HOTSPOT");
   const [loading, setLoading] = useState(true);
