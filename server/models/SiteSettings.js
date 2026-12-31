@@ -145,6 +145,12 @@ const siteSettingsSchema = new mongoose.Schema(
       cpuCriticalPercent: { type: Number, min: 60, max: 99, default: 95 },
       retentionDays: { type: Number, min: 1, max: 180, default: 30 },
     },
+    liveMonitorThresholds: {
+      capacityTarget: { type: Number, min: 1, max: 10000, default: 50 },
+      capacityWarningPercent: { type: Number, min: 10, max: 100, default: 80 },
+      cpuWarningPercent: { type: Number, min: 10, max: 100, default: 85 },
+      memoryWarningPercent: { type: Number, min: 10, max: 100, default: 90 },
+    },
   },
   { timestamps: true, strict: "throw" },
 );

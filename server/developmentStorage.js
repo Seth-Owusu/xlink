@@ -430,6 +430,13 @@ export function createDevelopmentStorage({ email, passwordHash }) {
         settings.healthAlertPreferences = copy(prefs);
         return copy(settings.healthAlertPreferences);
       },
+      getMonitorThresholds() {
+        return copy(settings.liveMonitorThresholds ?? null);
+      },
+      saveMonitorThresholds(nextThresholds) {
+        settings.liveMonitorThresholds = copy(nextThresholds);
+        return copy(settings.liveMonitorThresholds);
+      },
       getDataSnapshot() {
         return {
           routers: [...routerRecords.values()].map(copy),
