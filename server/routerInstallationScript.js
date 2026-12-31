@@ -220,17 +220,10 @@ export function createRouterEnrollmentConfiguration({ apiUrl, routerId, token, g
 
 :put "Stage 2: redeeming the short-lived authorization over verified HTTPS."
 :local xlinkReply
-:onerror xlinkFetchError,xlinkFetchErrorAttributes in={
+:onerror xlinkFetchError in={
   :set xlinkReply [/tool fetch url="${redeemUrl}" http-method=post http-header-field="Content-Type: application/json" http-data=("{\"token\":\"${token}\",\"devicePublicKey\":\"" . $xlinkDevicePublicKey . "\"}") check-certificate=yes output=user as-value]
 } do={
-  :local xlinkFetchErrorCode
-  :if ([:typeof $xlinkFetchErrorAttributes] = "array") do={
-    :set xlinkFetchErrorCode ($xlinkFetchErrorAttributes->"code")
-  }
-  :if ([:typeof $xlinkFetchErrorCode] = "num" && ($xlinkFetchErrorCode < 200 || $xlinkFetchErrorCode >= 300)) do={
-    :error ("Stage 2: XLINK returned HTTP " . $xlinkFetchErrorCode . ". The response body was not processed; check Router Profiles before retrying.")
-  }
-  :error "Stage 2: the XLINK API request failed. The local interface and key were kept; the backend may have processed enrollment before the response was lost."
+  :error ("Stage 2: the XLINK API request failed (" . [:tostr $xlinkFetchError] . "). The response body was not processed; check Router Profiles before retrying. The local interface and key were kept.")
 }
 :if ([:typeof $xlinkReply] != "array") do={
   :error "Stage 2: RouterOS returned an unexpected fetch result."
@@ -413,6 +406,7 @@ export function createRouterInstallationScript({
 :local xlinkActiveRouteSeen false
 :local xlinkHealthLastCode
 
+:local xlinkHealthLastError ""
 :local xlinkExistingInstallFiles [/file/find where name=$xlinkInstallFile]
 :if ([:len $xlinkExistingInstallFiles] > 0) do={
   :error "XLINK: the generated temporary filename already exists. It was not overwritten, removed, or imported. Generate a fresh command to retry safely."
@@ -420,18 +414,16 @@ export function createRouterInstallationScript({
 
 :put "XLINK: waiting for an active default route and certificate-validated HTTPS API health (up to 30 attempts)."
 :for xlinkAttempt from=1 to=30 do={
-  :local xlinkDefaultRoutes [/ip/route/find where dst-address=0.0.0.0/0 && active]
+  :local xlinkDefaultRoutes [/ip/route/find where dst-address=0.0.0.0/0 and active]
   :if ([:len $xlinkDefaultRoutes] > 0) do={
     :set xlinkActiveRouteSeen true
     :local xlinkHealthResult
     :local xlinkHealthFailed false
-    :onerror xlinkHealthError,xlinkHealthErrorAttributes in={
+    :onerror xlinkHealthError in={
       :set xlinkHealthResult [/tool fetch url="${healthUrl}" check-certificate=yes output=none as-value]
     } do={
       :set xlinkHealthFailed true
-      :if ([:typeof $xlinkHealthErrorAttributes] = "array") do={
-        :set xlinkHealthLastCode ($xlinkHealthErrorAttributes->"code")
-      }
+      :set xlinkHealthLastError [:tostr $xlinkHealthError]
     }
     :if ($xlinkHealthFailed != true && [:typeof $xlinkHealthResult] = "array") do={
       :local xlinkHealthStatus ($xlinkHealthResult->"status")
@@ -454,22 +446,18 @@ export function createRouterInstallationScript({
   :if ([:typeof $xlinkHealthLastCode] = "num") do={
     :error ("XLINK: certificate-validated HTTPS health checks failed after 30 attempts; the last HTTP status was " . $xlinkHealthLastCode . ". Check DNS, router time, trusted CA certificates, and API availability. WAN configuration was not changed.")
   }
+  :if ([:len $xlinkHealthLastError] > 0) do={
+    :error ("XLINK: certificate-validated HTTPS health checks failed after 30 attempts (" . $xlinkHealthLastError . "). Check DNS, router time, trusted CA certificates, and API availability. WAN configuration was not changed.")
+  }
   :error "XLINK: certificate-validated HTTPS health checks failed after 30 attempts. Check DNS, router time, trusted CA certificates, and API availability. WAN configuration was not changed."
 }
 
 :put "XLINK: downloading this router's personalized configuration over certificate-validated HTTPS."
 :local xlinkDownloadResult
-:onerror xlinkDownloadError,xlinkDownloadErrorAttributes in={
+:onerror xlinkDownloadError in={
   :set xlinkDownloadResult [/tool fetch url="${configurationUrl}" http-method=get http-header-field="Authorization: Bearer ${authorization}" check-certificate=yes dst-path=$xlinkInstallFile output=file as-value]
 } do={
-  :local xlinkDownloadErrorCode
-  :if ([:typeof $xlinkDownloadErrorAttributes] = "array") do={
-    :set xlinkDownloadErrorCode ($xlinkDownloadErrorAttributes->"code")
-  }
-  :if ([:typeof $xlinkDownloadErrorCode] = "num" && ($xlinkDownloadErrorCode < 200 || $xlinkDownloadErrorCode >= 300)) do={
-    :error ("XLINK: configuration download failed with HTTP " . $xlinkDownloadErrorCode . ". No file was imported; generate a fresh command before retrying.")
-  }
-  :error "XLINK: HTTPS configuration download failed. No file was imported; generate a fresh command before retrying. Check router time, trusted CA certificates, and internet access."
+  :error ("XLINK: HTTPS configuration download failed (" . [:tostr $xlinkDownloadError] . "). No file was imported; generate a fresh command before retrying. Check router time, trusted CA certificates, and internet access.")
 }
 :if ([:typeof $xlinkDownloadResult] != "array") do={
   :error "XLINK: the download returned an unexpected result. No file was imported."
@@ -691,15 +679,10 @@ export function createFreshXlinkRouterConfiguration({
 
 :put "Stage 2: redeeming one-time enrollment token over verified HTTPS."
 :local xlinkReply
-:onerror xlinkFetchError,xlinkFetchAttrs in={
+:onerror xlinkFetchError in={
   :set xlinkReply [/tool fetch url="${redeemUrl}" http-method=post http-header-field="Content-Type: application/json" http-data=("{\"token\":\"${token}\",\"devicePublicKey\":\"" . $xlinkDevicePublicKey . "\"}") check-certificate=yes output=user as-value]
 } do={
-  :local xlinkErrCode
-  :if ([:typeof $xlinkFetchAttrs] = "array") do={ :set xlinkErrCode ($xlinkFetchAttrs->"code") }
-  :if ([:typeof $xlinkErrCode] = "num") do={
-    :error ("Stage 2 failed: XLINK returned HTTP " . $xlinkErrCode . ". Check Router Profiles before retrying.")
-  }
-  :error "Stage 2 failed: HTTPS enrollment request failed. Verify internet, DNS, clock, and CA trust."
+  :error ("Stage 2 failed: HTTPS enrollment request failed (" . [:tostr $xlinkFetchError] . "). Verify internet, DNS, clock, CA trust, and Router Profiles before retrying.")
 }
 :if (($xlinkReply->"status") != "finished" || ($xlinkReply->"code") < 200 || ($xlinkReply->"code") >= 300) do={
   :error "Stage 2 failed: XLINK did not return a 2xx enrollment response."

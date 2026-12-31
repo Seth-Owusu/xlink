@@ -117,7 +117,7 @@ test("personalized RouterOS configuration keeps key generation local and request
 
 test("one-command bootstrap verifies HTTPS without depending on ICMP and bounds readiness retries", () => {
   const command = createBootstrap();
-  const routeCheck = command.indexOf("/ip/route/find where dst-address=0.0.0.0/0 && active");
+  const routeCheck = command.indexOf("/ip/route/find where dst-address=0.0.0.0/0 and active");
   const healthFetch = command.indexOf('/tool fetch url="https://api.xlink.test/api/health"');
   const configurationFetch = command.indexOf("/api/router-installation/607f1f77bcf86cd799439011/config");
 
@@ -136,7 +136,8 @@ test("one-command bootstrap verifies HTTPS without depending on ICMP and bounds 
   assert.match(command, /\/api\/router-installation\/607f1f77bcf86cd799439011\/config/);
   assert.match(command, /dst-path=\$xlinkInstallFile output=file as-value/);
   assert.match(command, /xlinkDownloadCode < 200 \|\| \$xlinkDownloadCode >= 300/);
-  assert.match(command, /xlinkDownloadErrorAttributes/);
+  assert.match(command, /:onerror xlinkDownloadError in=/);
+  assert.doesNotMatch(command, /:onerror\s+\w+,/);
   assert.match(command, /\/import file-name=\$xlinkInstallFile/);
   assert.match(command, /XLINK: configuration import failed/);
   assert.ok(command.indexOf("/import file-name=") < command.indexOf("/file/remove"));
@@ -323,17 +324,16 @@ test("RouterOS accepts an HTTP success response only for the expected registered
 
 test("RouterOS explicitly rejects HTTP error and missing status codes before reading the body", () => {
   const script = createScript();
-  const fetchErrorHandler = script.indexOf(":onerror xlinkFetchError,xlinkFetchErrorAttributes in={");
-  const errorHttpCodeCheck = script.indexOf('$xlinkFetchErrorCode < 200 || $xlinkFetchErrorCode >= 300');
+  const fetchErrorHandler = script.indexOf(":onerror xlinkFetchError in={");
   const codeGuard = script.indexOf('[:typeof $xlinkHttpCode] != "num" || $xlinkHttpCode < 200 || $xlinkHttpCode >= 300');
   const bodyRead = script.indexOf('($xlinkReply->"data")');
 
   assert.ok(fetchErrorHandler >= 0);
-  assert.ok(errorHttpCodeCheck > fetchErrorHandler);
+  assert.doesNotMatch(script, /:onerror\s+\w+,/);
   assert.ok(codeGuard >= 0);
   assert.ok(bodyRead > codeGuard);
   assert.match(script, /non-2xx or missing HTTP status code/);
-  assert.match(script, /XLINK returned HTTP .*response body was not processed/);
+  assert.match(script, /XLINK API request failed .*response body was not processed/);
 });
 
 test("RouterOS rejects malformed JSON before validating gateway settings", () => {
