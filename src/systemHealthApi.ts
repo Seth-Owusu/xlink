@@ -1,3 +1,5 @@
+import { getPublicApiUrl } from "./config";
+
 export type HealthStatus =
   | "operational"
   | "degraded"
@@ -130,10 +132,8 @@ export interface HealthHistoryResponse {
   uptimeByComponent: Record<string, { samples: number; uptimePercent: number | null }>;
 }
 
-const API_BASE = ((import.meta.env.VITE_API_BASE_URL as string | undefined) ?? "").replace(/\/+$/, "");
-
 async function healthRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const response = await fetch(`${API_BASE}/api/admin/system-health${path}`, {
+  const response = await fetch(getPublicApiUrl(`/api/admin/system-health${path}`), {
     ...init,
     credentials: "include",
     headers: {
