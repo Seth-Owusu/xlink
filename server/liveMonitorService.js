@@ -2,8 +2,53 @@ import { AuditLog } from "./models/AuditLog.js";
 import { HotspotAccount } from "./models/HotspotAccount.js";
 import { Customer } from "./models/Customer.js";
 import { Package } from "./models/Package.js";
+import { SiteSettings } from "./models/SiteSettings.js";
+import { SystemHealthCheck } from "./models/SystemHealthCheck.js";
 import { HttpError } from "./errors.js";
 import mongoose from "mongoose";
+
+const DEFAULT_MONITOR_THRESHOLDS = Object.freeze({
+  capacityTarget: 50,
+  capacityWarningPercent: 80,
+  cpuWarningPercent: 85,
+  memoryWarningPercent: 90,
+});
+
+function sanitizeMonitorThresholds(input, existing = DEFAULT_MONITOR_THRESHOLDS) {
+  if (typeof input !== "object" || input === null || Array.isArray(input)) {
+    throw new HttpError(400, "Invalid thresholds configuration.");
+  }
+  const next = { ...DEFAULT_MONITOR_THRESHOLDS, ...existing };
+  if (input.capacityTarget !== undefined) {
+    const val = Number(input.capacityTarget);
+    if (!Number.isInteger(val) || val < 1 || val > 10000) {
+      throw new HttpError(400, "Capacity target must be an integer between 1 and 10000.");
+    }
+    next.capacityTarget = val;
+  }
+  if (input.capacityWarningPercent !== undefined) {
+    const val = Number(input.capacityWarningPercent);
+    if (!Number.isInteger(val) || val < 10 || val > 100) {
+      throw new HttpError(400, "Capacity warning must be between 10% and 100%.");
+    }
+    next.capacityWarningPercent = val;
+  }
+  if (input.cpuWarningPercent !== undefined) {
+    const val = Number(input.cpuWarningPercent);
+    if (!Number.isInteger(val) || val < 10 || val > 100) {
+      throw new HttpError(400, "CPU warning must be between 10% and 100%.");
+    }
+    next.cpuWarningPercent = val;
+  }
+  if (input.memoryWarningPercent !== undefined) {
+    const val = Number(input.memoryWarningPercent);
+    if (!Number.isInteger(val) || val < 10 || val > 100) {
+      throw new HttpError(400, "Memory warning must be between 10% and 100%.");
+    }
+    next.memoryWarningPercent = val;
+  }
+  return next;
+}
 
 export function parseMikrotikUptime(uptime) {
   if (!uptime) return 0;
@@ -140,6 +185,10 @@ export function createLiveNetworkMonitorService({
   accessProvisioning = null,
   pollIntervalMs = 4000,
   cacheTtlMs = 3000,
+  devStorage = null,
+  isDbReady = () => mongoose.connection?.readyState === 1,
+  thresholdsStore = null,
+  thresholdsCacheTtlMs = 5000,
 } = {}) {
   let cachedSnapshot = null;
   let lastPollTime = 0;
@@ -156,16 +205,75 @@ export function createLiveNetworkMonitorService({
   // Known active sessions tracking for connect/disconnect event detection
   const previousActiveUsers = new Set();
   const recentlyDisconnectedDevices = []; // max 50
+  let disconnectsHydrated = false;
   const historicalEvents = []; // max 100
   const deviceSessionRecords = new Map(); // identifier -> Array of sessions
 
-  // Configurable thresholds
-  const thresholds = {
-    capacityTarget: 50,
-    capacityWarningPercent: 80,
-    cpuWarningPercent: 85,
-    memoryWarningPercent: 90,
-  };
+  // Configurable thresholds (persisted via SiteSettings / devStorage / injected store)
+  let thresholds = { ...DEFAULT_MONITOR_THRESHOLDS };
+  let lastThresholdsLoadAt = 0;
+
+  function canUseMongo() {
+    return !devStorage && Boolean(isDbReady?.());
+  }
+
+  async function ensureThresholdsLoaded({ force = false } = {}) {
+    const nowMs = Date.now();
+    if (!force && lastThresholdsLoadAt > 0 && nowMs - lastThresholdsLoadAt < thresholdsCacheTtlMs) {
+      return { ...thresholds };
+    }
+    try {
+      let stored = null;
+      if (thresholdsStore?.loadThresholds) {
+        stored = await thresholdsStore.loadThresholds();
+      } else if (canUseMongo()) {
+        const doc = await SiteSettings.findOne({ key: "default" })
+          .select("liveMonitorThresholds")
+          .lean();
+        stored = doc?.liveMonitorThresholds ?? null;
+      } else if (devStorage?.healthStore?.getMonitorThresholds) {
+        stored = devStorage.healthStore.getMonitorThresholds();
+      }
+      if (stored && typeof stored === "object") {
+        thresholds = sanitizeMonitorThresholds(stored, DEFAULT_MONITOR_THRESHOLDS);
+      } else {
+        thresholds = { ...DEFAULT_MONITOR_THRESHOLDS };
+      }
+      lastThresholdsLoadAt = nowMs;
+    } catch {
+      // Retain last known thresholds safely on transient read failures.
+    }
+    return { ...thresholds };
+  }
+
+  async function hydrateRecentDisconnects() {
+    if (disconnectsHydrated || !canUseMongo()) return;
+    disconnectsHydrated = true;
+    try {
+      const docs = await SystemHealthCheck.find({ componentKey: "live_monitor_disconnect" })
+        .sort({ checkedAt: -1 })
+        .limit(50)
+        .lean();
+      for (const doc of docs) {
+        const details = doc.details && typeof doc.details === "object" ? doc.details : {};
+        const recordId = details.id ? String(details.id) : String(doc._id);
+        if (!recentlyDisconnectedDevices.some((item) => item.id === recordId)) {
+          recentlyDisconnectedDevices.push({
+            id: recordId,
+            username: String(details.username || "unknown"),
+            disconnectedAt: details.disconnectedAt || new Date(doc.checkedAt).toISOString(),
+            totalBytes: Number(details.totalBytes) || 0,
+            reason: String(details.reason || "session_ended"),
+          });
+        }
+      }
+      if (recentlyDisconnectedDevices.length > 50) {
+        recentlyDisconnectedDevices.length = 50;
+      }
+    } catch {
+      disconnectsHydrated = false;
+    }
+  }
 
   // Time-series ring buffers
   const history5m = []; // 60 samples (every 5s)
@@ -274,6 +382,7 @@ export function createLiveNetworkMonitorService({
   }
 
   async function pollLiveNetworkData() {
+    await Promise.all([ensureThresholdsLoaded(), hydrateRecentDisconnects()]);
     const now = Date.now();
     let routerOnline = false;
     let resourceData = null;
@@ -555,6 +664,20 @@ export function createLiveNetworkMonitorService({
         recentlyDisconnectedDevices.unshift(disconnectedRecord);
         if (recentlyDisconnectedDevices.length > 50) recentlyDisconnectedDevices.pop();
 
+        // Persist disconnect history in the existing SystemHealthCheck collection
+        // using status "unknown" so uptime percentage calculations stay clean.
+        if (canUseMongo()) {
+          SystemHealthCheck.create({
+            componentKey: "live_monitor_disconnect",
+            category: "router",
+            displayName: "Hotspot Client Disconnect",
+            status: "unknown",
+            message: `User ${prevUser} disconnected from Hotspot session.`,
+            details: disconnectedRecord,
+            checkedAt: new Date(disconnectedRecord.disconnectedAt),
+          }).catch(() => {});
+        }
+
         // Mark session ended in history
         for (const historyList of deviceSessionRecords.values()) {
           const active = historyList.find((item) => item.username === prevUser && !item.sessionEnded);
@@ -707,6 +830,7 @@ export function createLiveNetworkMonitorService({
   }
 
   async function getSnapshot({ userRole = "support", forceRefresh = false } = {}) {
+    await ensureThresholdsLoaded();
     const now = Date.now();
     if (!cachedSnapshot || forceRefresh || now - lastPollTime > cacheTtlMs) {
       if (!isPolling) {
@@ -784,6 +908,10 @@ export function createLiveNetworkMonitorService({
     const isPrivileged = ["owner", "administrator"].includes(userRole);
     return {
       ...snapshot,
+      health: {
+        ...snapshot.health,
+        thresholds: { ...thresholds },
+      },
       devices: snapshot.devices.map((device) => ({
         ...device,
         customerPhone: isPrivileged
@@ -856,38 +984,32 @@ export function createLiveNetworkMonitorService({
     getSnapshot,
     handleSseConnection,
     recordActivityEvent,
-    updateThresholds(newThresholds) {
-      if (typeof newThresholds !== "object" || newThresholds === null) {
-        throw new HttpError(400, "Invalid thresholds configuration.");
+    async updateThresholds(newThresholds) {
+      const existing = await ensureThresholdsLoaded({ force: true });
+      const next = sanitizeMonitorThresholds(newThresholds, existing);
+      if (thresholdsStore?.saveThresholds) {
+        const saved = await thresholdsStore.saveThresholds(next);
+        thresholds = sanitizeMonitorThresholds(saved ?? next, next);
+      } else if (canUseMongo()) {
+        await SiteSettings.findOneAndUpdate(
+          { key: "default" },
+          { $set: { liveMonitorThresholds: next } },
+          { upsert: true, returnDocument: "after", setDefaultsOnInsert: true },
+        );
+        thresholds = next;
+      } else if (devStorage?.healthStore?.saveMonitorThresholds) {
+        devStorage.healthStore.saveMonitorThresholds(next);
+        thresholds = next;
+      } else {
+        thresholds = next;
       }
-      if (newThresholds.capacityTarget !== undefined) {
-        const val = Number(newThresholds.capacityTarget);
-        if (!Number.isInteger(val) || val < 1 || val > 10000) {
-          throw new HttpError(400, "Capacity target must be an integer between 1 and 10000.");
-        }
-        thresholds.capacityTarget = val;
+      lastThresholdsLoadAt = Date.now();
+      if (cachedSnapshot?.health) {
+        cachedSnapshot.health.thresholds = { ...thresholds };
       }
-      if (newThresholds.capacityWarningPercent !== undefined) {
-        const val = Number(newThresholds.capacityWarningPercent);
-        if (!Number.isInteger(val) || val < 10 || val > 100) {
-          throw new HttpError(400, "Capacity warning must be between 10% and 100%.");
-        }
-        thresholds.capacityWarningPercent = val;
-      }
-      if (newThresholds.cpuWarningPercent !== undefined) {
-        const val = Number(newThresholds.cpuWarningPercent);
-        if (!Number.isInteger(val) || val < 10 || val > 100) {
-          throw new HttpError(400, "CPU warning must be between 10% and 100%.");
-        }
-        thresholds.cpuWarningPercent = val;
-      }
-      if (newThresholds.memoryWarningPercent !== undefined) {
-        const val = Number(newThresholds.memoryWarningPercent);
-        if (!Number.isInteger(val) || val < 10 || val > 100) {
-          throw new HttpError(400, "Memory warning must be between 10% and 100%.");
-        }
-        thresholds.memoryWarningPercent = val;
-      }
+      return { ...thresholds };
+    },
+    getThresholds() {
       return { ...thresholds };
     },
     getDeviceHistory(identifier) {

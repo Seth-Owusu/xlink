@@ -50,7 +50,10 @@ function classifyRouterOsError(error) {
   };
 }
 
-export function deriveTunnelStatus(gatewayRegistration) {
+export function deriveTunnelStatus(
+  gatewayRegistration,
+  { now = new Date(), handshakeTtlSeconds = 120 } = {},
+) {
   if (!gatewayRegistration) return "not_configured";
   if (gatewayRegistration.status === "revoked") return "revoked";
   if (
@@ -58,6 +61,21 @@ export function deriveTunnelStatus(gatewayRegistration) {
     gatewayRegistration.provisioningStatus === "provisioned" &&
     gatewayRegistration.status === "connected"
   ) {
+    if ("lastHandshakeAt" in gatewayRegistration) {
+      const handshakeRaw = gatewayRegistration.lastHandshakeAt;
+      if (!handshakeRaw) return "offline";
+      const handshakeMs = new Date(handshakeRaw).getTime();
+      const nowMs = now instanceof Date ? now.getTime() : new Date(now).getTime();
+      const ttlMs = Math.max(1, Number(handshakeTtlSeconds) || 120) * 1000;
+      if (
+        !Number.isFinite(handshakeMs) ||
+        !Number.isFinite(nowMs) ||
+        handshakeMs > nowMs + 30_000 ||
+        nowMs - handshakeMs > ttlMs
+      ) {
+        return "offline";
+      }
+    }
     return "connected";
   }
   return "offline";
@@ -71,9 +89,13 @@ export function classifyRouterConnectivity({
   connectionInfo = null,
   liveStatus = null,
   statusError = null,
+  now = new Date(),
+  handshakeTtlSeconds = 120,
 } = {}) {
   const profileSaved = Boolean(routerRecord);
-  const tunnelStatus = deriveTunnelStatus(gatewayRegistration);
+  const tunnelStatus = deriveTunnelStatus(gatewayRegistration, { now, handshakeTtlSeconds });
+  const requiresVerifiedTunnel =
+    Boolean(gatewayRegistration) || connectionInfo?.transport === "vps-proxy";
 
   const simulated = connectionInfo?.simulated === true;
 
@@ -129,6 +151,35 @@ export function classifyRouterConnectivity({
   }
 
   if (liveStatus?.connected === true) {
+    if (liveStatus.cached === true || liveStatus.stale === true) {
+      return {
+        profileSaved,
+        tunnelStatus,
+        managementConnectionStatus: "unknown",
+        routerOsStatus: "unavailable",
+        manageable: false,
+        status: "offline",
+        simulated,
+        managementReason: "Cached management API status is not sufficient to report this router as connected.",
+      };
+    }
+    if (requiresVerifiedTunnel && tunnelStatus !== "connected") {
+      return {
+        profileSaved,
+        tunnelStatus,
+        managementConnectionStatus: "connected",
+        routerOsStatus: "authenticated",
+        manageable: false,
+        status: "offline",
+        simulated,
+        managementReason:
+          tunnelStatus === "revoked"
+            ? "WireGuard peer is revoked; router cannot be reported as connected."
+            : tunnelStatus === "not_configured"
+              ? "WireGuard tunnel registration is required in VPS proxy mode."
+              : "WireGuard tunnel is not connected or its handshake is stale.",
+      };
+    }
     const enabled = routerRecord?.enabled !== false;
     return {
       profileSaved,

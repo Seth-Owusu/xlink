@@ -16,6 +16,7 @@ import {
   formatRouterTlsActivationInstructions,
   validateRouterInstallationGatewaySettings,
 } from "./routerInstallationScript.js";
+import { deriveTunnelStatus } from "./routerConnectivity.js";
 
 const defaultTokenTtlMs = 15 * 60 * 1000;
 const minimumTokenTtlMs = 60 * 1000;
@@ -1079,11 +1080,12 @@ export function createRouterEnrollmentService({
         ? await proxyHealthStore.getProxyStatus()
         : { online: false, lastPollAt: null };
       const enrollState = enrollmentStatus(routerRecord);
-      const tunnelConnected =
-        gatewayRegistration?.active === true &&
-        gatewayRegistration.provisioningStatus === "provisioned" &&
-        gatewayRegistration.status === "connected";
       const currentTime = now();
+      const tunnelStatus = deriveTunnelStatus(gatewayRegistration, {
+        now: currentTime,
+        handshakeTtlSeconds: gatewayReadiness?.handshakeTtlSeconds ?? 120,
+      });
+      const tunnelConnected = tunnelStatus === "connected";
       const proxyHealthFresh = isProxyHealthFresh(proxyHealth, currentTime);
       const proxyAuthenticated =
         Boolean(proxyStatus.online) &&

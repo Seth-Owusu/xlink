@@ -331,6 +331,8 @@ try {
 
   const liveMonitorService = createLiveNetworkMonitorService({
     accessProvisioning,
+    devStorage: storage ?? null,
+    isDbReady: () => hasMongoConnection && mongoose.connection.readyState === 1,
   });
   const smsSender = createMoolreSmsSender();
   const loadSettingsForServices = storage

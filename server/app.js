@@ -521,27 +521,40 @@ export function createApp({
 
   app.use(notFoundHandler);
   app.use((error, request, response, next) => {
-    if (
-      error &&
-      (error.name === "MongooseError" ||
-        error.name === "MongoNetworkError" ||
-        error.name === "MongoServerSelectionError" ||
-        (typeof error.message === "string" && error.message.includes("buffering timed out")))
-    ) {
-      console.warn("[AI Studio] Database offline — returning mock empty response");
-      if (request.method === "GET") {
-        return response.json(
-          request.path.endsWith("s") || request.path.endsWith("s/") ? [] : {},
-        );
-      }
-      return response
-        .status(503)
-        .json({ error: { status: 503, message: "Service temporarily unavailable (database offline)" } });
+    if (isDatabaseUnavailableError(error)) {
+      console.error("Database unavailable during API request", {
+        method: request.method,
+        path: request.path,
+        error: error.name ?? "Error",
+      });
+      response.status(503).json({
+        error: {
+          status: 503,
+          code: "DATABASE_UNAVAILABLE",
+          message: "Service is temporarily unavailable because the database is offline.",
+        },
+      });
+      return;
     }
     next(error);
   });
   app.use(errorHandler);
   return app;
+}
+
+function isDatabaseUnavailableError(error) {
+  if (!error || typeof error !== "object") return false;
+  if (error.name === "ValidationError" || error.name === "CastError") return false;
+  if (
+    error.name === "MongooseError" ||
+    error.name === "MongoNetworkError" ||
+    error.name === "MongoNetworkTimeoutError" ||
+    error.name === "MongoServerSelectionError" ||
+    error.name === "MongoNotConnectedError"
+  ) {
+    return true;
+  }
+  return typeof error.message === "string" && error.message.includes("buffering timed out");
 }
 
 function isAllowedOrigin(origin, allowedOrigins) {

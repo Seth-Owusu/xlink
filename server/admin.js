@@ -8,6 +8,7 @@ import { Package } from "./models/Package.js";
 import { Router } from "./models/Router.js";
 import { RouterGatewayRegistration } from "./models/RouterGatewayRegistration.js";
 import { HttpError } from "./errors.js";
+import { deriveTunnelStatus } from "./routerConnectivity.js";
 
 const rolesAllowedToManagePackages = new Set(["owner", "administrator"]);
 const allowedPackageFields = new Set([
@@ -621,7 +622,37 @@ export function createAdminRouter({
   router.get("/routers", requireAdmin(userRepository), async (_request, response, next) => {
     try {
       const routers = await routerRepository.list();
-      response.json({ routers: routers.map(serializeRouter) });
+      let gatewayByRouterId = new Map();
+      if (routerGatewayService?.listRouterRegistrations) {
+        try {
+          const registrations = await routerGatewayService.listRouterRegistrations();
+          if (Array.isArray(registrations)) {
+            gatewayByRouterId = new Map(
+              registrations.map((registration) => [String(registration.routerId), registration]),
+            );
+          }
+        } catch {
+          gatewayByRouterId = new Map();
+        }
+      }
+      const currentTime = routerGatewayService?.getNow?.() ?? new Date();
+      const handshakeTtlSeconds = routerGatewayService?.getHandshakeTtlSeconds?.() ?? 120;
+      response.json({
+        routers: routers.map((routerRecord) => {
+          const serialized = serializeRouter(routerRecord);
+          const registration = gatewayByRouterId.get(serialized.id) ?? null;
+          if (registration) {
+            const tunnelStatus = deriveTunnelStatus(registration, {
+              now: currentTime,
+              handshakeTtlSeconds,
+            });
+            if (tunnelStatus !== "connected" && serialized.connectionStatus === "online") {
+              serialized.connectionStatus = "offline";
+            }
+          }
+          return serialized;
+        }),
+      });
     } catch (error) {
       next(error);
     }

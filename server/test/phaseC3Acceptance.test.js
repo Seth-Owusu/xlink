@@ -363,6 +363,7 @@ function createC3Harness({
         async getBusinessOwnerId(admin) { return admin.id; },
       },
       routerGatewayService: {
+        getNow: clock.now,
         async listRouterRegistrations() { return [...gatewayRegistrations.values()]; },
         async getRouterRegistration(id) {
           return { registration: gatewayRegistrations.get(String(id)) ?? null };
@@ -382,6 +383,7 @@ function createC3Harness({
         async listEnabled() { return routers.filter((router) => router.enabled !== false); },
       },
       routerGatewayService: {
+        getNow: clock.now,
         async listRouterRegistrations() { return [...gatewayRegistrations.values()]; },
       },
       transactionRepository: {

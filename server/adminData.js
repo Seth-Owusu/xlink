@@ -2353,6 +2353,8 @@ export function createAdminDataRouter({
             connectionInfo: configuredTargetMatches ? connectionInfo : null,
             liveStatus: configuredTargetMatches ? liveStatus : null,
             statusError: configuredTargetMatches ? statusError : null,
+            now: routerGatewayService?.getNow?.() ?? new Date(),
+            handshakeTtlSeconds: routerGatewayService?.getHandshakeTtlSeconds?.() ?? 120,
           });
           return {
             id: routerId,
@@ -2404,7 +2406,7 @@ export function createAdminDataRouter({
   router.patch("/network/thresholds", async (request, response, next) => {
     try {
       requireManagement(request);
-      const updated = liveMonitorService.updateThresholds(request.body);
+      const updated = await liveMonitorService.updateThresholds(request.body);
       await AuditLog.create({
         actorId: request.admin.id,
         action: "network.thresholds_update",

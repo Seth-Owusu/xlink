@@ -236,11 +236,13 @@ export interface AdminGatewayOperationsAudit {
 
 export class AdminApiError extends Error {
   readonly status: number;
+  readonly code?: string;
 
-  constructor(message: string, status: number) {
+  constructor(message: string, status: number, code?: string) {
     super(message);
     this.name = "AdminApiError";
     this.status = status;
+    this.code = code;
   }
 }
 
@@ -289,7 +291,8 @@ async function adminRequest<T>(path: string, init: RequestInit = {}): Promise<T>
           : response.status >= 500
             ? "The admin service is unavailable. Start the API server and verify its database connection."
             : `The admin request failed (HTTP ${response.status}).`;
-    throw new AdminApiError(message, response.status);
+    const code = getAdminDataErrorCode(payload) ?? undefined;
+    throw new AdminApiError(message, response.status, code);
   }
   return payload as T;
 }
@@ -637,7 +640,8 @@ async function adminDataRequest<T>(path: string, init: RequestInit = {}): Promis
       ?? (response.status === 401
         ? "Sign in is required."
         : "The administration data service is unavailable.");
-    throw new AdminApiError(message, response.status);
+    const code = getAdminDataErrorCode(payload) ?? undefined;
+    throw new AdminApiError(message, response.status, code);
   }
   if (!payload) {
     throw new AdminApiError("The administration data service returned an empty response.", response.status);
@@ -650,6 +654,13 @@ function getAdminDataErrorMessage(payload: unknown): string | null {
   const error = payload.error;
   if (typeof error !== "object" || error === null || !("message" in error)) return null;
   return typeof error.message === "string" ? error.message : null;
+}
+
+function getAdminDataErrorCode(payload: unknown): string | null {
+  if (typeof payload !== "object" || payload === null || !("error" in payload)) return null;
+  const error = payload.error;
+  if (typeof error !== "object" || error === null || !("code" in error)) return null;
+  return typeof error.code === "string" ? error.code : null;
 }
 
 export async function getAdminDashboard(): Promise<AdminDashboardData> {

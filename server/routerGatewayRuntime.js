@@ -824,6 +824,7 @@ export function createRouterGatewayRuntimeService({
         : "No fresh authenticated report from the configured WireGuard gateway agent.",
       lastAgentHeartbeatAt: agent?.lastSeenAt ?? null,
       interfaceName: agent?.interfaceName ?? null,
+      handshakeTtlSeconds,
     };
   }
 
@@ -1069,6 +1070,8 @@ export function createRouterGatewayRuntimeService({
     getRouterRegistration,
     listRouterRegistrations,
     getProvisioningStatus,
+    getHandshakeTtlSeconds: () => handshakeTtlSeconds,
+    getNow: () => now(),
     getInstallationConfiguration,
     pollAgent,
     completeJob,

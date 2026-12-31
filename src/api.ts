@@ -1,18 +1,45 @@
 import { getPublicApiUrl } from "./config";
 import type { HotspotPackage, PortalLayout, PublicSiteSettings } from "./types";
 
+export class ApiError extends Error {
+  status: number;
+  code?: string;
+
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
 async function fetchJson(path: string): Promise<unknown> {
   const response = await fetch(getPublicApiUrl(path), {
     headers: { Accept: "application/json" },
   });
 
   if (!response.ok) {
-    throw new Error(`Request failed (${response.status}) for ${path}`);
+    let message = `Request failed (${response.status}) for ${path}`;
+    let code: string | undefined;
+    try {
+      const errorPayload: unknown = await response.json();
+      if (isRecord(errorPayload) && isRecord(errorPayload.error)) {
+        if (typeof errorPayload.error.message === "string") {
+          message = errorPayload.error.message;
+        }
+        if (typeof errorPayload.error.code === "string") {
+          code = errorPayload.error.code;
+        }
+      }
+    } catch {
+      // Keep default HTTP status message.
+    }
+    throw new ApiError(message, response.status, code);
   }
 
   const contentType = response.headers.get("content-type") ?? "";
   if (!contentType.includes("application/json")) {
-    throw new Error(`Expected JSON from ${path}`);
+    throw new ApiError(`Expected JSON from ${path}`, response.status);
   }
 
   return response.json();

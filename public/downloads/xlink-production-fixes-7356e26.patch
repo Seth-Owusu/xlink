@@ -1,0 +1,1166 @@
+diff --git a/server/admin.js b/server/admin.js
+index 7246235..501adb3 100644
+--- a/server/admin.js
++++ b/server/admin.js
+@@ -8,6 +8,7 @@ import { Package } from "./models/Package.js";
+ import { Router } from "./models/Router.js";
+ import { RouterGatewayRegistration } from "./models/RouterGatewayRegistration.js";
+ import { HttpError } from "./errors.js";
++import { deriveTunnelStatus } from "./routerConnectivity.js";
+ 
+ const rolesAllowedToManagePackages = new Set(["owner", "administrator"]);
+ const allowedPackageFields = new Set([
+@@ -621,7 +622,37 @@ export function createAdminRouter({
+   router.get("/routers", requireAdmin(userRepository), async (_request, response, next) => {
+     try {
+       const routers = await routerRepository.list();
+-      response.json({ routers: routers.map(serializeRouter) });
++      let gatewayByRouterId = new Map();
++      if (routerGatewayService?.listRouterRegistrations) {
++        try {
++          const registrations = await routerGatewayService.listRouterRegistrations();
++          if (Array.isArray(registrations)) {
++            gatewayByRouterId = new Map(
++              registrations.map((registration) => [String(registration.routerId), registration]),
++            );
++          }
++        } catch {
++          gatewayByRouterId = new Map();
++        }
++      }
++      const currentTime = routerGatewayService?.getNow?.() ?? new Date();
++      const handshakeTtlSeconds = routerGatewayService?.getHandshakeTtlSeconds?.() ?? 120;
++      response.json({
++        routers: routers.map((routerRecord) => {
++          const serialized = serializeRouter(routerRecord);
++          const registration = gatewayByRouterId.get(serialized.id) ?? null;
++          if (registration) {
++            const tunnelStatus = deriveTunnelStatus(registration, {
++              now: currentTime,
++              handshakeTtlSeconds,
++            });
++            if (tunnelStatus !== "connected" && serialized.connectionStatus === "online") {
++              serialized.connectionStatus = "offline";
++            }
++          }
++          return serialized;
++        }),
++      });
+     } catch (error) {
+       next(error);
+     }
+diff --git a/server/adminData.js b/server/adminData.js
+index 2067695..c144d96 100644
+--- a/server/adminData.js
++++ b/server/adminData.js
+@@ -2353,6 +2353,8 @@ export function createAdminDataRouter({
+             connectionInfo: configuredTargetMatches ? connectionInfo : null,
+             liveStatus: configuredTargetMatches ? liveStatus : null,
+             statusError: configuredTargetMatches ? statusError : null,
++            now: routerGatewayService?.getNow?.() ?? new Date(),
++            handshakeTtlSeconds: routerGatewayService?.getHandshakeTtlSeconds?.() ?? 120,
+           });
+           return {
+             id: routerId,
+@@ -2404,7 +2406,7 @@ export function createAdminDataRouter({
+   router.patch("/network/thresholds", async (request, response, next) => {
+     try {
+       requireManagement(request);
+-      const updated = liveMonitorService.updateThresholds(request.body);
++      const updated = await liveMonitorService.updateThresholds(request.body);
+       await AuditLog.create({
+         actorId: request.admin.id,
+         action: "network.thresholds_update",
+diff --git a/server/app.js b/server/app.js
+index 634aa60..4463d5d 100644
+--- a/server/app.js
++++ b/server/app.js
+@@ -521,22 +521,20 @@ export function createApp({
+ 
+   app.use(notFoundHandler);
+   app.use((error, request, response, next) => {
+-    if (
+-      error &&
+-      (error.name === "MongooseError" ||
+-        error.name === "MongoNetworkError" ||
+-        error.name === "MongoServerSelectionError" ||
+-        (typeof error.message === "string" && error.message.includes("buffering timed out")))
+-    ) {
+-      console.warn("[AI Studio] Database offline — returning mock empty response");
+-      if (request.method === "GET") {
+-        return response.json(
+-          request.path.endsWith("s") || request.path.endsWith("s/") ? [] : {},
+-        );
+-      }
+-      return response
+-        .status(503)
+-        .json({ error: { status: 503, message: "Service temporarily unavailable (database offline)" } });
++    if (isDatabaseUnavailableError(error)) {
++      console.error("Database unavailable during API request", {
++        method: request.method,
++        path: request.path,
++        error: error.name ?? "Error",
++      });
++      response.status(503).json({
++        error: {
++          status: 503,
++          code: "DATABASE_UNAVAILABLE",
++          message: "Service is temporarily unavailable because the database is offline.",
++        },
++      });
++      return;
+     }
+     next(error);
+   });
+@@ -544,6 +542,21 @@ export function createApp({
+   return app;
+ }
+ 
++function isDatabaseUnavailableError(error) {
++  if (!error || typeof error !== "object") return false;
++  if (error.name === "ValidationError" || error.name === "CastError") return false;
++  if (
++    error.name === "MongooseError" ||
++    error.name === "MongoNetworkError" ||
++    error.name === "MongoNetworkTimeoutError" ||
++    error.name === "MongoServerSelectionError" ||
++    error.name === "MongoNotConnectedError"
++  ) {
++    return true;
++  }
++  return typeof error.message === "string" && error.message.includes("buffering timed out");
++}
++
+ function isAllowedOrigin(origin, allowedOrigins) {
+   return allowedOrigins.includes(origin);
+ }
+diff --git a/server/developmentStorage.js b/server/developmentStorage.js
+index 919cf8c..5fac7f0 100644
+--- a/server/developmentStorage.js
++++ b/server/developmentStorage.js
+@@ -430,6 +430,13 @@ export function createDevelopmentStorage({ email, passwordHash }) {
+         settings.healthAlertPreferences = copy(prefs);
+         return copy(settings.healthAlertPreferences);
+       },
++      getMonitorThresholds() {
++        return copy(settings.liveMonitorThresholds ?? null);
++      },
++      saveMonitorThresholds(nextThresholds) {
++        settings.liveMonitorThresholds = copy(nextThresholds);
++        return copy(settings.liveMonitorThresholds);
++      },
+       getDataSnapshot() {
+         return {
+           routers: [...routerRecords.values()].map(copy),
+diff --git a/server/index.js b/server/index.js
+index 005f99e..375c8e1 100644
+--- a/server/index.js
++++ b/server/index.js
+@@ -331,6 +331,8 @@ try {
+ 
+   const liveMonitorService = createLiveNetworkMonitorService({
+     accessProvisioning,
++    devStorage: storage ?? null,
++    isDbReady: () => hasMongoConnection && mongoose.connection.readyState === 1,
+   });
+   const smsSender = createMoolreSmsSender();
+   const loadSettingsForServices = storage
+diff --git a/server/liveMonitorService.js b/server/liveMonitorService.js
+index febdd56..6389a6e 100644
+--- a/server/liveMonitorService.js
++++ b/server/liveMonitorService.js
+@@ -2,9 +2,54 @@ import { AuditLog } from "./models/AuditLog.js";
+ import { HotspotAccount } from "./models/HotspotAccount.js";
+ import { Customer } from "./models/Customer.js";
+ import { Package } from "./models/Package.js";
++import { SiteSettings } from "./models/SiteSettings.js";
++import { SystemHealthCheck } from "./models/SystemHealthCheck.js";
+ import { HttpError } from "./errors.js";
+ import mongoose from "mongoose";
+ 
++const DEFAULT_MONITOR_THRESHOLDS = Object.freeze({
++  capacityTarget: 50,
++  capacityWarningPercent: 80,
++  cpuWarningPercent: 85,
++  memoryWarningPercent: 90,
++});
++
++function sanitizeMonitorThresholds(input, existing = DEFAULT_MONITOR_THRESHOLDS) {
++  if (typeof input !== "object" || input === null || Array.isArray(input)) {
++    throw new HttpError(400, "Invalid thresholds configuration.");
++  }
++  const next = { ...DEFAULT_MONITOR_THRESHOLDS, ...existing };
++  if (input.capacityTarget !== undefined) {
++    const val = Number(input.capacityTarget);
++    if (!Number.isInteger(val) || val < 1 || val > 10000) {
++      throw new HttpError(400, "Capacity target must be an integer between 1 and 10000.");
++    }
++    next.capacityTarget = val;
++  }
++  if (input.capacityWarningPercent !== undefined) {
++    const val = Number(input.capacityWarningPercent);
++    if (!Number.isInteger(val) || val < 10 || val > 100) {
++      throw new HttpError(400, "Capacity warning must be between 10% and 100%.");
++    }
++    next.capacityWarningPercent = val;
++  }
++  if (input.cpuWarningPercent !== undefined) {
++    const val = Number(input.cpuWarningPercent);
++    if (!Number.isInteger(val) || val < 10 || val > 100) {
++      throw new HttpError(400, "CPU warning must be between 10% and 100%.");
++    }
++    next.cpuWarningPercent = val;
++  }
++  if (input.memoryWarningPercent !== undefined) {
++    const val = Number(input.memoryWarningPercent);
++    if (!Number.isInteger(val) || val < 10 || val > 100) {
++      throw new HttpError(400, "Memory warning must be between 10% and 100%.");
++    }
++    next.memoryWarningPercent = val;
++  }
++  return next;
++}
++
+ export function parseMikrotikUptime(uptime) {
+   if (!uptime) return 0;
+   if (typeof uptime === "number") return Math.max(0, Math.floor(uptime));
+@@ -140,6 +185,10 @@ export function createLiveNetworkMonitorService({
+   accessProvisioning = null,
+   pollIntervalMs = 4000,
+   cacheTtlMs = 3000,
++  devStorage = null,
++  isDbReady = () => mongoose.connection?.readyState === 1,
++  thresholdsStore = null,
++  thresholdsCacheTtlMs = 5000,
+ } = {}) {
+   let cachedSnapshot = null;
+   let lastPollTime = 0;
+@@ -156,16 +205,75 @@ export function createLiveNetworkMonitorService({
+   // Known active sessions tracking for connect/disconnect event detection
+   const previousActiveUsers = new Set();
+   const recentlyDisconnectedDevices = []; // max 50
++  let disconnectsHydrated = false;
+   const historicalEvents = []; // max 100
+   const deviceSessionRecords = new Map(); // identifier -> Array of sessions
+ 
+-  // Configurable thresholds
+-  const thresholds = {
+-    capacityTarget: 50,
+-    capacityWarningPercent: 80,
+-    cpuWarningPercent: 85,
+-    memoryWarningPercent: 90,
+-  };
++  // Configurable thresholds (persisted via SiteSettings / devStorage / injected store)
++  let thresholds = { ...DEFAULT_MONITOR_THRESHOLDS };
++  let lastThresholdsLoadAt = 0;
++
++  function canUseMongo() {
++    return !devStorage && Boolean(isDbReady?.());
++  }
++
++  async function ensureThresholdsLoaded({ force = false } = {}) {
++    const nowMs = Date.now();
++    if (!force && lastThresholdsLoadAt > 0 && nowMs - lastThresholdsLoadAt < thresholdsCacheTtlMs) {
++      return { ...thresholds };
++    }
++    try {
++      let stored = null;
++      if (thresholdsStore?.loadThresholds) {
++        stored = await thresholdsStore.loadThresholds();
++      } else if (canUseMongo()) {
++        const doc = await SiteSettings.findOne({ key: "default" })
++          .select("liveMonitorThresholds")
++          .lean();
++        stored = doc?.liveMonitorThresholds ?? null;
++      } else if (devStorage?.healthStore?.getMonitorThresholds) {
++        stored = devStorage.healthStore.getMonitorThresholds();
++      }
++      if (stored && typeof stored === "object") {
++        thresholds = sanitizeMonitorThresholds(stored, DEFAULT_MONITOR_THRESHOLDS);
++      } else {
++        thresholds = { ...DEFAULT_MONITOR_THRESHOLDS };
++      }
++      lastThresholdsLoadAt = nowMs;
++    } catch {
++      // Retain last known thresholds safely on transient read failures.
++    }
++    return { ...thresholds };
++  }
++
++  async function hydrateRecentDisconnects() {
++    if (disconnectsHydrated || !canUseMongo()) return;
++    disconnectsHydrated = true;
++    try {
++      const docs = await SystemHealthCheck.find({ componentKey: "live_monitor_disconnect" })
++        .sort({ checkedAt: -1 })
++        .limit(50)
++        .lean();
++      for (const doc of docs) {
++        const details = doc.details && typeof doc.details === "object" ? doc.details : {};
++        const recordId = details.id ? String(details.id) : String(doc._id);
++        if (!recentlyDisconnectedDevices.some((item) => item.id === recordId)) {
++          recentlyDisconnectedDevices.push({
++            id: recordId,
++            username: String(details.username || "unknown"),
++            disconnectedAt: details.disconnectedAt || new Date(doc.checkedAt).toISOString(),
++            totalBytes: Number(details.totalBytes) || 0,
++            reason: String(details.reason || "session_ended"),
++          });
++        }
++      }
++      if (recentlyDisconnectedDevices.length > 50) {
++        recentlyDisconnectedDevices.length = 50;
++      }
++    } catch {
++      disconnectsHydrated = false;
++    }
++  }
+ 
+   // Time-series ring buffers
+   const history5m = []; // 60 samples (every 5s)
+@@ -274,6 +382,7 @@ export function createLiveNetworkMonitorService({
+   }
+ 
+   async function pollLiveNetworkData() {
++    await Promise.all([ensureThresholdsLoaded(), hydrateRecentDisconnects()]);
+     const now = Date.now();
+     let routerOnline = false;
+     let resourceData = null;
+@@ -555,6 +664,20 @@ export function createLiveNetworkMonitorService({
+         recentlyDisconnectedDevices.unshift(disconnectedRecord);
+         if (recentlyDisconnectedDevices.length > 50) recentlyDisconnectedDevices.pop();
+ 
++        // Persist disconnect history in the existing SystemHealthCheck collection
++        // using status "unknown" so uptime percentage calculations stay clean.
++        if (canUseMongo()) {
++          SystemHealthCheck.create({
++            componentKey: "live_monitor_disconnect",
++            category: "router",
++            displayName: "Hotspot Client Disconnect",
++            status: "unknown",
++            message: `User ${prevUser} disconnected from Hotspot session.`,
++            details: disconnectedRecord,
++            checkedAt: new Date(disconnectedRecord.disconnectedAt),
++          }).catch(() => {});
++        }
++
+         // Mark session ended in history
+         for (const historyList of deviceSessionRecords.values()) {
+           const active = historyList.find((item) => item.username === prevUser && !item.sessionEnded);
+@@ -707,6 +830,7 @@ export function createLiveNetworkMonitorService({
+   }
+ 
+   async function getSnapshot({ userRole = "support", forceRefresh = false } = {}) {
++    await ensureThresholdsLoaded();
+     const now = Date.now();
+     if (!cachedSnapshot || forceRefresh || now - lastPollTime > cacheTtlMs) {
+       if (!isPolling) {
+@@ -784,6 +908,10 @@ export function createLiveNetworkMonitorService({
+     const isPrivileged = ["owner", "administrator"].includes(userRole);
+     return {
+       ...snapshot,
++      health: {
++        ...snapshot.health,
++        thresholds: { ...thresholds },
++      },
+       devices: snapshot.devices.map((device) => ({
+         ...device,
+         customerPhone: isPrivileged
+@@ -856,40 +984,34 @@ export function createLiveNetworkMonitorService({
+     getSnapshot,
+     handleSseConnection,
+     recordActivityEvent,
+-    updateThresholds(newThresholds) {
+-      if (typeof newThresholds !== "object" || newThresholds === null) {
+-        throw new HttpError(400, "Invalid thresholds configuration.");
+-      }
+-      if (newThresholds.capacityTarget !== undefined) {
+-        const val = Number(newThresholds.capacityTarget);
+-        if (!Number.isInteger(val) || val < 1 || val > 10000) {
+-          throw new HttpError(400, "Capacity target must be an integer between 1 and 10000.");
+-        }
+-        thresholds.capacityTarget = val;
+-      }
+-      if (newThresholds.capacityWarningPercent !== undefined) {
+-        const val = Number(newThresholds.capacityWarningPercent);
+-        if (!Number.isInteger(val) || val < 10 || val > 100) {
+-          throw new HttpError(400, "Capacity warning must be between 10% and 100%.");
+-        }
+-        thresholds.capacityWarningPercent = val;
+-      }
+-      if (newThresholds.cpuWarningPercent !== undefined) {
+-        const val = Number(newThresholds.cpuWarningPercent);
+-        if (!Number.isInteger(val) || val < 10 || val > 100) {
+-          throw new HttpError(400, "CPU warning must be between 10% and 100%.");
+-        }
+-        thresholds.cpuWarningPercent = val;
++    async updateThresholds(newThresholds) {
++      const existing = await ensureThresholdsLoaded({ force: true });
++      const next = sanitizeMonitorThresholds(newThresholds, existing);
++      if (thresholdsStore?.saveThresholds) {
++        const saved = await thresholdsStore.saveThresholds(next);
++        thresholds = sanitizeMonitorThresholds(saved ?? next, next);
++      } else if (canUseMongo()) {
++        await SiteSettings.findOneAndUpdate(
++          { key: "default" },
++          { $set: { liveMonitorThresholds: next } },
++          { upsert: true, returnDocument: "after", setDefaultsOnInsert: true },
++        );
++        thresholds = next;
++      } else if (devStorage?.healthStore?.saveMonitorThresholds) {
++        devStorage.healthStore.saveMonitorThresholds(next);
++        thresholds = next;
++      } else {
++        thresholds = next;
+       }
+-      if (newThresholds.memoryWarningPercent !== undefined) {
+-        const val = Number(newThresholds.memoryWarningPercent);
+-        if (!Number.isInteger(val) || val < 10 || val > 100) {
+-          throw new HttpError(400, "Memory warning must be between 10% and 100%.");
+-        }
+-        thresholds.memoryWarningPercent = val;
++      lastThresholdsLoadAt = Date.now();
++      if (cachedSnapshot?.health) {
++        cachedSnapshot.health.thresholds = { ...thresholds };
+       }
+       return { ...thresholds };
+     },
++    getThresholds() {
++      return { ...thresholds };
++    },
+     getDeviceHistory(identifier) {
+       const history = deviceSessionRecords.get(identifier) || [];
+       return {
+diff --git a/server/models/SiteSettings.js b/server/models/SiteSettings.js
+index d2fd435..f2b463d 100644
+--- a/server/models/SiteSettings.js
++++ b/server/models/SiteSettings.js
+@@ -145,6 +145,12 @@ const siteSettingsSchema = new mongoose.Schema(
+       cpuCriticalPercent: { type: Number, min: 60, max: 99, default: 95 },
+       retentionDays: { type: Number, min: 1, max: 180, default: 30 },
+     },
++    liveMonitorThresholds: {
++      capacityTarget: { type: Number, min: 1, max: 10000, default: 50 },
++      capacityWarningPercent: { type: Number, min: 10, max: 100, default: 80 },
++      cpuWarningPercent: { type: Number, min: 10, max: 100, default: 85 },
++      memoryWarningPercent: { type: Number, min: 10, max: 100, default: 90 },
++    },
+   },
+   { timestamps: true, strict: "throw" },
+ );
+diff --git a/server/routerConnectivity.js b/server/routerConnectivity.js
+index 97f1a71..fa26e2c 100644
+--- a/server/routerConnectivity.js
++++ b/server/routerConnectivity.js
+@@ -50,7 +50,10 @@ function classifyRouterOsError(error) {
+   };
+ }
+ 
+-export function deriveTunnelStatus(gatewayRegistration) {
++export function deriveTunnelStatus(
++  gatewayRegistration,
++  { now = new Date(), handshakeTtlSeconds = 120 } = {},
++) {
+   if (!gatewayRegistration) return "not_configured";
+   if (gatewayRegistration.status === "revoked") return "revoked";
+   if (
+@@ -58,6 +61,21 @@ export function deriveTunnelStatus(gatewayRegistration) {
+     gatewayRegistration.provisioningStatus === "provisioned" &&
+     gatewayRegistration.status === "connected"
+   ) {
++    if ("lastHandshakeAt" in gatewayRegistration) {
++      const handshakeRaw = gatewayRegistration.lastHandshakeAt;
++      if (!handshakeRaw) return "offline";
++      const handshakeMs = new Date(handshakeRaw).getTime();
++      const nowMs = now instanceof Date ? now.getTime() : new Date(now).getTime();
++      const ttlMs = Math.max(1, Number(handshakeTtlSeconds) || 120) * 1000;
++      if (
++        !Number.isFinite(handshakeMs) ||
++        !Number.isFinite(nowMs) ||
++        handshakeMs > nowMs + 30_000 ||
++        nowMs - handshakeMs > ttlMs
++      ) {
++        return "offline";
++      }
++    }
+     return "connected";
+   }
+   return "offline";
+@@ -71,9 +89,13 @@ export function classifyRouterConnectivity({
+   connectionInfo = null,
+   liveStatus = null,
+   statusError = null,
++  now = new Date(),
++  handshakeTtlSeconds = 120,
+ } = {}) {
+   const profileSaved = Boolean(routerRecord);
+-  const tunnelStatus = deriveTunnelStatus(gatewayRegistration);
++  const tunnelStatus = deriveTunnelStatus(gatewayRegistration, { now, handshakeTtlSeconds });
++  const requiresVerifiedTunnel =
++    Boolean(gatewayRegistration) || connectionInfo?.transport === "vps-proxy";
+ 
+   const simulated = connectionInfo?.simulated === true;
+ 
+@@ -129,6 +151,35 @@ export function classifyRouterConnectivity({
+   }
+ 
+   if (liveStatus?.connected === true) {
++    if (liveStatus.cached === true || liveStatus.stale === true) {
++      return {
++        profileSaved,
++        tunnelStatus,
++        managementConnectionStatus: "unknown",
++        routerOsStatus: "unavailable",
++        manageable: false,
++        status: "offline",
++        simulated,
++        managementReason: "Cached management API status is not sufficient to report this router as connected.",
++      };
++    }
++    if (requiresVerifiedTunnel && tunnelStatus !== "connected") {
++      return {
++        profileSaved,
++        tunnelStatus,
++        managementConnectionStatus: "connected",
++        routerOsStatus: "authenticated",
++        manageable: false,
++        status: "offline",
++        simulated,
++        managementReason:
++          tunnelStatus === "revoked"
++            ? "WireGuard peer is revoked; router cannot be reported as connected."
++            : tunnelStatus === "not_configured"
++              ? "WireGuard tunnel registration is required in VPS proxy mode."
++              : "WireGuard tunnel is not connected or its handshake is stale.",
++      };
++    }
+     const enabled = routerRecord?.enabled !== false;
+     return {
+       profileSaved,
+diff --git a/server/routerEnrollment.js b/server/routerEnrollment.js
+index a718133..98fc110 100644
+--- a/server/routerEnrollment.js
++++ b/server/routerEnrollment.js
+@@ -16,6 +16,7 @@ import {
+   formatRouterTlsActivationInstructions,
+   validateRouterInstallationGatewaySettings,
+ } from "./routerInstallationScript.js";
++import { deriveTunnelStatus } from "./routerConnectivity.js";
+ 
+ const defaultTokenTtlMs = 15 * 60 * 1000;
+ const minimumTokenTtlMs = 60 * 1000;
+@@ -1079,11 +1080,12 @@ export function createRouterEnrollmentService({
+         ? await proxyHealthStore.getProxyStatus()
+         : { online: false, lastPollAt: null };
+       const enrollState = enrollmentStatus(routerRecord);
+-      const tunnelConnected =
+-        gatewayRegistration?.active === true &&
+-        gatewayRegistration.provisioningStatus === "provisioned" &&
+-        gatewayRegistration.status === "connected";
+       const currentTime = now();
++      const tunnelStatus = deriveTunnelStatus(gatewayRegistration, {
++        now: currentTime,
++        handshakeTtlSeconds: gatewayReadiness?.handshakeTtlSeconds ?? 120,
++      });
++      const tunnelConnected = tunnelStatus === "connected";
+       const proxyHealthFresh = isProxyHealthFresh(proxyHealth, currentTime);
+       const proxyAuthenticated =
+         Boolean(proxyStatus.online) &&
+diff --git a/server/routerGatewayRuntime.js b/server/routerGatewayRuntime.js
+index 0f768c8..8a499f6 100644
+--- a/server/routerGatewayRuntime.js
++++ b/server/routerGatewayRuntime.js
+@@ -824,6 +824,7 @@ export function createRouterGatewayRuntimeService({
+         : "No fresh authenticated report from the configured WireGuard gateway agent.",
+       lastAgentHeartbeatAt: agent?.lastSeenAt ?? null,
+       interfaceName: agent?.interfaceName ?? null,
++      handshakeTtlSeconds,
+     };
+   }
+ 
+@@ -1069,6 +1070,8 @@ export function createRouterGatewayRuntimeService({
+     getRouterRegistration,
+     listRouterRegistrations,
+     getProvisioningStatus,
++    getHandshakeTtlSeconds: () => handshakeTtlSeconds,
++    getNow: () => now(),
+     getInstallationConfiguration,
+     pollAgent,
+     completeJob,
+diff --git a/server/test/phaseC3Acceptance.test.js b/server/test/phaseC3Acceptance.test.js
+index 85387d3..6efb4c6 100644
+--- a/server/test/phaseC3Acceptance.test.js
++++ b/server/test/phaseC3Acceptance.test.js
+@@ -363,6 +363,7 @@ function createC3Harness({
+         async getBusinessOwnerId(admin) { return admin.id; },
+       },
+       routerGatewayService: {
++        getNow: clock.now,
+         async listRouterRegistrations() { return [...gatewayRegistrations.values()]; },
+         async getRouterRegistration(id) {
+           return { registration: gatewayRegistrations.get(String(id)) ?? null };
+@@ -382,6 +383,7 @@ function createC3Harness({
+         async listEnabled() { return routers.filter((router) => router.enabled !== false); },
+       },
+       routerGatewayService: {
++        getNow: clock.now,
+         async listRouterRegistrations() { return [...gatewayRegistrations.values()]; },
+       },
+       transactionRepository: {
+diff --git a/server/test/productionHardeningFixes.test.js b/server/test/productionHardeningFixes.test.js
+new file mode 100644
+index 0000000..bdaf8fd
+--- /dev/null
++++ b/server/test/productionHardeningFixes.test.js
+@@ -0,0 +1,446 @@
++import assert from "node:assert/strict";
++import bcrypt from "bcryptjs";
++import { test } from "node:test";
++import request from "supertest";
++import { createApp } from "../app.js";
++import { createDevelopmentStorage } from "../developmentStorage.js";
++import { createLiveNetworkMonitorService } from "../liveMonitorService.js";
++import { SiteSettings } from "../models/SiteSettings.js";
++import { classifyRouterConnectivity, deriveTunnelStatus } from "../routerConnectivity.js";
++import { createRouterEnrollmentService } from "../routerEnrollment.js";
++
++const ORIGIN = "http://localhost:5173";
++const SESSION_SECRET = "test-session-secret-with-at-least-32-characters";
++const ROUTER_ID = "607f1f77bcf86cd799439011";
++const OWNER_ID = "607f1f77bcf86cd799439099";
++
++function createDbError(name, message) {
++  const err = new Error(message);
++  err.name = name;
++  return err;
++}
++
++test("FIX 1: production MongoDB outages return HTTP 503 DATABASE_UNAVAILABLE on GET and POST, never HTTP 200 empty arrays", async () => {
++  const prevNodeEnv = process.env.NODE_ENV;
++  process.env.NODE_ENV = "production";
++  try {
++    let packageError = createDbError("MongoServerSelectionError", "Server selection timed out");
++    let settingsError = createDbError("MongooseError", "Operation `sitesettings.findOne()` buffering timed out after 10000ms");
++    let messageError = createDbError("MongoNetworkError", "connection closed");
++
++    const app = createApp({
++      allowedOrigins: [ORIGIN],
++      sessionSecret: SESSION_SECRET,
++      allowMissingSessionStore: true,
++      secureCookies: false,
++      isDatabaseReady: () => false,
++      packageRepository: {
++        async listEnabled() {
++          throw packageError;
++        },
++      },
++      publicSettingsRepository: async () => {
++        throw settingsError;
++      },
++      customerMessageRepository: {
++        async create() {
++          throw messageError;
++        },
++      },
++    });
++
++    // Plural GET endpoint ending in 's' must return 503, not 200 []
++    const pkgRes = await request(app).get("/api/packages");
++    assert.equal(pkgRes.status, 503);
++    assert.equal(pkgRes.body?.error?.status, 503);
++    assert.equal(pkgRes.body?.error?.code, "DATABASE_UNAVAILABLE");
++
++    // Singular GET endpoint with buffering timed out must return 503, not 200 {}
++    const settingsRes = await request(app).get("/api/public/site-settings");
++    assert.equal(settingsRes.status, 503);
++    assert.equal(settingsRes.body?.error?.status, 503);
++    assert.equal(settingsRes.body?.error?.code, "DATABASE_UNAVAILABLE");
++
++    // POST mutation with MongoNetworkError must return 503 with DATABASE_UNAVAILABLE
++    const msgRes = await request(app)
++      .post("/api/customer-messages")
++      .set("Origin", ORIGIN)
++      .send({ name: "Ama Mensah", phone: "0241234567", message: "Checking outage handling." });
++    assert.equal(msgRes.status, 503);
++    assert.equal(msgRes.body?.error?.code, "DATABASE_UNAVAILABLE");
++
++    // ValidationError and CastError must stay HTTP 400 (never masked as 503)
++    packageError = createDbError("ValidationError", "Invalid package query");
++    const valRes = await request(app).get("/api/packages");
++    assert.equal(valRes.status, 400);
++
++    settingsError = createDbError("CastError", "Invalid ObjectId");
++    const castRes = await request(app).get("/api/public/site-settings");
++    assert.equal(castRes.status, 400);
++  } finally {
++    process.env.NODE_ENV = prevNodeEnv;
++  }
++});
++
++test("FIX 1: explicit local development storage still serves GET /api/packages normally", async () => {
++  const storage = createDevelopmentStorage({
++    email: "owner@localhost.test",
++    passwordHash: await bcrypt.hash("development-password", 4),
++  });
++  const app = createApp({
++    ...storage,
++    allowedOrigins: [ORIGIN],
++    sessionSecret: SESSION_SECRET,
++    localRepository: storage.localRepository,
++    isDatabaseReady: () => true,
++  });
++
++  const pkgRes = await request(app).get("/api/packages");
++  assert.equal(pkgRes.status, 200);
++  assert.ok(Array.isArray(pkgRes.body));
++});
++
++test("FIX 2: classifyRouterConnectivity enforces verified WireGuard tunnel and rejects cached management status", () => {
++  const now = new Date("2026-12-30T12:00:00.000Z");
++  const freshHandshake = new Date("2026-12-30T11:59:30.000Z").toISOString();
++  const staleHandshake = new Date("2026-12-30T11:50:00.000Z").toISOString();
++  const routerRecord = { _id: ROUTER_ID, enabled: true, vendor: "mikrotik" };
++
++  // 1. Healthy WireGuard + healthy live management API => online & manageable
++  const healthy = classifyRouterConnectivity({
++    routerRecord,
++    configuredTargetMatches: true,
++    connectorConfigured: true,
++    gatewayRegistration: {
++      routerId: ROUTER_ID,
++      active: true,
++      provisioningStatus: "provisioned",
++      status: "connected",
++      lastHandshakeAt: freshHandshake,
++    },
++    connectionInfo: { transport: "vps-proxy", connectorStatus: "connected", simulated: false },
++    liveStatus: { connected: true },
++    now,
++    handshakeTtlSeconds: 120,
++  });
++  assert.equal(healthy.tunnelStatus, "connected");
++  assert.equal(healthy.managementConnectionStatus, "connected");
++  assert.equal(healthy.manageable, true);
++  assert.equal(healthy.status, "online");
++
++  // 2. Healthy management API + disconnected WireGuard => offline & NOT manageable
++  const wgDown = classifyRouterConnectivity({
++    routerRecord,
++    configuredTargetMatches: true,
++    connectorConfigured: true,
++    gatewayRegistration: {
++      routerId: ROUTER_ID,
++      active: true,
++      provisioningStatus: "provisioned",
++      status: "offline",
++      lastHandshakeAt: freshHandshake,
++    },
++    connectionInfo: { transport: "vps-proxy", connectorStatus: "connected" },
++    liveStatus: { connected: true },
++    now,
++    handshakeTtlSeconds: 120,
++  });
++  assert.equal(wgDown.tunnelStatus, "offline");
++  assert.equal(wgDown.manageable, false);
++  assert.equal(wgDown.status, "offline");
++
++  // 3. Healthy management API + stale WireGuard handshake => offline & NOT manageable
++  const stalePeer = classifyRouterConnectivity({
++    routerRecord,
++    configuredTargetMatches: true,
++    connectorConfigured: true,
++    gatewayRegistration: {
++      routerId: ROUTER_ID,
++      active: true,
++      provisioningStatus: "provisioned",
++      status: "connected",
++      lastHandshakeAt: staleHandshake,
++    },
++    connectionInfo: { transport: "vps-proxy", connectorStatus: "connected" },
++    liveStatus: { connected: true },
++    now,
++    handshakeTtlSeconds: 120,
++  });
++  assert.equal(stalePeer.tunnelStatus, "offline");
++  assert.equal(stalePeer.manageable, false);
++  assert.equal(stalePeer.status, "offline");
++  assert.match(stalePeer.managementReason, /handshake|not connected/i);
++
++  // 4. Healthy management API + revoked WireGuard peer => revoked, offline & NOT manageable
++  const revokedPeer = classifyRouterConnectivity({
++    routerRecord,
++    configuredTargetMatches: true,
++    connectorConfigured: true,
++    gatewayRegistration: {
++      routerId: ROUTER_ID,
++      active: false,
++      provisioningStatus: "revoked",
++      status: "revoked",
++      lastHandshakeAt: freshHandshake,
++    },
++    connectionInfo: { transport: "vps-proxy", connectorStatus: "connected" },
++    liveStatus: { connected: true },
++    now,
++    handshakeTtlSeconds: 120,
++  });
++  assert.equal(revokedPeer.tunnelStatus, "revoked");
++  assert.equal(revokedPeer.manageable, false);
++  assert.equal(revokedPeer.status, "offline");
++
++  // 5. VPS proxy mode without gatewayRegistration => offline & NOT manageable
++  const proxyNoReg = classifyRouterConnectivity({
++    routerRecord,
++    configuredTargetMatches: true,
++    connectorConfigured: true,
++    gatewayRegistration: null,
++    connectionInfo: { transport: "vps-proxy", connectorStatus: "connected" },
++    liveStatus: { connected: true },
++    now,
++  });
++  assert.equal(proxyNoReg.tunnelStatus, "not_configured");
++  assert.equal(proxyNoReg.manageable, false);
++  assert.equal(proxyNoReg.status, "offline");
++
++  // 6. Cached management API status must NOT report online even with healthy WireGuard
++  const cachedMgmt = classifyRouterConnectivity({
++    routerRecord,
++    configuredTargetMatches: true,
++    connectorConfigured: true,
++    gatewayRegistration: {
++      routerId: ROUTER_ID,
++      active: true,
++      provisioningStatus: "provisioned",
++      status: "connected",
++      lastHandshakeAt: freshHandshake,
++    },
++    connectionInfo: { transport: "vps-proxy", connectorStatus: "connected" },
++    liveStatus: { connected: true, cached: true },
++    now,
++    handshakeTtlSeconds: 120,
++  });
++  assert.equal(cachedMgmt.manageable, false);
++  assert.equal(cachedMgmt.status, "offline");
++  assert.match(cachedMgmt.managementReason, /cached/i);
++
++  // 7. Legacy direct router without gatewayRegistration continues to work
++  const legacyDirect = classifyRouterConnectivity({
++    routerRecord,
++    configuredTargetMatches: true,
++    connectorConfigured: true,
++    gatewayRegistration: null,
++    connectionInfo: { transport: "direct", connectorStatus: "connected" },
++    liveStatus: { connected: true },
++    now,
++  });
++  assert.equal(legacyDirect.tunnelStatus, "not_configured");
++  assert.equal(legacyDirect.manageable, true);
++  assert.equal(legacyDirect.status, "online");
++
++  // deriveTunnelStatus also rejects null lastHandshakeAt explicitly
++  assert.equal(
++    deriveTunnelStatus(
++      { active: true, provisioningStatus: "provisioned", status: "connected", lastHandshakeAt: null },
++      { now, handshakeTtlSeconds: 120 },
++    ),
++    "offline",
++  );
++});
++
++test("FIX 2: GET /api/admin/routers and onboarding status never report stale/revoked WireGuard peers as online", async () => {
++  const now = new Date();
++  const staleHandshake = new Date(now.getTime() - 10 * 60 * 1000).toISOString();
++  const storage = createDevelopmentStorage({
++    email: "owner@localhost.test",
++    passwordHash: await bcrypt.hash("development-password", 4),
++  });
++  const routerRecord = {
++    _id: ROUTER_ID,
++    ownerId: OWNER_ID,
++    displayName: "Accra Edge Router",
++    vendor: "mikrotik",
++    enabled: true,
++    registrationStatus: "registered",
++    connectionStatus: "online", // stale cached DB value!
++    managementAddress: "10.89.0.10",
++    createdAt: now,
++    updatedAt: now,
++  };
++  const routerGatewayService = {
++    getHandshakeTtlSeconds: () => 120,
++    async getProvisioningStatus() {
++      return { status: "available", handshakeTtlSeconds: 120, lastAgentHeartbeatAt: now.toISOString() };
++    },
++    async getRouterRegistration() {
++      return {
++        registration: {
++          routerId: ROUTER_ID,
++          active: true,
++          provisioningStatus: "provisioned",
++          status: "connected",
++          lastHandshakeAt: staleHandshake,
++        },
++      };
++    },
++    async listRouterRegistrations() {
++      return [
++        {
++          routerId: ROUTER_ID,
++          active: true,
++          provisioningStatus: "provisioned",
++          status: "connected",
++          lastHandshakeAt: staleHandshake,
++        },
++      ];
++    },
++  };
++
++  const enrollmentService = createRouterEnrollmentService({
++    userRepository: {
++      async findActiveOwner() {
++        return { _id: OWNER_ID, role: "owner", active: true };
++      },
++    },
++    repository: {
++      async findRouterById() {
++        return routerRecord;
++      },
++    },
++    routerGatewayService,
++    proxyHealthStore: {
++      async getProxyStatus() {
++        return { online: true, lastPollAt: now.toISOString() };
++      },
++      async getRouterHealth() {
++        return {
++          reportedAt: now.toISOString(),
++          managementConnectionStatus: "connected",
++          routerOsStatus: "authenticated",
++        };
++      },
++    },
++    now: () => now,
++  });
++
++  const onboarding = await enrollmentService.getOnboardingStatus({
++    routerId: ROUTER_ID,
++    actor: { id: OWNER_ID, role: "owner" },
++  });
++  assert.equal(onboarding.connectionSummary.connected, false);
++  assert.notEqual(onboarding.overallState, "manageable");
++
++  const app = createApp({
++    ...storage,
++    allowedOrigins: [ORIGIN],
++    sessionSecret: SESSION_SECRET,
++    routerRepository: {
++      async list() {
++        return [routerRecord];
++      },
++    },
++    routerGatewayService,
++    isDatabaseReady: () => true,
++  });
++
++  const agent = request.agent(app);
++  await agent
++    .post("/api/admin/auth/login")
++    .set("Origin", ORIGIN)
++    .send({ email: "owner@localhost.test", password: "development-password" });
++  const listRes = await agent.get("/api/admin/routers");
++  assert.equal(listRes.status, 200);
++  const listed = listRes.body.routers.find((item) => item.id === ROUTER_ID);
++  assert.ok(listed);
++  assert.equal(listed.connectionStatus, "offline");
++});
++
++test("FIX 3: monitoring thresholds persist across service restarts, stay consistent across instances, and validate strictly in SiteSettings", async () => {
++  // Confirm SiteSettings schema declares liveMonitorThresholds under strict: "throw"
++  assert.ok(SiteSettings.schema.path("liveMonitorThresholds.capacityTarget"));
++  assert.ok(SiteSettings.schema.path("liveMonitorThresholds.capacityWarningPercent"));
++  assert.ok(SiteSettings.schema.path("liveMonitorThresholds.cpuWarningPercent"));
++  assert.ok(SiteSettings.schema.path("liveMonitorThresholds.memoryWarningPercent"));
++
++  // Shared backing store simulating MongoDB across two backend instances / restarts
++  let persisted = null;
++  const sharedStore = {
++    async loadThresholds() {
++      return persisted ? { ...persisted } : null;
++    },
++    async saveThresholds(next) {
++      persisted = { ...next };
++      return { ...persisted };
++    },
++  };
++  const mockProvisioning = {
++    status: async () => ({ connected: true, identity: "R1", cpuLoad: 20 }),
++    activeSessions: async () => [],
++    interfaceTraffic: async () => [],
++  };
++
++  // Instance A updates thresholds
++  const instanceA = createLiveNetworkMonitorService({
++    accessProvisioning: mockProvisioning,
++    thresholdsStore: sharedStore,
++    thresholdsCacheTtlMs: 25,
++  });
++  const saved = await instanceA.updateThresholds({
++    capacityTarget: 120,
++    capacityWarningPercent: 75,
++    cpuWarningPercent: 70,
++    memoryWarningPercent: 80,
++  });
++  assert.equal(saved.capacityTarget, 120);
++  assert.equal(saved.cpuWarningPercent, 70);
++
++  // Simulated restart: Instance B starts with empty memory and restores saved thresholds
++  const instanceB = createLiveNetworkMonitorService({
++    accessProvisioning: mockProvisioning,
++    thresholdsStore: sharedStore,
++    thresholdsCacheTtlMs: 25,
++  });
++  const snapB = await instanceB.getSnapshot({ forceRefresh: true });
++  assert.deepEqual(snapB.health.thresholds, {
++    capacityTarget: 120,
++    capacityWarningPercent: 75,
++    cpuWarningPercent: 70,
++    memoryWarningPercent: 80,
++  });
++
++  // Instance A updates again; after short cache TTL, Instance B converges (no conflict)
++  await instanceA.updateThresholds({ capacityTarget: 250 });
++  await new Promise((resolve) => setTimeout(resolve, 40));
++  const snapB2 = await instanceB.getSnapshot({ forceRefresh: false });
++  assert.equal(snapB2.health.thresholds.capacityTarget, 250);
++  assert.equal(snapB2.health.thresholds.cpuWarningPercent, 70);
++
++  // Dev storage fallback also persists thresholds across restarted service instances
++  const devStorage = createDevelopmentStorage({
++    email: "owner@localhost.test",
++    passwordHash: await bcrypt.hash("development-password", 4),
++  });
++  const devInstance1 = createLiveNetworkMonitorService({
++    accessProvisioning: mockProvisioning,
++    devStorage,
++  });
++  await devInstance1.updateThresholds({ capacityTarget: 90, memoryWarningPercent: 82 });
++
++  const devInstance2 = createLiveNetworkMonitorService({
++    accessProvisioning: mockProvisioning,
++    devStorage,
++  });
++  const devSnap = await devInstance2.getSnapshot({ forceRefresh: true });
++  assert.equal(devSnap.health.thresholds.capacityTarget, 90);
++  assert.equal(devSnap.health.thresholds.memoryWarningPercent, 82);
++  assert.equal(devSnap.health.thresholds.cpuWarningPercent, 85);
++
++  // Invalid thresholds are rejected with HTTP 400
++  await assert.rejects(
++    () => devInstance2.updateThresholds({ capacityTarget: 0 }),
++    (error) => error.status === 400,
++  );
++});
+diff --git a/src/adminApi.ts b/src/adminApi.ts
+index 148e528..c18a65a 100644
+--- a/src/adminApi.ts
++++ b/src/adminApi.ts
+@@ -236,11 +236,13 @@ export interface AdminGatewayOperationsAudit {
+ 
+ export class AdminApiError extends Error {
+   readonly status: number;
++  readonly code?: string;
+ 
+-  constructor(message: string, status: number) {
++  constructor(message: string, status: number, code?: string) {
+     super(message);
+     this.name = "AdminApiError";
+     this.status = status;
++    this.code = code;
+   }
+ }
+ 
+@@ -289,7 +291,8 @@ async function adminRequest<T>(path: string, init: RequestInit = {}): Promise<T>
+           : response.status >= 500
+             ? "The admin service is unavailable. Start the API server and verify its database connection."
+             : `The admin request failed (HTTP ${response.status}).`;
+-    throw new AdminApiError(message, response.status);
++    const code = getAdminDataErrorCode(payload) ?? undefined;
++    throw new AdminApiError(message, response.status, code);
+   }
+   return payload as T;
+ }
+@@ -637,7 +640,8 @@ async function adminDataRequest<T>(path: string, init: RequestInit = {}): Promis
+       ?? (response.status === 401
+         ? "Sign in is required."
+         : "The administration data service is unavailable.");
+-    throw new AdminApiError(message, response.status);
++    const code = getAdminDataErrorCode(payload) ?? undefined;
++    throw new AdminApiError(message, response.status, code);
+   }
+   if (!payload) {
+     throw new AdminApiError("The administration data service returned an empty response.", response.status);
+@@ -652,6 +656,13 @@ function getAdminDataErrorMessage(payload: unknown): string | null {
+   return typeof error.message === "string" ? error.message : null;
+ }
+ 
++function getAdminDataErrorCode(payload: unknown): string | null {
++  if (typeof payload !== "object" || payload === null || !("error" in payload)) return null;
++  const error = payload.error;
++  if (typeof error !== "object" || error === null || !("code" in error)) return null;
++  return typeof error.code === "string" ? error.code : null;
++}
++
+ export async function getAdminDashboard(): Promise<AdminDashboardData> {
+   return adminDataRequest<AdminDashboardData>("/dashboard");
+ }
+diff --git a/src/api.ts b/src/api.ts
+index b5d825b..1dc75a8 100644
+--- a/src/api.ts
++++ b/src/api.ts
+@@ -1,18 +1,45 @@
+ import { getPublicApiUrl } from "./config";
+ import type { HotspotPackage, PortalLayout, PublicSiteSettings } from "./types";
+ 
++export class ApiError extends Error {
++  status: number;
++  code?: string;
++
++  constructor(message: string, status: number, code?: string) {
++    super(message);
++    this.name = "ApiError";
++    this.status = status;
++    this.code = code;
++  }
++}
++
+ async function fetchJson(path: string): Promise<unknown> {
+   const response = await fetch(getPublicApiUrl(path), {
+     headers: { Accept: "application/json" },
+   });
+ 
+   if (!response.ok) {
+-    throw new Error(`Request failed (${response.status}) for ${path}`);
++    let message = `Request failed (${response.status}) for ${path}`;
++    let code: string | undefined;
++    try {
++      const errorPayload: unknown = await response.json();
++      if (isRecord(errorPayload) && isRecord(errorPayload.error)) {
++        if (typeof errorPayload.error.message === "string") {
++          message = errorPayload.error.message;
++        }
++        if (typeof errorPayload.error.code === "string") {
++          code = errorPayload.error.code;
++        }
++      }
++    } catch {
++      // Keep default HTTP status message.
++    }
++    throw new ApiError(message, response.status, code);
+   }
+ 
+   const contentType = response.headers.get("content-type") ?? "";
+   if (!contentType.includes("application/json")) {
+-    throw new Error(`Expected JSON from ${path}`);
++    throw new ApiError(`Expected JSON from ${path}`, response.status);
+   }
+ 
+   return response.json();
