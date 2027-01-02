@@ -1,4 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
+import { FranceFlag, UkFlag } from "./components/LanguageFlags";
 
 export type SupportedLanguage = "en" | "fr";
 
@@ -588,7 +589,8 @@ export function LanguageSelector({ className = "" }: { className?: string }) {
         onClick={() => setLanguage("en")}
         lang="en"
       >
-        EN
+        <UkFlag />
+        <span>EN</span>
       </button>
       <button
         type="button"
@@ -597,7 +599,8 @@ export function LanguageSelector({ className = "" }: { className?: string }) {
         onClick={() => setLanguage("fr")}
         lang="fr"
       >
-        FR
+        <FranceFlag />
+        <span>FR</span>
       </button>
     </div>
   );

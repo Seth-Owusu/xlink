@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { Link, useNavigate } from "react-router-dom";
+import { FranceFlag, UkFlag } from "../components/LanguageFlags";
 import { ArrowLeft, Eye, EyeOff, KeyRound, QrCode, Smartphone, Wifi } from "lucide-react";
 import {
   getCustomerMe,
@@ -183,16 +184,22 @@ export function CustomerLoginPage() {
           <button
             type="button"
             className={lang === "en" ? "cp-lang-btn is-active" : "cp-lang-btn"}
+            aria-pressed={lang === "en"}
             onClick={() => handleLanguageChange("en")}
+            lang="en"
           >
-            EN
+            <UkFlag />
+            <span>EN</span>
           </button>
           <button
             type="button"
             className={lang === "fr" ? "cp-lang-btn is-active" : "cp-lang-btn"}
+            aria-pressed={lang === "fr"}
             onClick={() => handleLanguageChange("fr")}
+            lang="fr"
           >
-            FR
+            <FranceFlag />
+            <span>FR</span>
           </button>
         </div>
       </header>

@@ -18,9 +18,17 @@ import { Voucher } from "./models/Voucher.js";
 import { Transaction } from "./models/Transaction.js";
 
 const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+const CODE_CHARSETS = {
+  alphanumeric: "ABCDEFGHJKLMNPQRSTUVWXYZ23456789",
+  numeric: "0123456789",
+  letters: "ABCDEFGHJKLMNPQRSTUVWXYZ",
+  hex: "0123456789ABCDEF",
+};
+const VALID_CODE_FORMATS = new Set(Object.keys(CODE_CHARSETS));
 const DEFAULT_QR_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 const MAX_QR_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days max
 const MAX_REDEMPTION_ATTEMPTS = 25;
+const MAX_CODE_GENERATION_ATTEMPTS = 500;
 
 export function hashSecret(value) {
   return createHash("sha256").update(String(value ?? ""), "utf8").digest("hex");
@@ -46,12 +54,88 @@ export function formatVoucherCode(raw) {
   return String(raw ?? "").trim().toUpperCase();
 }
 
-export function generateVoucherCode() {
-  let body = "";
-  for (let i = 0; i < 8; i += 1) {
-    body += CODE_ALPHABET[randomInt(CODE_ALPHABET.length)];
+export function normalizeTicketFormatOptions({
+  codePrefix = "XL",
+  codeFormat = "alphanumeric",
+  codeLength = 8,
+  codeSeparator = "-",
+  passwordFormat = null,
+  passwordLength = null,
+} = {}) {
+  const rawPrefix = codePrefix === null || codePrefix === undefined ? "XL" : String(codePrefix);
+  const cleanPrefix = rawPrefix.trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
+  if (cleanPrefix.length > 8) {
+    throw new HttpError(400, "Ticket prefix must be 8 characters or fewer (letters and numbers only).");
   }
-  return `XL-${body.slice(0, 4)}-${body.slice(4, 8)}`;
+
+  const normalizedFormat = String(codeFormat || "alphanumeric").trim().toLowerCase();
+  if (!VALID_CODE_FORMATS.has(normalizedFormat)) {
+    throw new HttpError(400, "Invalid ticket code format. Choose alphanumeric, numeric, letters, or hex.");
+  }
+
+  const parsedLength = Number(codeLength);
+  if (!Number.isSafeInteger(parsedLength) || parsedLength < 4 || parsedLength > 16) {
+    throw new HttpError(400, "Ticket code length must be a whole number from 4 to 16.");
+  }
+
+  const normalizedSeparator = codeSeparator === "" || codeSeparator === "none" ? "" : "-";
+
+  let normalizedPasswordFormat = null;
+  let parsedPasswordLength = null;
+  if (passwordFormat !== null && passwordFormat !== undefined && passwordFormat !== "") {
+    const pf = String(passwordFormat).trim().toLowerCase();
+    if (!VALID_CODE_FORMATS.has(pf)) {
+      throw new HttpError(400, "Invalid password format. Choose alphanumeric, numeric, letters, or hex.");
+    }
+    normalizedPasswordFormat = pf;
+  }
+  if (passwordLength !== null && passwordLength !== undefined && passwordLength !== "") {
+    const pl = Number(passwordLength);
+    if (!Number.isSafeInteger(pl) || pl < 4 || pl > 16) {
+      throw new HttpError(400, "Password length must be a whole number from 4 to 16.");
+    }
+    parsedPasswordLength = pl;
+  }
+
+  return {
+    codePrefix: cleanPrefix,
+    codeFormat: normalizedFormat,
+    codeLength: parsedLength,
+    codeSeparator: normalizedSeparator,
+    passwordFormat: normalizedPasswordFormat,
+    passwordLength: parsedPasswordLength,
+  };
+}
+
+function randomFromCharset(length, charset) {
+  let out = "";
+  for (let i = 0; i < length; i += 1) {
+    out += charset[randomInt(charset.length)];
+  }
+  return out;
+}
+
+export function generateVoucherCode({
+  prefix = "XL",
+  length = 8,
+  format = "alphanumeric",
+  separator = "-",
+} = {}) {
+  const charset = CODE_CHARSETS[format] || CODE_ALPHABET;
+  const body = randomFromCharset(length, charset);
+  if (!separator) {
+    return `${prefix}${body}`;
+  }
+  const chunks = [];
+  for (let i = 0; i < body.length; i += 4) {
+    chunks.push(body.slice(i, i + 4));
+  }
+  return prefix ? `${prefix}-${chunks.join("-")}` : chunks.join("-");
+}
+
+function generateCustomPassword({ length, format = "alphanumeric" }) {
+  const charset = CODE_CHARSETS[format] || CODE_ALPHABET;
+  return randomFromCharset(length, charset);
 }
 
 export function computeVoucherStatus(voucher, now = new Date()) {
@@ -327,6 +411,12 @@ export function createVoucherService({
     quantity = 1,
     expiresAt = null,
     usageLimit = 1,
+    codePrefix = "XL",
+    codeFormat = "alphanumeric",
+    codeLength = 8,
+    codeSeparator = "-",
+    passwordFormat = null,
+    passwordLength = null,
     actorId = "admin",
     origin = "",
     ipAddress = "",
@@ -337,6 +427,14 @@ export function createVoucherService({
     if (!Number.isSafeInteger(usageLimit) || usageLimit < 1 || usageLimit > 50) {
       throw new HttpError(400, "Usage limit must be a whole number from 1 to 50.");
     }
+    const formatOpts = normalizeTicketFormatOptions({
+      codePrefix,
+      codeFormat,
+      codeLength,
+      codeSeparator,
+      passwordFormat,
+      passwordLength,
+    });
     const plan = await resolvePackageForVoucher(packageId);
     if (!plan || !plan.enabled) {
       throw new HttpError(404, "Package not found or disabled.");
@@ -347,16 +445,46 @@ export function createVoucherService({
     }
     const packageSnapshot = buildPackageSnapshot(plan);
     const issued = [];
+    const usesCustomCode =
+      formatOpts.codePrefix !== "XL" ||
+      formatOpts.codeFormat !== "alphanumeric" ||
+      formatOpts.codeLength !== 8 ||
+      formatOpts.codeSeparator !== "-";
 
     for (let i = 0; i < quantity; i += 1) {
       const credentials = createAccessCredentials();
+      const ticketPassword = formatOpts.passwordLength
+        ? generateCustomPassword({
+            length: formatOpts.passwordLength,
+            format: formatOpts.passwordFormat || "alphanumeric",
+          })
+        : credentials.password;
       let voucherCode;
       let voucher;
       const now = new Date();
 
       if (isUsingDevStorage()) {
-        voucherCode = devStorage.devData.createUniqueVoucherCode();
-        const passwordHash = hashSecret(credentials.password);
+        if (usesCustomCode) {
+          let attempts = 0;
+          do {
+            attempts += 1;
+            if (attempts > MAX_CODE_GENERATION_ATTEMPTS) {
+              throw new HttpError(400, "Could not generate enough unique codes with this format and length. Increase the code length or change the prefix.");
+            }
+            voucherCode = generateVoucherCode({
+              prefix: formatOpts.codePrefix,
+              length: formatOpts.codeLength,
+              format: formatOpts.codeFormat,
+              separator: formatOpts.codeSeparator,
+            });
+          } while (
+            devStorage.devData.findRawVoucherByCode(voucherCode) ||
+            devStorage.devData.findRawVoucherByUsername(voucherCode)
+          );
+        } else {
+          voucherCode = devStorage.devData.createUniqueVoucherCode();
+        }
+        const passwordHash = hashSecret(ticketPassword);
         const tokenHash = hashSecret(voucherCode);
         const record = devStorage.devData.insertVoucherRecord({
           voucherCode,
@@ -398,7 +526,7 @@ export function createVoucherService({
           code: voucherCode,
           voucherCode,
           username: voucherCode,
-          password: credentials.password,
+          password: ticketPassword,
           packageId: String(plan._id ?? plan.id),
           packageName: packageSnapshot.name,
           dataLimitBytes: packageSnapshot.dataLimitBytes,
@@ -421,11 +549,21 @@ export function createVoucherService({
         voucher = record;
       } else {
         let tokenHash;
+        let attempts = 0;
         do {
-          voucherCode = generateVoucherCode();
+          attempts += 1;
+          if (attempts > MAX_CODE_GENERATION_ATTEMPTS) {
+            throw new HttpError(400, "Could not generate enough unique codes with this format and length. Increase the code length or change the prefix.");
+          }
+          voucherCode = generateVoucherCode({
+            prefix: formatOpts.codePrefix,
+            length: formatOpts.codeLength,
+            format: formatOpts.codeFormat,
+            separator: formatOpts.codeSeparator,
+          });
           tokenHash = hashSecret(voucherCode);
         } while (await Voucher.exists({ $or: [{ tokenHash }, { voucherCode }] }));
-        const passwordHash = hashSecret(credentials.password);
+        const passwordHash = hashSecret(ticketPassword);
         const created = await Voucher.create({
           tokenHash,
           voucherCode,
@@ -467,7 +605,7 @@ export function createVoucherService({
           code: voucherCode,
           voucherCode,
           username: voucherCode,
-          password: credentials.password,
+          password: ticketPassword,
           packageId: String(plan._id),
           packageName: packageSnapshot.name,
           dataLimitBytes: packageSnapshot.dataLimitBytes,

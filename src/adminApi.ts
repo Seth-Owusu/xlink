@@ -917,6 +917,12 @@ export async function generateAdminVouchers(input: {
   quantity: number;
   expiresAt: string | null;
   usageLimit?: number;
+  codePrefix?: string;
+  codeFormat?: "alphanumeric" | "numeric" | "letters" | "hex";
+  codeLength?: number;
+  codeSeparator?: "-" | "";
+  passwordFormat?: "alphanumeric" | "numeric" | "letters" | "hex";
+  passwordLength?: number;
 }): Promise<{ vouchers: IssuedVoucher[] }> {
   return adminDataRequest("/vouchers/generate", { method: "POST", body: JSON.stringify(input) });
 }

@@ -1054,6 +1054,77 @@ export function PackagesPage({ admin }: { admin: AdminIdentity }) {
 /* =========================================================================
  * VOUCHERS
  * ========================================================================= */
+type TicketCodeFormat = "alphanumeric" | "numeric" | "letters" | "hex";
+type TicketFormatPreset = "default" | "pin6" | "numeric8" | "vipLetters" | "compact6" | "custom";
+
+interface TicketFormatConfig {
+  preset: TicketFormatPreset;
+  codePrefix: string;
+  codeFormat: TicketCodeFormat;
+  codeLength: number;
+  codeSeparator: "-" | "";
+  passwordFormat: TicketCodeFormat;
+  passwordLength: number;
+}
+
+const TICKET_FORMAT_STORAGE_KEY = "xlink-admin-ticket-format";
+
+const DEFAULT_TICKET_FORMAT: TicketFormatConfig = {
+  preset: "default",
+  codePrefix: "XL",
+  codeFormat: "alphanumeric",
+  codeLength: 8,
+  codeSeparator: "-",
+  passwordFormat: "alphanumeric",
+  passwordLength: 8,
+};
+
+const TICKET_FORMAT_PRESETS: Record<Exclude<TicketFormatPreset, "custom">, Omit<TicketFormatConfig, "preset">> = {
+  default: { codePrefix: "XL", codeFormat: "alphanumeric", codeLength: 8, codeSeparator: "-", passwordFormat: "alphanumeric", passwordLength: 8 },
+  pin6: { codePrefix: "", codeFormat: "numeric", codeLength: 6, codeSeparator: "", passwordFormat: "numeric", passwordLength: 6 },
+  numeric8: { codePrefix: "XL", codeFormat: "numeric", codeLength: 8, codeSeparator: "-", passwordFormat: "numeric", passwordLength: 6 },
+  vipLetters: { codePrefix: "VIP", codeFormat: "letters", codeLength: 6, codeSeparator: "-", passwordFormat: "alphanumeric", passwordLength: 8 },
+  compact6: { codePrefix: "", codeFormat: "alphanumeric", codeLength: 6, codeSeparator: "", passwordFormat: "alphanumeric", passwordLength: 6 },
+};
+
+const SAMPLE_BODIES: Record<TicketCodeFormat, string> = {
+  alphanumeric: "4K8M9P2R7N3W5T6Y",
+  numeric: "5829147036284915",
+  letters: "KMPWTRNZBHGQDFSV",
+  hex: "4A9C2E7F0B3D8156",
+};
+
+function loadSavedTicketFormat(): TicketFormatConfig {
+  try {
+    const raw = window.localStorage.getItem(TICKET_FORMAT_STORAGE_KEY);
+    if (!raw) return DEFAULT_TICKET_FORMAT;
+    const parsed = JSON.parse(raw) as Partial<TicketFormatConfig>;
+    const validFormats = new Set<TicketCodeFormat>(["alphanumeric", "numeric", "letters", "hex"]);
+    return {
+      preset: parsed.preset && (parsed.preset === "custom" || parsed.preset in TICKET_FORMAT_PRESETS) ? parsed.preset : "default",
+      codePrefix: String(parsed.codePrefix ?? "XL").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 8),
+      codeFormat: parsed.codeFormat && validFormats.has(parsed.codeFormat) ? parsed.codeFormat : "alphanumeric",
+      codeLength: Math.min(16, Math.max(4, Number(parsed.codeLength) || 8)),
+      codeSeparator: parsed.codeSeparator === "" ? "" : "-",
+      passwordFormat: parsed.passwordFormat && validFormats.has(parsed.passwordFormat) ? parsed.passwordFormat : "alphanumeric",
+      passwordLength: Math.min(16, Math.max(4, Number(parsed.passwordLength) || 8)),
+    };
+  } catch {
+    return DEFAULT_TICKET_FORMAT;
+  }
+}
+
+function formatSampleTicket(prefix: string, format: TicketCodeFormat, length: number, separator: "-" | ""): string {
+  const safeLen = Math.min(16, Math.max(4, Number(length) || 8));
+  const body = SAMPLE_BODIES[format].slice(0, safeLen);
+  if (!separator) return `${prefix}${body}`;
+  const chunks: string[] = [];
+  for (let i = 0; i < body.length; i += 4) {
+    chunks.push(body.slice(i, i + 4));
+  }
+  return prefix ? `${prefix}-${chunks.join("-")}` : chunks.join("-");
+}
+
 export function VouchersPage() {
   const [vouchers, setVouchers] = useState<VoucherRecord[]>([]);
   const [packages, setPackages] = useState<AdminPackage[]>([]);
@@ -1065,11 +1136,28 @@ export function VouchersPage() {
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("all");
   const [packageFilter, setPackageFilter] = useState("all");
+  const [ticketFormat, setTicketFormat] = useState<TicketFormatConfig>(() => loadSavedTicketFormat());
 
   const [detail, setDetail] = useState<VoucherRecord | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [regenCard, setRegenCard] = useState<IssuedVoucher | null>(null);
   const [smsPhone, setSmsPhone] = useState("");
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(TICKET_FORMAT_STORAGE_KEY, JSON.stringify(ticketFormat));
+    } catch {
+      // Ignore storage failures
+    }
+  }, [ticketFormat]);
+
+  function applyPreset(preset: TicketFormatPreset) {
+    if (preset === "custom") {
+      setTicketFormat((curr) => ({ ...curr, preset: "custom" }));
+      return;
+    }
+    setTicketFormat({ preset, ...TICKET_FORMAT_PRESETS[preset] });
+  }
 
   const loadAll = useCallback(async () => {
     setLoading(true);
@@ -1104,6 +1192,12 @@ export function VouchersPage() {
         quantity: Number(values.get("quantity")),
         usageLimit: Number.isFinite(usageLimitRaw) && usageLimitRaw >= 1 ? Math.floor(usageLimitRaw) : 1,
         expiresAt: expiresRaw ? new Date(`${expiresRaw}T23:59:59.999Z`).toISOString() : null,
+        codePrefix: ticketFormat.codePrefix,
+        codeFormat: ticketFormat.codeFormat,
+        codeLength: ticketFormat.codeLength,
+        codeSeparator: ticketFormat.codeSeparator,
+        passwordFormat: ticketFormat.passwordFormat,
+        passwordLength: ticketFormat.passwordLength,
       });
       setGenerated(result.vouchers);
       setNotice(
@@ -1290,6 +1384,163 @@ export function VouchersPage() {
             <input id="xl-v-exp" name="expiresAt" className="xl-input" type="date" />
           </div>
         </div>
+
+        <div className="xl-ticket-format-box">
+          <div className="xl-ticket-format-head">
+            <h3>Ticket format &amp; length</h3>
+            <span className="xl-panel-meta">Customize username and password style for this batch</span>
+          </div>
+          <div className="xl-form-grid--4">
+            <div className="xl-field">
+              <label htmlFor="xl-v-preset">Preset</label>
+              <select
+                id="xl-v-preset"
+                className="xl-select"
+                value={ticketFormat.preset}
+                onChange={(e) => applyPreset(e.target.value as TicketFormatPreset)}
+              >
+                <option value="default">Default (XL-XXXX-XXXX)</option>
+                <option value="pin6">Short PIN (6 digits)</option>
+                <option value="numeric8">Numeric (XL-8 digits)</option>
+                <option value="vipLetters">VIP Letters (VIP-6 letters)</option>
+                <option value="compact6">Compact (6 chars)</option>
+                <option value="custom">Custom</option>
+              </select>
+            </div>
+            <div className="xl-field">
+              <label htmlFor="xl-v-prefix">Prefix (optional)</label>
+              <input
+                id="xl-v-prefix"
+                className="xl-input xl-mono"
+                type="text"
+                maxLength={8}
+                placeholder="e.g. XL or VIP"
+                value={ticketFormat.codePrefix}
+                onChange={(e) =>
+                  setTicketFormat((curr) => ({
+                    ...curr,
+                    preset: "custom",
+                    codePrefix: e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 8),
+                  }))
+                }
+              />
+            </div>
+            <div className="xl-field">
+              <label htmlFor="xl-v-format">Username format</label>
+              <select
+                id="xl-v-format"
+                className="xl-select"
+                value={ticketFormat.codeFormat}
+                onChange={(e) =>
+                  setTicketFormat((curr) => ({
+                    ...curr,
+                    preset: "custom",
+                    codeFormat: e.target.value as TicketCodeFormat,
+                  }))
+                }
+              >
+                <option value="alphanumeric">Letters &amp; numbers</option>
+                <option value="numeric">Numbers only</option>
+                <option value="letters">Letters only</option>
+                <option value="hex">Hex (0–9, A–F)</option>
+              </select>
+            </div>
+            <div className="xl-field">
+              <label htmlFor="xl-v-len">Username length (4–16)</label>
+              <input
+                id="xl-v-len"
+                className="xl-input xl-tabular"
+                type="number"
+                min={4}
+                max={16}
+                value={ticketFormat.codeLength}
+                onChange={(e) =>
+                  setTicketFormat((curr) => ({
+                    ...curr,
+                    preset: "custom",
+                    codeLength: Math.min(16, Math.max(4, Math.floor(Number(e.target.value) || 4))),
+                  }))
+                }
+              />
+            </div>
+            <div className="xl-field">
+              <label htmlFor="xl-v-sep">Separator</label>
+              <select
+                id="xl-v-sep"
+                className="xl-select"
+                value={ticketFormat.codeSeparator}
+                onChange={(e) =>
+                  setTicketFormat((curr) => ({
+                    ...curr,
+                    preset: "custom",
+                    codeSeparator: e.target.value === "" ? "" : "-",
+                  }))
+                }
+              >
+                <option value="-">Hyphens (-)</option>
+                <option value="">None</option>
+              </select>
+            </div>
+            <div className="xl-field">
+              <label htmlFor="xl-v-pwfmt">Password format</label>
+              <select
+                id="xl-v-pwfmt"
+                className="xl-select"
+                value={ticketFormat.passwordFormat}
+                onChange={(e) =>
+                  setTicketFormat((curr) => ({
+                    ...curr,
+                    preset: "custom",
+                    passwordFormat: e.target.value as TicketCodeFormat,
+                  }))
+                }
+              >
+                <option value="alphanumeric">Letters &amp; numbers</option>
+                <option value="numeric">Numbers only</option>
+                <option value="letters">Letters only</option>
+                <option value="hex">Hex (0–9, A–F)</option>
+              </select>
+            </div>
+            <div className="xl-field">
+              <label htmlFor="xl-v-pwlen">Password length (4–16)</label>
+              <input
+                id="xl-v-pwlen"
+                className="xl-input xl-tabular"
+                type="number"
+                min={4}
+                max={16}
+                value={ticketFormat.passwordLength}
+                onChange={(e) =>
+                  setTicketFormat((curr) => ({
+                    ...curr,
+                    preset: "custom",
+                    passwordLength: Math.min(16, Math.max(4, Math.floor(Number(e.target.value) || 4))),
+                  }))
+                }
+              />
+            </div>
+          </div>
+          <div className="xl-ticket-preview" aria-live="polite">
+            <span>
+              Sample username:{" "}
+              <strong>
+                {formatSampleTicket(
+                  ticketFormat.codePrefix,
+                  ticketFormat.codeFormat,
+                  ticketFormat.codeLength,
+                  ticketFormat.codeSeparator,
+                )}
+              </strong>
+            </span>
+            <span>
+              Sample password:{" "}
+              <strong>
+                {SAMPLE_BODIES[ticketFormat.passwordFormat].slice(0, ticketFormat.passwordLength)}
+              </strong>
+            </span>
+          </div>
+        </div>
+
         <div className="xl-form-actions">
           <button type="submit" className="xl-btn xl-btn--primary" disabled={busy || enabledPackages.length === 0}>
             <Ticket size={15} aria-hidden="true" />

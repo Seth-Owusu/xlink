@@ -6927,7 +6927,34 @@ a:focus-visible {
   gap: 0.75rem;
 }
 
+.portal-advert-viewport {
+  width: 100%;
+  overflow: hidden;
+  border-radius: 0.9rem;
+  touch-action: pan-y;
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: grab;
+}
+
+.portal-advert-viewport.is-dragging {
+  cursor: grabbing;
+}
+
+.portal-advert-track {
+  display: flex;
+  width: 100%;
+  transition: transform 280ms cubic-bezier(0.16, 1, 0.3, 1);
+  will-change: transform;
+}
+
+.portal-advert-slide {
+  flex: 0 0 100%;
+  min-width: 0;
+}
+
 .portal-advert-link {
+  display: block;
   min-width: 0;
   color: inherit;
   text-decoration: none;
@@ -6943,12 +6970,10 @@ a:focus-visible {
   background: rgba(255, 255, 255, 0.97);
   box-shadow: 0 8px 22px rgba(0, 0, 0, 0.16);
   color: #17212c;
-  animation: portal-advert-enter 260ms ease-out both;
 }
 
 .portal-advert-link[href]:hover .portal-advert-card {
-  transform: translateY(-2px);
-  box-shadow: 0 16px 38px rgba(0, 0, 0, 0.26);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.22);
 }
 
 .portal-advert-card img {
@@ -6957,6 +6982,7 @@ a:focus-visible {
   align-self: stretch;
   border-radius: 0.9rem 0 0 0.9rem;
   object-fit: cover;
+  pointer-events: none;
 }
 
 .portal-advert-card > div {
@@ -6983,47 +7009,28 @@ a:focus-visible {
   overflow-wrap: anywhere;
 }
 
-.portal-advert-controls {
+.portal-advert-dots {
   display: flex;
-  min-height: 2.8rem;
   align-items: center;
   justify-content: center;
-  gap: 1rem;
-  color: #fff;
-  font-size: 0.82rem;
-  font-weight: 700;
-  text-shadow: 0 1px 5px rgba(0, 0, 0, 0.65);
+  gap: 0.45rem;
+  min-height: 1.75rem;
 }
 
-.portal-advert-controls button {
-  display: grid;
-  width: 2.5rem;
-  height: 2.5rem;
-  place-items: center;
-  border: 1px solid rgba(255, 255, 255, 0.8);
-  border-radius: 50%;
-  background: rgba(9, 20, 32, 0.72);
-  color: #fff;
+.portal-advert-dot {
+  width: 0.5rem;
+  height: 0.5rem;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.48);
   cursor: pointer;
+  transition: transform 180ms ease, background-color 180ms ease, width 180ms ease;
 }
 
-.portal-advert-controls button:first-child svg {
-  transform: rotate(180deg);
-}
-
-.portal-advert-controls button:hover {
-  background: #087c71;
-}
-
-@keyframes portal-advert-enter {
-  from {
-    opacity: 0.45;
-    transform: translateX(1rem);
-  }
-  to {
-    opacity: 1;
-    transform: translateX(0);
-  }
+.portal-advert-dot.is-active {
+  width: 1.35rem;
+  background: #ffffff;
 }
 
 .portal-packages-hidden {
@@ -7103,13 +7110,8 @@ a:focus-visible {
     line-height: 1.25;
   }
 
-  .portal-advert-controls button {
-    width: 2.35rem;
-    height: 2.35rem;
-  }
-
-  .portal-advert-controls {
-    min-height: 2.75rem;
+  .portal-advert-dots {
+    min-height: 1.65rem;
   }
 }
 
@@ -7131,8 +7133,8 @@ a:focus-visible {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .portal-advert-card {
-    animation: none;
+  .portal-advert-track {
+    transition: none;
   }
 }
 
@@ -7668,19 +7670,31 @@ a:focus-visible {
   gap: 0.5rem;
 }
 
+.lang-flag {
+  width: 18px;
+  height: 12px;
+  border-radius: 2px;
+  flex-shrink: 0;
+  box-shadow: 0 0 0 0.5px rgba(15, 23, 42, 0.2);
+}
+
 .lang-selector {
   display: inline-flex;
   align-items: center;
   border: 1px solid rgba(20, 23, 27, 0.22);
-  border-radius: 6px;
+  border-radius: 7px;
   overflow: hidden;
-  background: rgba(255, 255, 255, 0.92);
+  background: rgba(255, 255, 255, 0.96);
 }
 
 .lang-selector-btn {
-  min-width: 2.2rem;
-  height: 1.85rem;
-  padding: 0 0.5rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.35rem;
+  min-width: 3.1rem;
+  height: 2rem;
+  padding: 0 0.6rem;
   border: 0;
   background: transparent;
   color: #343a40;
@@ -7706,13 +7720,30 @@ a:focus-visible {
   color: #ffffff;
 }
 
+.nav-lang-row {
+  display: flex;
+  align-items: center;
+}
+
 @media (max-width: 900px) {
   .header-actions-mobile {
     display: inline-flex;
   }
 
-  .lang-selector--desktop {
-    display: none;
+  .nav-lang-row {
+    width: 100%;
+    padding: 0.6rem 0;
+    border-top: 1px solid #eceff1;
+  }
+
+  .nav-lang-row .lang-selector {
+    width: 100%;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .nav-lang-row .lang-selector-btn {
+    height: 2.5rem;
   }
 }
 
@@ -7848,19 +7879,40 @@ a:focus-visible {
 .cp-lang-switch {
   display: inline-flex;
   border: 1px solid #d1d5db;
-  border-radius: 5px;
+  border-radius: 6px;
   overflow: hidden;
   background: #ffffff;
 }
 
+.cp-sidebar-lang {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  border: 1px solid #d1d5db;
+  border-radius: 7px;
+  overflow: hidden;
+  background: #f8fafc;
+  margin-bottom: 4px;
+}
+
 .cp-lang-btn {
-  padding: 4px 9px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 5px 10px;
   border: 0;
   background: transparent;
-  color: #5c6470;
-  font-size: 11px;
+  color: #475569;
+  font-size: 11.5px;
   font-weight: 700;
   cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.cp-sidebar-lang .cp-lang-btn {
+  min-height: 36px;
+  font-size: 12px;
 }
 
 .cp-lang-btn + .cp-lang-btn {

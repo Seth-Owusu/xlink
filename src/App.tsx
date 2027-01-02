@@ -6,7 +6,6 @@ import {
   Bell,
   CalendarDays,
   Check,
-  ChevronRight,
   Clock3,
   Copy,
   CreditCard,
@@ -337,7 +336,6 @@ function SiteHeader({ settings = null }: { settings?: PublicSiteSettings | null 
           logoUrl={safeImageUrl(settings?.logoUrl, "")}
         />
         <div className="header-actions-mobile">
-          <LanguageSelector />
           <button
             className="menu-toggle"
             type="button"
@@ -361,7 +359,9 @@ function SiteHeader({ settings = null }: { settings?: PublicSiteSettings | null 
           <Link className={`nav-link${pathname === "/support" ? " nav-link--active" : ""}`} to="/support" onClick={() => setMenuOpen(false)}>
             {t("nav.support")}
           </Link>
-          <LanguageSelector className="lang-selector--desktop" />
+          <div className="nav-lang-row">
+            <LanguageSelector />
+          </div>
           <Link className="login-link" to="/login" onClick={() => setMenuOpen(false)}>
             <LogIn size={18} strokeWidth={1.8} />
             {t("nav.login")}
@@ -488,33 +488,70 @@ function AdvertisementsSection({
   const [activeIndex, setActiveIndex] = useState(0);
   const [hovered, setHovered] = useState(false);
   const [focused, setFocused] = useState(false);
-  const paused = hovered || focused;
+  const [dragOffset, setDragOffset] = useState(0);
+  const [dragging, setDragging] = useState(false);
+  const dragStartXRef = useRef<number | null>(null);
+  const dragStartYRef = useRef<number | null>(null);
+  const dragLockedAxisRef = useRef<"x" | "y" | null>(null);
+  const didDragRef = useRef(false);
+  const paused = hovered || focused || dragging;
+  const total = advertisements.length;
 
   useEffect(() => {
     if (
       paused ||
-      advertisements.length < 2 ||
+      total < 2 ||
       window.matchMedia("(prefers-reduced-motion: reduce)").matches
     ) return;
     const timer = window.setInterval(() => {
-      setActiveIndex((index) => (index + 1) % advertisements.length);
+      setActiveIndex((current) => (current + 1) % total);
     }, rotationSeconds * 1000);
     return () => window.clearInterval(timer);
-  }, [advertisements.length, paused, rotationSeconds]);
+  }, [total, paused, rotationSeconds]);
 
-  if (!advertisements.length) return null;
-  const index = activeIndex % advertisements.length;
-  const advert = advertisements[index];
-  const imageUrl = safeImageUrl(advert.imageUrl, "");
-  const content = (
-    <article className="portal-advert-card" key={advert.id}>
-      {imageUrl && <img src={imageUrl} alt="" />}
-      <div>
-        <h2>{advert.title}</h2>
-        {advert.description && <p>{advert.description}</p>}
-      </div>
-    </article>
-  );
+  if (!total) return null;
+  const index = activeIndex % total;
+
+  function startDrag(clientX: number, clientY: number) {
+    if (total < 2) return;
+    dragStartXRef.current = clientX;
+    dragStartYRef.current = clientY;
+    dragLockedAxisRef.current = null;
+    didDragRef.current = false;
+    setDragging(true);
+    setDragOffset(0);
+  }
+
+  function moveDrag(clientX: number, clientY: number) {
+    if (dragStartXRef.current === null || dragStartYRef.current === null) return;
+    const dx = clientX - dragStartXRef.current;
+    const dy = clientY - dragStartYRef.current;
+    if (!dragLockedAxisRef.current) {
+      if (Math.abs(dx) < 6 && Math.abs(dy) < 6) return;
+      dragLockedAxisRef.current = Math.abs(dx) >= Math.abs(dy) ? "x" : "y";
+    }
+    if (dragLockedAxisRef.current === "x") {
+      if (Math.abs(dx) > 10) didDragRef.current = true;
+      setDragOffset(dx);
+    }
+  }
+
+  function endDrag() {
+    if (dragStartXRef.current === null) return;
+    const dx = dragOffset;
+    dragStartXRef.current = null;
+    dragStartYRef.current = null;
+    dragLockedAxisRef.current = null;
+    setDragging(false);
+    setDragOffset(0);
+    if (Math.abs(dx) > 40) {
+      if (dx < 0) {
+        setActiveIndex((current) => (current + 1) % total);
+      } else {
+        setActiveIndex((current) => (current - 1 + total) % total);
+      }
+    }
+  }
 
   return (
     <section
@@ -523,7 +560,10 @@ function AdvertisementsSection({
       aria-roledescription="carousel"
       role="region"
       onMouseEnter={() => setHovered(true)}
-      onMouseLeave={() => setHovered(false)}
+      onMouseLeave={() => {
+        setHovered(false);
+        endDrag();
+      }}
       onFocusCapture={() => setFocused(true)}
       onBlurCapture={(event) => {
         const relatedTarget = event.relatedTarget;
@@ -533,28 +573,80 @@ function AdvertisementsSection({
       }}
     >
       <div className="portal-advertisement-grid">
-        {advert.linkUrl ? (
-          <a className="portal-advert-link" href={advert.linkUrl} rel="noopener noreferrer" target="_blank">
-            {content}
-          </a>
-        ) : content}
-        {advertisements.length > 1 && (
-          <div className="portal-advert-controls">
-            <button
-              type="button"
-              aria-label={t("adverts.prev")}
-              onClick={() => setActiveIndex((index - 1 + advertisements.length) % advertisements.length)}
-            >
-              <ChevronRight size={18} aria-hidden="true" />
-            </button>
-            <span>{index + 1} {language === "fr" ? "sur" : "of"} {advertisements.length}</span>
-            <button
-              type="button"
-              aria-label={t("adverts.next")}
-              onClick={() => setActiveIndex((index + 1) % advertisements.length)}
-            >
-              <ChevronRight size={18} aria-hidden="true" />
-            </button>
+        <div
+          className={`portal-advert-viewport${dragging ? " is-dragging" : ""}`}
+          onTouchStart={(event) => {
+            const touch = event.touches[0];
+            if (touch) startDrag(touch.clientX, touch.clientY);
+          }}
+          onTouchMove={(event) => {
+            const touch = event.touches[0];
+            if (touch) moveDrag(touch.clientX, touch.clientY);
+          }}
+          onTouchEnd={endDrag}
+          onTouchCancel={endDrag}
+          onMouseDown={(event) => {
+            if (event.button !== 0) return;
+            startDrag(event.clientX, event.clientY);
+          }}
+          onMouseMove={(event) => moveDrag(event.clientX, event.clientY)}
+          onMouseUp={endDrag}
+        >
+          <div
+            className="portal-advert-track"
+            style={{
+              transform: `translate3d(calc(-${index * 100}% + ${dragOffset}px), 0, 0)`,
+              transition: dragging ? "none" : undefined,
+            }}
+          >
+            {advertisements.map((advert) => {
+              const imageUrl = safeImageUrl(advert.imageUrl, "");
+              const card = (
+                <article className="portal-advert-card">
+                  {imageUrl && <img src={imageUrl} alt="" draggable={false} />}
+                  <div>
+                    <h2>{advert.title}</h2>
+                    {advert.description && <p>{advert.description}</p>}
+                  </div>
+                </article>
+              );
+              return (
+                <div className="portal-advert-slide" key={advert.id}>
+                  {advert.linkUrl ? (
+                    <a
+                      className="portal-advert-link"
+                      href={advert.linkUrl}
+                      rel="noopener noreferrer"
+                      target="_blank"
+                      draggable={false}
+                      onClick={(event) => {
+                        if (didDragRef.current) {
+                          event.preventDefault();
+                          didDragRef.current = false;
+                        }
+                      }}
+                    >
+                      {card}
+                    </a>
+                  ) : card}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+        {total > 1 && (
+          <div className="portal-advert-dots" role="tablist" aria-label={t("adverts.title")}>
+            {advertisements.map((advert, dotIndex) => (
+              <button
+                key={advert.id}
+                type="button"
+                role="tab"
+                aria-selected={dotIndex === index}
+                aria-label={`${language === "fr" ? "Annonce" : "Slide"} ${dotIndex + 1} ${language === "fr" ? "sur" : "of"} ${total}`}
+                className={`portal-advert-dot${dotIndex === index ? " is-active" : ""}`}
+                onClick={() => setActiveIndex(dotIndex)}
+              />
+            ))}
           </div>
         )}
       </div>

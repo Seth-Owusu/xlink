@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
+import { FranceFlag, UkFlag } from "../components/LanguageFlags";
 import {
   Activity,
   AlertTriangle,
@@ -388,6 +389,28 @@ export function CustomerPortalPage() {
         </nav>
 
         <div className="cp-sidebar-foot">
+          <div className="cp-sidebar-lang" role="group" aria-label={t.language}>
+            <button
+              type="button"
+              className={lang === "en" ? "cp-lang-btn is-active" : "cp-lang-btn"}
+              aria-pressed={lang === "en"}
+              onClick={() => void handleLanguageSwitch("en")}
+              lang="en"
+            >
+              <UkFlag />
+              <span>EN</span>
+            </button>
+            <button
+              type="button"
+              className={lang === "fr" ? "cp-lang-btn is-active" : "cp-lang-btn"}
+              aria-pressed={lang === "fr"}
+              onClick={() => void handleLanguageSwitch("fr")}
+              lang="fr"
+            >
+              <FranceFlag />
+              <span>FR</span>
+            </button>
+          </div>
           <div className="cp-user-summary">
             <strong>{customer?.name || customer?.username || customer?.maskedPhone || "Customer"}</strong>
             <span>{customer?.maskedPhone || (customer?.username ? `@${customer.username}` : "")}</span>
@@ -418,23 +441,6 @@ export function CustomerPortalPage() {
           </div>
 
           <div className="cp-topbar-right">
-            <div className="cp-lang-switch" role="group" aria-label={t.language}>
-              <button
-                type="button"
-                className={lang === "en" ? "cp-lang-btn is-active" : "cp-lang-btn"}
-                onClick={() => void handleLanguageSwitch("en")}
-              >
-                EN
-              </button>
-              <button
-                type="button"
-                className={lang === "fr" ? "cp-lang-btn is-active" : "cp-lang-btn"}
-                onClick={() => void handleLanguageSwitch("fr")}
-              >
-                FR
-              </button>
-            </div>
-
             <button
               type="button"
               className="cp-icon-btn cp-notif-trigger"

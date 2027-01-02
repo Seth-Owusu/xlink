@@ -1309,12 +1309,29 @@ export function createAdminDataRouter({
       requireManagement(request);
       if (request.admin.role === "support") throw new HttpError(403, "Support accounts cannot generate vouchers.");
       if (voucherService) {
-        const { packageId, quantity = 1, expiresAt = null, usageLimit = 1 } = request.body ?? {};
+        const {
+          packageId,
+          quantity = 1,
+          expiresAt = null,
+          usageLimit = 1,
+          codePrefix = "XL",
+          codeFormat = "alphanumeric",
+          codeLength = 8,
+          codeSeparator = "-",
+          passwordFormat = null,
+          passwordLength = null,
+        } = request.body ?? {};
         const result = await voucherService.generateVoucherBatch({
           packageId,
           quantity,
           expiresAt,
           usageLimit,
+          codePrefix,
+          codeFormat,
+          codeLength,
+          codeSeparator,
+          passwordFormat,
+          passwordLength,
           actorId: request.admin.id,
           origin: deriveRequestOrigin(request),
           ipAddress: request.ip || "",

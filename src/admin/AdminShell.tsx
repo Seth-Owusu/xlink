@@ -40,18 +40,33 @@ interface NavItem {
   adminOnly?: boolean;
 }
 
-const primaryNav: NavItem[] = [
-  { to: "/admin", label: "Overview", icon: LayoutDashboard, end: true },
-  { to: "/admin/customers", label: "Customers", icon: Users },
-  { to: "/admin/routers", label: "Routers", icon: RouterIcon },
-  { to: "/admin/packages", label: "Packages", icon: Package },
-  { to: "/admin/vouchers", label: "Vouchers", icon: Ticket },
-  { to: "/admin/payments", label: "Payments", icon: CreditCard },
-  { to: "/admin/sms", label: "SMS", icon: Send },
-  { to: "/admin/portal", label: "Login page", icon: Wifi },
-  { to: "/admin/reports", label: "Reports", icon: BarChart3 },
-  { to: "/admin/system-health", label: "System Health", icon: HeartPulse },
-  { to: "/admin/settings", label: "Settings", icon: Settings, adminOnly: true },
+const navSections: Array<{ label: string; items: NavItem[] }> = [
+  {
+    label: "Main",
+    items: [
+      { to: "/admin", label: "Overview", icon: LayoutDashboard, end: true },
+      { to: "/admin/system-health", label: "System Health", icon: HeartPulse },
+    ],
+  },
+  {
+    label: "Operations",
+    items: [
+      { to: "/admin/customers", label: "Customers", icon: Users },
+      { to: "/admin/routers", label: "Routers", icon: RouterIcon },
+      { to: "/admin/packages", label: "Packages", icon: Package },
+      { to: "/admin/vouchers", label: "Vouchers", icon: Ticket },
+      { to: "/admin/payments", label: "Payments", icon: CreditCard },
+    ],
+  },
+  {
+    label: "Channels",
+    items: [
+      { to: "/admin/sms", label: "SMS", icon: Send },
+      { to: "/admin/portal", label: "Login page", icon: Wifi },
+      { to: "/admin/reports", label: "Reports", icon: BarChart3 },
+      { to: "/admin/settings", label: "Settings", icon: Settings, adminOnly: true },
+    ],
+  },
 ];
 
 const moreNav: NavItem[] = [
@@ -64,15 +79,13 @@ const moreNav: NavItem[] = [
   { to: "/admin/gateway-operations", label: "Connection queue", icon: RouterIcon, adminOnly: true },
 ];
 
-const allNav = [...primaryNav, ...moreNav];
+const allNav = [...navSections.flatMap((section) => section.items), ...moreNav];
 
 function XlinkWordmark() {
   return (
     <span className="xl-brand">
       <span className="xl-brand-mark" aria-hidden="true">
-        <svg viewBox="0 0 64 56" fill="currentColor">
-          <path d="M5 10h12l11 16 11-16h12L35 31l17 21H40L28 36 16 52H4l17-21z" />
-        </svg>
+        <Wifi size={18} strokeWidth={2.2} />
       </span>
       <span className="xl-brand-text">
         <strong>XLINK</strong>
@@ -97,6 +110,15 @@ export function AdminShell({ admin }: { admin: AdminIdentity }) {
   useEffect(() => {
     if (isMoreRoute) setMoreOpen(true);
   }, [isMoreRoute]);
+
+  useEffect(() => {
+    if (!mobileNavOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setMobileNavOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [mobileNavOpen]);
 
   useEffect(() => {
     let active = true;
@@ -169,28 +191,35 @@ export function AdminShell({ admin }: { admin: AdminIdentity }) {
         </div>
 
         <nav id="xl-admin-nav" className="xl-nav" aria-label="Admin sections">
-          <div className="xl-nav-group">
-            {primaryNav
-              .filter((item) => !item.adminOnly || admin.role !== "support")
-              .map(({ to, label, icon: Icon, end }) => (
-                <NavLink
-                  key={to}
-                  to={to}
-                  end={end}
-                  className={({ isActive }) =>
-                    `xl-nav-link${isActive ? " xl-nav-link--active" : ""}`
-                  }
-                >
-                  <Icon size={17} aria-hidden="true" />
-                  <span>{label}</span>
-                  {to === "/admin/system-health" && healthAlertCount > 0 && (
-                    <span className="xl-nav-count">{healthAlertCount}</span>
-                  )}
-                </NavLink>
-              ))}
-          </div>
+          {navSections.map((section) => {
+            const visibleItems = section.items.filter(
+              (item) => !item.adminOnly || admin.role !== "support",
+            );
+            if (visibleItems.length === 0) return null;
+            return (
+              <div key={section.label} className="xl-nav-group">
+                <p className="xl-nav-group-label">{section.label}</p>
+                {visibleItems.map(({ to, label, icon: Icon, end }) => (
+                  <NavLink
+                    key={to}
+                    to={to}
+                    end={end}
+                    className={({ isActive }) =>
+                      `xl-nav-link${isActive ? " xl-nav-link--active" : ""}`
+                    }
+                  >
+                    <Icon size={16} aria-hidden="true" />
+                    <span>{label}</span>
+                    {to === "/admin/system-health" && healthAlertCount > 0 && (
+                      <span className="xl-nav-count">{healthAlertCount}</span>
+                    )}
+                  </NavLink>
+                ))}
+              </div>
+            );
+          })}
 
-          <div className="xl-nav-group">
+          <div className="xl-nav-group xl-nav-group--divider">
             <button
               type="button"
               className="xl-nav-more-toggle"
@@ -198,7 +227,7 @@ export function AdminShell({ admin }: { admin: AdminIdentity }) {
               onClick={() => setMoreOpen((open) => !open)}
             >
               <span>More tools</span>
-              {moreOpen ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
+              {moreOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
             </button>
             {moreOpen &&
               moreNav
@@ -211,7 +240,7 @@ export function AdminShell({ admin }: { admin: AdminIdentity }) {
                       `xl-nav-link${isActive ? " xl-nav-link--active" : ""}`
                     }
                   >
-                    <Icon size={17} aria-hidden="true" />
+                    <Icon size={16} aria-hidden="true" />
                     <span>{label}</span>
                     {to === "/admin/notifications" && alertCount > 0 && (
                       <span className="xl-nav-count">{alertCount}</span>
@@ -222,24 +251,26 @@ export function AdminShell({ admin }: { admin: AdminIdentity }) {
         </nav>
 
         <div className="xl-sidebar-foot">
-          <div className="xl-user-row">
-            <span className="xl-avatar" aria-hidden="true">
-              {admin.email.slice(0, 1).toUpperCase()}
-            </span>
-            <div className="xl-user-meta">
-              <strong title={admin.email}>{admin.email}</strong>
-              <span>{admin.role}</span>
+          <div className="xl-user-card">
+            <div className="xl-user-row">
+              <span className="xl-avatar" aria-hidden="true">
+                {admin.email.slice(0, 1).toUpperCase()}
+              </span>
+              <div className="xl-user-meta">
+                <strong title={admin.email}>{admin.email}</strong>
+                <span>{admin.role}</span>
+              </div>
             </div>
+            <button
+              type="button"
+              className="xl-signout"
+              onClick={() => void handleLogout()}
+              disabled={loggingOut}
+            >
+              <LogOut size={15} aria-hidden="true" />
+              <span>{loggingOut ? "Signing out…" : "Sign out"}</span>
+            </button>
           </div>
-          <button
-            type="button"
-            className="xl-signout"
-            onClick={() => void handleLogout()}
-            disabled={loggingOut}
-          >
-            <LogOut size={16} aria-hidden="true" />
-            <span>{loggingOut ? "Signing out…" : "Sign out"}</span>
-          </button>
         </div>
       </aside>
 
