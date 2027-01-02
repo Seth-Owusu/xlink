@@ -664,7 +664,7 @@ export function RoutersPage({ admin }: { admin: AdminIdentity }) {
             >
               <span className="xl-step-num">{activeRouter && wizardStep === 2 ? <Check size={14} /> : "1"}</span>
               <span>
-                <strong style={{ display: "block", fontSize: 13 }}>1. Router details</strong>
+                <strong style={{ display: "block", fontSize: 13 }}>Router details</strong>
                 <span style={{ fontSize: 12, color: "var(--xl-muted)" }}>Location, router type, and services</span>
               </span>
             </button>
@@ -676,7 +676,7 @@ export function RoutersPage({ admin }: { admin: AdminIdentity }) {
             >
               <span className="xl-step-num">{isVerifiedConnected ? <Check size={14} /> : "2"}</span>
               <span>
-                <strong style={{ display: "block", fontSize: 13 }}>2. Paste & connect</strong>
+                <strong style={{ display: "block", fontSize: 13 }}>Paste & connect</strong>
                 <span style={{ fontSize: 12, color: "var(--xl-muted)" }}>One command connects automatically</span>
               </span>
             </button>

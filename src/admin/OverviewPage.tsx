@@ -148,51 +148,67 @@ function buildRevenueSeries(
 }
 
 function RevenueSvgChart({ points }: { points: ChartPoint[] }) {
-  const maxVal = Math.max(...points.map((p) => p.amountPesewas), 1);
+  const rawMax = Math.max(...points.map((p) => p.amountPesewas), 1);
+  const maxVal = rawMax <= 100 ? 100 : Math.ceil(rawMax / 500) * 500;
   const width = 680;
-  const height = 210;
-  const padX = 28;
+  const height = 224;
+  const padLeft = 66;
+  const padRight = 18;
   const padTop = 18;
   const padBottom = 34;
-  const plotW = width - padX * 2;
+  const plotW = width - padLeft - padRight;
   const plotH = height - padTop - padBottom;
   const count = Math.max(points.length, 1);
   const step = plotW / count;
-  const barW = Math.max(5, Math.min(30, step * 0.6));
+  const barW = Math.max(6, Math.min(32, step * 0.58));
   const labelStride = Math.max(1, Math.ceil(points.length / 6));
 
   return (
     <svg viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="xMidYMid meet" role="img" aria-label="Revenue bar chart">
       {[0, 0.5, 1].map((ratio) => {
         const y = padTop + plotH * (1 - ratio);
+        const tickVal = Math.round(maxVal * ratio);
+        const tickText = ratio === 0 ? "GH₵0" : `GH₵${(tickVal / 100).toLocaleString(undefined, { maximumFractionDigits: 0 })}`;
         return (
-          <line
-            key={ratio}
-            x1={padX}
-            y1={y}
-            x2={width - padX}
-            y2={y}
-            stroke="#e2e8f0"
-            strokeWidth="1"
-            strokeDasharray={ratio > 0 ? "3 3" : undefined}
-          />
+          <g key={ratio}>
+            <line
+              x1={padLeft}
+              y1={y}
+              x2={width - padRight}
+              y2={y}
+              stroke={ratio === 0 ? "#cbd5e1" : "#e2e8f0"}
+              strokeWidth="1"
+              strokeDasharray={ratio > 0 ? "3 3" : undefined}
+            />
+            <text
+              x={padLeft - 10}
+              y={y + 4}
+              textAnchor="end"
+              fontSize="11"
+              fill="#64748b"
+            >
+              {tickText}
+            </text>
+          </g>
         );
       })}
       {points.map((pt, i) => {
-        const h = pt.amountPesewas > 0 ? Math.max(4, (pt.amountPesewas / maxVal) * plotH) : 2;
-        const x = padX + i * step + (step - barW) / 2;
+        const isPositive = pt.amountPesewas > 0;
+        const h = isPositive ? Math.max(5, (pt.amountPesewas / maxVal) * plotH) : 3;
+        const x = padLeft + i * step + (step - barW) / 2;
         const y = padTop + plotH - h;
         const showLabel = i % labelStride === 0 || (i === points.length - 1 && (points.length - 1) % labelStride >= Math.ceil(labelStride / 2));
         return (
           <g key={pt.key}>
             <title>{`${pt.label}: ${formatGhs(pt.amountPesewas)} (${pt.count} paid)`}</title>
             <rect
+              className={`xl-chart-bar${isPositive ? " xl-chart-bar--active" : ""}`}
               x={x}
               y={y}
               width={barW}
               height={h}
               rx="4"
-              fill={pt.amountPesewas > 0 ? "#2563eb" : "#e2e8f0"}
+              fill={isPositive ? "#2563eb" : "#e2e8f0"}
             />
             {showLabel ? (
               <text
@@ -358,19 +374,19 @@ export function OverviewPage() {
 
       {/* Quick actions */}
       <div className="xl-quick-row" aria-label="Quick actions">
-        <Link to="/admin/vouchers" className="xl-btn">
+        <Link to="/admin/vouchers" className="xl-btn xl-quick-btn xl-quick-btn--blue">
           <Ticket size={15} aria-hidden="true" />
           Generate vouchers
         </Link>
-        <Link to="/admin/packages" className="xl-btn">
+        <Link to="/admin/packages" className="xl-btn xl-quick-btn xl-quick-btn--indigo">
           <Package size={15} aria-hidden="true" />
           Add package
         </Link>
-        <Link to="/admin/customers" className="xl-btn">
+        <Link to="/admin/customers" className="xl-btn xl-quick-btn xl-quick-btn--teal">
           <Users size={15} aria-hidden="true" />
           View customers
         </Link>
-        <Link to="/admin/payments" className="xl-btn">
+        <Link to="/admin/payments" className="xl-btn xl-quick-btn xl-quick-btn--emerald">
           <CreditCard size={15} aria-hidden="true" />
           View payments
         </Link>

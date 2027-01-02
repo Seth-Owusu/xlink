@@ -69,10 +69,15 @@ const allNav = [...primaryNav, ...moreNav];
 function XlinkWordmark() {
   return (
     <span className="xl-brand">
-      <svg viewBox="0 0 64 56" fill="currentColor" aria-hidden="true">
-        <path d="M5 10h12l11 16 11-16h12L35 31l17 21H40L28 36 16 52H4l17-21z" />
-      </svg>
-      <span>XLINK</span>
+      <span className="xl-brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 64 56" fill="currentColor">
+          <path d="M5 10h12l11 16 11-16h12L35 31l17 21H40L28 36 16 52H4l17-21z" />
+        </svg>
+      </span>
+      <span className="xl-brand-text">
+        <strong>XLINK</strong>
+        <small>Admin console</small>
+      </span>
     </span>
   );
 }

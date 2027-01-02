@@ -463,7 +463,7 @@ export function SmsPage({ admin }: { admin: AdminIdentity }) {
   const draftAutomatedTemplates = draftTemplates.filter((t) => t.category === "automated");
 
   return (
-    <div>
+    <div className="xl-page">
       <div className="xl-page-head">
         <div>
           <h1>SMS management</h1>
@@ -510,7 +510,7 @@ export function SmsPage({ admin }: { admin: AdminIdentity }) {
       </section>
 
       {status && status.limitations.length > 0 && (
-        <div className="xl-notice" role="note" style={{ marginBottom: 16 }}>
+        <div className="xl-notice" role="note">
           <Info size={16} aria-hidden="true" />
           <div className="xl-notice-body">
             <strong>Provider reporting limitations:</strong>{" "}
@@ -520,19 +520,19 @@ export function SmsPage({ admin }: { admin: AdminIdentity }) {
       )}
 
       {error && (
-        <div className="xl-notice xl-notice--error" role="alert" style={{ marginBottom: 16 }}>
+        <div className="xl-notice xl-notice--error" role="alert">
           <AlertTriangle size={16} aria-hidden="true" />
           <div className="xl-notice-body">{error}</div>
         </div>
       )}
       {notice && (
-        <div className="xl-notice xl-notice--ok" role="status" style={{ marginBottom: 16 }}>
+        <div className="xl-notice xl-notice--ok" role="status">
           <CheckCircle2 size={16} aria-hidden="true" />
           <div className="xl-notice-body">{notice}</div>
         </div>
       )}
 
-      <div className="xl-tabs" role="tablist" aria-label="SMS sections" style={{ marginBottom: 16 }}>
+      <div className="xl-tabs" role="tablist" aria-label="SMS sections">
         <button
           type="button"
           role="tab"

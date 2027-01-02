@@ -444,25 +444,25 @@ export function SystemHealthPage({ admin }: { admin: AdminIdentity }) {
               <StatusBadge status={summary.overallStatus} />
             </div>
           </div>
-          <div className="xl-card xl-sh-stat">
+          <div className="xl-card xl-sh-stat xl-sh-stat--ok">
             <span className="xl-sh-stat-label">Operational</span>
             <strong className="xl-sh-stat-num xl-sh-text--ok">{summary.operationalCount}</strong>
           </div>
-          <div className="xl-card xl-sh-stat">
+          <div className="xl-card xl-sh-stat xl-sh-stat--warn">
             <span className="xl-sh-stat-label">Degraded</span>
             <strong className="xl-sh-stat-num xl-sh-text--warn">{summary.degradedCount}</strong>
           </div>
-          <div className="xl-card xl-sh-stat">
+          <div className="xl-card xl-sh-stat xl-sh-stat--bad">
             <span className="xl-sh-stat-label">Offline</span>
             <strong className="xl-sh-stat-num xl-sh-text--bad">{summary.offlineCount}</strong>
           </div>
-          <div className="xl-card xl-sh-stat">
+          <div className={`xl-card xl-sh-stat${summary.activeAlerts > 0 ? " xl-sh-stat--bad" : " xl-sh-stat--indigo"}`}>
             <span className="xl-sh-stat-label">Active Alerts</span>
             <strong className={`xl-sh-stat-num${summary.activeAlerts > 0 ? " xl-sh-text--bad" : ""}`}>
               {summary.activeAlerts}
             </strong>
           </div>
-          <div className="xl-card xl-sh-stat">
+          <div className="xl-card xl-sh-stat xl-sh-stat--teal">
             <span className="xl-sh-stat-label">Last Successful Check</span>
             <span className="xl-sh-stat-time">{formatDateTime(summary.lastSuccessfulCheckAt)}</span>
           </div>
@@ -561,11 +561,23 @@ export function SystemHealthPage({ admin }: { admin: AdminIdentity }) {
               <div className="xl-sh-card-grid">
                 {group.items.map((comp) => {
                   const Icon = componentIcon(comp.key);
+                  const iconTone =
+                    comp.status === "operational"
+                      ? "ok"
+                      : comp.status === "degraded"
+                        ? "warn"
+                        : comp.status === "offline"
+                          ? "bad"
+                          : comp.status === "checking"
+                            ? "info"
+                            : "muted";
                   return (
                     <article key={comp.key} className="xl-card xl-sh-comp-card">
                       <div className="xl-sh-comp-top">
                         <div className="xl-sh-comp-title">
-                          <Icon size={17} aria-hidden="true" />
+                          <span className={`xl-sh-comp-icon xl-sh-comp-icon--${iconTone}`} aria-hidden="true">
+                            <Icon size={16} />
+                          </span>
                           <h3>{comp.displayName}</h3>
                         </div>
                         <StatusBadge status={comp.status} />
