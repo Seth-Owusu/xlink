@@ -14,6 +14,7 @@ import {
   X,
 } from "lucide-react";
 import {
+  AdminApiError,
   getAdminPackages,
   getAdminSmsBalance,
   getAdminSmsCustomers,
@@ -357,7 +358,14 @@ export function SmsPage({ admin }: { admin: AdminIdentity }) {
       setIndividualMessage("");
       void loadMeta();
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Failed to send SMS.");
+      if (cause instanceof AdminApiError && cause.status === 502) {
+        singleKeyRef.current = createClientKey("ind");
+        const detail = cause.message || "Moolre did not accept the SMS request.";
+        setError(`${detail} Check your SMS bundle balance, approved Sender ID, and Moolre API key.`);
+        void loadMeta(true);
+      } else {
+        setError(cause instanceof Error ? cause.message : "Failed to send SMS.");
+      }
     } finally {
       setSendingSingle(false);
     }

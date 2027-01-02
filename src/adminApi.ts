@@ -650,10 +650,20 @@ async function adminDataRequest<T>(path: string, init: RequestInit = {}): Promis
 }
 
 function getAdminDataErrorMessage(payload: unknown): string | null {
-  if (typeof payload !== "object" || payload === null || !("error" in payload)) return null;
-  const error = payload.error;
-  if (typeof error !== "object" || error === null || !("message" in error)) return null;
-  return typeof error.message === "string" ? error.message : null;
+  if (typeof payload !== "object" || payload === null) return null;
+  if ("error" in payload) {
+    const error = payload.error;
+    if (typeof error === "object" && error !== null && "message" in error && typeof error.message === "string" && error.message.trim()) {
+      return error.message;
+    }
+  }
+  if ("record" in payload) {
+    const record = payload.record;
+    if (typeof record === "object" && record !== null && "failureReason" in record && typeof record.failureReason === "string" && record.failureReason.trim()) {
+      return record.failureReason;
+    }
+  }
+  return null;
 }
 
 function getAdminDataErrorCode(payload: unknown): string | null {

@@ -567,7 +567,19 @@ export function mountAdminSmsAndNotificationRoutes({
         }).catch(() => {});
       }
 
-      response.status(outcome.record.status === "failed" ? 502 : 200).json(outcome);
+      if (outcome.record.status === "failed") {
+        response.status(502).json({
+          ...outcome,
+          error: {
+            status: 502,
+            code: "sms_delivery_failed",
+            message: outcome.record.failureReason || "Moolre did not accept the SMS request.",
+          },
+        });
+        return;
+      }
+
+      response.status(200).json(outcome);
     } catch (error) {
       next(error);
     }
