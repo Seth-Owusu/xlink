@@ -86,3 +86,58 @@ test("Moolre sender remains unconfigured when credentials are absent and rejects
     /MOOLRE_SMS_VAS_KEY and MOOLRE_SMS_SENDER_ID/,
   );
 });
+
+test("Moolre sender fetches live SMS bundle balance from /open/sms/status", async () => {
+  let request;
+  const sender = createMoolreSmsSender({
+    vasKey: "test-vas-key",
+    senderId: "XLINK",
+    fetchImpl: async (url, options) => {
+      request = { url, options };
+      return new Response(
+        JSON.stringify({
+          status: 1,
+          code: "ASMQ03",
+          message: "Account Status",
+          data: { balance: 857 },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    },
+  });
+
+  const result = await sender.getBalance();
+  assert.equal(result.balance, 857);
+  assert.equal(result.unit, "credits");
+  assert.equal(result.code, "ASMQ03");
+  assert.equal(typeof result.checkedAt, "string");
+  assert.equal(request.url, "https://api.moolre.com/open/sms/status");
+  assert.equal(request.options.method, "POST");
+  assert.equal(request.options.headers["X-API-VASKEY"], "test-vas-key");
+  assert.deepEqual(JSON.parse(request.options.body), { type: 2 });
+});
+
+test("Moolre balance lookup rejects malformed responses and masks transport errors", async () => {
+  const badSender = createMoolreSmsSender({
+    vasKey: "test-vas-key",
+    senderId: "XLINK",
+    fetchImpl: async () =>
+      new Response(JSON.stringify({ status: 0, message: "Internal secret" }), { status: 400 }),
+  });
+  await assert.rejects(badSender.getBalance(), (error) => {
+    assert.equal(error.message, "Moolre did not return a valid SMS balance.");
+    assert.doesNotMatch(error.message, /Internal secret/);
+    return true;
+  });
+
+  const offlineSender = createMoolreSmsSender({
+    vasKey: "test-vas-key",
+    senderId: "XLINK",
+    fetchImpl: async () => {
+      throw new Error("Socket secret");
+    },
+  });
+  await assert.rejects(offlineSender.getBalance(), {
+    message: "Moolre SMS balance request failed.",
+  });
+});

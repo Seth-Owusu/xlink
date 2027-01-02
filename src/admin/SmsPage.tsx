@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import {
   getAdminPackages,
+  getAdminSmsBalance,
   getAdminSmsCustomers,
   getAdminSmsHistory,
   getAdminSmsStatus,
@@ -26,6 +27,7 @@ import {
   updateAdminSmsTemplates,
   type AdminIdentity,
   type AdminPackage,
+  type AdminSmsBalance,
   type AdminSmsBulkFilters,
   type AdminSmsBulkPreview,
   type AdminSmsCustomer,
@@ -93,6 +95,7 @@ export function SmsPage({ admin }: { admin: AdminIdentity }) {
   const [tab, setTab] = useState<SmsTab>(initialTab);
   const [status, setStatus] = useState<AdminSmsStatus | null>(null);
   const [usage, setUsage] = useState<AdminSmsUsage | null>(null);
+  const [bundleBalance, setBundleBalance] = useState<AdminSmsBalance | null>(null);
   const [templates, setTemplates] = useState<AdminSmsTemplate[]>([]);
   const [packages, setPackages] = useState<AdminPackage[]>([]);
   const [loadingMeta, setLoadingMeta] = useState(true);
@@ -148,17 +151,19 @@ export function SmsPage({ admin }: { admin: AdminIdentity }) {
   const [historyLang, setHistoryLang] = useState("all");
   const [historySource, setHistorySource] = useState("all");
 
-  const loadMeta = useCallback(async () => {
+  const loadMeta = useCallback(async (forceBalanceRefresh = false) => {
     setLoadingMeta(true);
     try {
-      const [statusRes, usageRes, templatesRes, pkgsRes] = await Promise.all([
+      const [statusRes, usageRes, balanceRes, templatesRes, pkgsRes] = await Promise.all([
         getAdminSmsStatus(),
         getAdminSmsUsage(),
+        getAdminSmsBalance({ refresh: forceBalanceRefresh }).catch(() => null),
         getAdminSmsTemplates(),
         getAdminPackages().catch(() => []),
       ]);
       setStatus(statusRes);
       setUsage(usageRes);
+      setBundleBalance(balanceRes);
       setTemplates(templatesRes.templates);
       setDraftTemplates(templatesRes.templates.map((t) => ({ ...t })));
       setPackages(pkgsRes);
@@ -470,14 +475,55 @@ export function SmsPage({ admin }: { admin: AdminIdentity }) {
           <p>Send individual or bulk English and French messages via the Moolre SMS adapter.</p>
         </div>
         <div className="xl-page-actions">
-          <button type="button" className="xl-btn" onClick={() => void loadMeta()} disabled={loadingMeta}>
+          <button type="button" className="xl-btn" onClick={() => void loadMeta(true)} disabled={loadingMeta}>
             <RefreshCw size={15} aria-hidden="true" />
             Refresh
           </button>
         </div>
       </div>
 
-      <section className="xl-kpi-strip" aria-label="SMS overview">
+      <section className="xl-kpi-strip xl-kpi-strip--4" aria-label="SMS overview">
+        <div
+          className={`xl-kpi ${
+            bundleBalance?.available
+              ? bundleBalance.balance === 0
+                ? "xl-kpi--rose"
+                : bundleBalance.isLow
+                  ? "xl-kpi--amber"
+                  : "xl-kpi--emerald"
+              : bundleBalance?.status === "error"
+                ? "xl-kpi--rose"
+                : "xl-kpi--blue"
+          }`}
+        >
+          <span className="xl-kpi-label">SMS bundle</span>
+          <strong className="xl-kpi-value xl-tabular">
+            {bundleBalance?.available && bundleBalance.balance !== null
+              ? `${bundleBalance.balance.toLocaleString()} ${bundleBalance.unit}`
+              : loadingMeta
+                ? "Loading…"
+                : bundleBalance?.status === "not_configured"
+                  ? "Not configured"
+                  : "Unavailable"}
+          </strong>
+          <span
+            className={`xl-kpi-sub${
+              bundleBalance?.available && bundleBalance.balance === 0
+                ? " xl-kpi-sub--bad"
+                : bundleBalance?.isLow
+                  ? " xl-kpi-sub--warn"
+                  : ""
+            }`}
+          >
+            {bundleBalance?.available
+              ? bundleBalance.balance === 0
+                ? "Bundle empty · top up on Moolre"
+                : bundleBalance.isLow
+                  ? `Low balance (alert at ${bundleBalance.lowBalanceThreshold.toLocaleString()})`
+                  : `Live from Moolre · ${formatDateTime(bundleBalance.checkedAt)}`
+              : bundleBalance?.error || "Connect Moolre to check live bundle"}
+          </span>
+        </div>
         <div className="xl-kpi xl-kpi--blue">
           <span className="xl-kpi-label">Moolre provider</span>
           <strong className="xl-kpi-value xl-kpi-value--compact">
@@ -508,6 +554,25 @@ export function SmsPage({ admin }: { admin: AdminIdentity }) {
           </span>
         </div>
       </section>
+
+      {bundleBalance?.available && bundleBalance.isLow && (
+        <div
+          className={`xl-notice ${bundleBalance.balance === 0 ? "xl-notice--error" : "xl-notice--warn"}`}
+          role="alert"
+        >
+          <AlertTriangle size={16} aria-hidden="true" />
+          <div className="xl-notice-body">
+            <strong>
+              {bundleBalance.balance === 0 ? "SMS bundle is empty:" : "SMS bundle running low:"}
+            </strong>{" "}
+            {bundleBalance.balance?.toLocaleString()} {bundleBalance.unit} remaining
+            {bundleBalance.lowBalanceThreshold > 0
+              ? ` (alert threshold: ${bundleBalance.lowBalanceThreshold.toLocaleString()})`
+              : ""}
+            . Top up your SMS bundle in Moolre so login credentials and notifications keep sending.
+          </div>
+        </div>
+      )}
 
       {status && status.limitations.length > 0 && (
         <div className="xl-notice" role="note">

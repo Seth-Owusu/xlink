@@ -81,6 +81,9 @@ export function createSmsService({
   logger = console,
 } = {}) {
   const inflightKeys = new Set();
+  const balanceCacheTtlMs = 60_000;
+  let cachedBalance = null;
+  let cachedBalanceAt = 0;
 
   async function resolveSettings() {
     if (typeof getSettings === "function") {
@@ -93,8 +96,24 @@ export function createSmsService({
     return null;
   }
 
+  function isBalanceCheckSupported() {
+    return Boolean(smsSender && typeof smsSender.getBalance === "function");
+  }
+
   function getProviderStatus() {
     const configured = Boolean(smsSender);
+    const balanceCheckSupported = isBalanceCheckSupported();
+    const limitations = [
+      "Moolre /open/sms/send confirms request acceptance (SMS01), not handset delivery confirmation.",
+      "Per-message cost is not returned by the current Moolre send endpoint.",
+    ];
+    if (!balanceCheckSupported) {
+      limitations.push(
+        configured
+          ? "Live SMS balance check is not supported by the current SMS adapter."
+          : "Live SMS bundle balance is unavailable until MOOLRE_SMS_VAS_KEY and MOOLRE_SMS_SENDER_ID are configured.",
+      );
+    }
     return {
       provider: "moolre",
       configured,
@@ -102,13 +121,72 @@ export function createSmsService({
       vasKeyConfigured: configured ? true : vasKeyConfigured,
       senderIdConfigured: configured ? true : senderIdConfigured,
       deliveryConfirmationSupported: false,
-      balanceCheckSupported: false,
+      balanceCheckSupported,
       costReportingSupported: false,
-      limitations: [
-        "Moolre /open/sms/send confirms request acceptance (SMS01), not handset delivery confirmation.",
-        "Live SMS balance and per-message cost are not returned by the current Moolre send endpoint.",
-      ],
+      limitations,
     };
+  }
+
+  async function getBalance({ force = false } = {}) {
+    const configured = Boolean(smsSender);
+    const supported = isBalanceCheckSupported();
+    if (!configured) {
+      return {
+        available: false,
+        supported: false,
+        configured: false,
+        status: "not_configured",
+        balance: null,
+        unit: "credits",
+        checkedAt: new Date().toISOString(),
+        error: "Set MOOLRE_SMS_VAS_KEY and MOOLRE_SMS_SENDER_ID on the server to view your live SMS bundle.",
+      };
+    }
+    if (!supported) {
+      return {
+        available: false,
+        supported: false,
+        configured: true,
+        status: "unsupported",
+        balance: null,
+        unit: "credits",
+        checkedAt: new Date().toISOString(),
+        error: "Live SMS bundle balance is not supported by the active SMS adapter.",
+      };
+    }
+
+    const now = Date.now();
+    if (!force && cachedBalance && now - cachedBalanceAt < balanceCacheTtlMs) {
+      return cachedBalance;
+    }
+
+    try {
+      const result = await smsSender.getBalance();
+      const snapshot = {
+        available: true,
+        supported: true,
+        configured: true,
+        status: "ok",
+        balance: Number(result.balance),
+        unit: result.unit || "credits",
+        checkedAt: result.checkedAt || new Date().toISOString(),
+        error: null,
+      };
+      cachedBalance = snapshot;
+      cachedBalanceAt = now;
+      return snapshot;
+    } catch {
+      return {
+        available: false,
+        supported: true,
+        configured: true,
+        status: "error",
+        balance: null,
+        unit: "credits",
+        checkedAt: new Date().toISOString(),
+        error: "Unable to fetch live SMS bundle balance from Moolre.",
+      };
+    }
   }
 
   async function findByIdempotencyKey(idempotencyKey) {
@@ -661,7 +739,7 @@ export function createSmsService({
       byLanguage: { en: 0, fr: 0 },
       bySource: { individual: 0, bulk: 0, automated: 0 },
       totalKnownCost: null,
-      balanceSupported: false,
+      balanceSupported: isBalanceCheckSupported(),
       costReportingSupported: false,
     };
 
@@ -704,6 +782,7 @@ export function createSmsService({
 
   return {
     getProviderStatus,
+    getBalance,
     sendSingle,
     sendAutomated,
     sendBulk,

@@ -8,6 +8,7 @@ import {
   Plus,
   RefreshCw,
   Router as RouterIcon,
+  Send,
   Ticket,
   Users,
 } from "lucide-react";
@@ -16,10 +17,12 @@ import {
   getAdminNetwork,
   getAdminNotifications,
   getAdminSettings,
+  getAdminSmsBalance,
   getAdminTransactions,
   getAdminVouchers,
   type AdminDashboardData,
   type AdminNetworkRouterStatus,
+  type AdminSmsBalance,
 } from "../adminApi";
 import type { VoucherRecord } from "../voucherApi";
 import {
@@ -235,6 +238,7 @@ export function OverviewPage() {
   const [vouchers, setVouchers] = useState<VoucherRecord[]>([]);
   const [alerts, setAlerts] = useState<Array<{ id?: string; severity: string; title: string; message?: string; count: number }>>([]);
   const [businessName, setBusinessName] = useState("XLINK HOTSPOT");
+  const [smsBalance, setSmsBalance] = useState<AdminSmsBalance | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [range, setRange] = useState<RangePreset>("7d");
@@ -245,13 +249,14 @@ export function OverviewPage() {
     setLoading(true);
     setError(null);
     try {
-      const [dash, txRes, netRes, vouchRes, notifRes, setRes] = await Promise.allSettled([
+      const [dash, txRes, netRes, vouchRes, notifRes, setRes, smsRes] = await Promise.allSettled([
         getAdminDashboard(),
         getAdminTransactions(),
         getAdminNetwork(),
         getAdminVouchers(),
         getAdminNotifications(),
         getAdminSettings(),
+        getAdminSmsBalance(),
       ]);
 
       if (dash.status === "fulfilled") setDashboard(dash.value);
@@ -266,6 +271,7 @@ export function OverviewPage() {
       if (setRes.status === "fulfilled" && typeof setRes.value.settings?.businessName === "string") {
         setBusinessName(setRes.value.settings.businessName);
       }
+      if (smsRes.status === "fulfilled") setSmsBalance(smsRes.value);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Unable to load dashboard summary.");
     } finally {
@@ -390,10 +396,18 @@ export function OverviewPage() {
           <CreditCard size={15} aria-hidden="true" />
           View payments
         </Link>
+        <Link to="/admin/sms" className="xl-btn xl-quick-btn xl-quick-btn--blue">
+          <Send size={15} aria-hidden="true" />
+          <span className="xl-tabular">
+            {smsBalance?.available && smsBalance.balance !== null
+              ? `SMS bundle: ${smsBalance.balance.toLocaleString()} ${smsBalance.unit}`
+              : "SMS bundle"}
+          </span>
+        </Link>
       </div>
 
       {/* Needs attention */}
-      {(activeAlerts.length > 0 || offlineRouters > 0 || (vouchers.length > 0 && unusedVouchers < 5)) && (
+      {(activeAlerts.length > 0 || offlineRouters > 0 || (vouchers.length > 0 && unusedVouchers < 5) || Boolean(smsBalance?.available && smsBalance.isLow)) && (
         <section className="xl-notice xl-notice--warn" role="status" aria-label="Items needing attention">
           <div className="xl-notice-body">
             <AlertTriangle size={18} aria-hidden="true" style={{ flexShrink: 0, marginTop: 1 }} />
@@ -413,6 +427,13 @@ export function OverviewPage() {
                 )}
                 {vouchers.length > 0 && unusedVouchers < 5 && (
                   <span>Low voucher stock: only {unusedVouchers} unused vouchers left.</span>
+                )}
+                {smsBalance?.available && smsBalance.isLow && (
+                  <span>
+                    {smsBalance.balance === 0
+                      ? "SMS bundle is empty — top up on Moolre."
+                      : `Low SMS bundle: ${smsBalance.balance?.toLocaleString()} ${smsBalance.unit} remaining.`}
+                  </span>
                 )}
               </div>
             </div>

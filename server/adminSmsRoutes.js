@@ -396,6 +396,47 @@ export function mountAdminSmsAndNotificationRoutes({
     }
   });
 
+  router.get("/sms/balance", async (request, response, next) => {
+    try {
+      const settings = await loadCurrentSettings();
+      const threshold =
+        settings.notificationPreferences?.lowSmsBalanceThreshold ??
+        DEFAULT_NOTIFICATION_PREFERENCES.lowSmsBalanceThreshold;
+      const force = request.query.refresh === "1" || request.query.refresh === "true";
+
+      if (!smsService || typeof smsService.getBalance !== "function") {
+        response.json({
+          available: false,
+          supported: false,
+          configured: false,
+          status: "not_configured",
+          balance: null,
+          unit: "credits",
+          checkedAt: new Date().toISOString(),
+          lowBalanceThreshold: threshold,
+          isLow: false,
+          error: "Set MOOLRE_SMS_VAS_KEY and MOOLRE_SMS_SENDER_ID on the server to view your live SMS bundle.",
+        });
+        return;
+      }
+
+      const result = await smsService.getBalance({ force });
+      const isLow =
+        result.available === true &&
+        typeof result.balance === "number" &&
+        Number.isFinite(result.balance) &&
+        result.balance <= threshold;
+
+      response.json({
+        ...result,
+        lowBalanceThreshold: threshold,
+        isLow,
+      });
+    } catch (error) {
+      next(error);
+    }
+  });
+
   // SMS Templates
   router.get("/sms/templates", async (_request, response, next) => {
     try {

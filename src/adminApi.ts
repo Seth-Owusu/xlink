@@ -1080,6 +1080,19 @@ export interface AdminSmsUsage {
   costReportingSupported: boolean;
 }
 
+export interface AdminSmsBalance {
+  available: boolean;
+  supported: boolean;
+  configured: boolean;
+  status: "ok" | "not_configured" | "unsupported" | "error" | string;
+  balance: number | null;
+  unit: string;
+  checkedAt: string;
+  lowBalanceThreshold: number;
+  isLow: boolean;
+  error: string | null;
+}
+
 export interface AdminSmsTemplate {
   key: string;
   category: "automated" | "admin" | string;
@@ -1152,6 +1165,10 @@ export async function getAdminSmsStatus(): Promise<AdminSmsStatus> {
 
 export async function getAdminSmsUsage(): Promise<AdminSmsUsage> {
   return adminDataRequest("/sms/usage");
+}
+
+export async function getAdminSmsBalance({ refresh = false }: { refresh?: boolean } = {}): Promise<AdminSmsBalance> {
+  return adminDataRequest(`/sms/balance${refresh ? "?refresh=1" : ""}`);
 }
 
 export async function getAdminSmsTemplates(): Promise<{ templates: AdminSmsTemplate[] }> {
