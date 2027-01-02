@@ -91,6 +91,7 @@ test("XLINK Voucher & QR System: full lifecycle and security guarantees", async 
 
   const [v1, v2, v3] = genRes.body.vouchers;
   assert.match(v1.voucherCode, /^XL-[A-Z0-9]{4}-[A-Z0-9]{4}$/);
+  assert.equal(v1.username, v1.voucherCode, "Username must act as the voucher code");
   assert.ok(v1.username && v1.password);
   assert.ok(v1.qrDataUrl.startsWith("data:image/png;base64,"));
   const v1QrToken = extractTokenFromUrl(v1.qrLoginUrl);

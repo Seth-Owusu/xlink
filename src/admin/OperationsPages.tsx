@@ -288,25 +288,25 @@ export function PaymentsPage() {
         </div>
       )}
 
-      <div className="xl-kpi-strip" style={{ gridTemplateColumns: "repeat(4, minmax(0, 1fr))" }}>
-        <div className="xl-kpi">
+      <div className="xl-kpi-strip xl-kpi-strip--4">
+        <div className="xl-kpi xl-kpi--blue">
           <div className="xl-kpi-label">Total collected</div>
           <div className="xl-kpi-value">{formatGhs(summary.collected)}</div>
           <div className="xl-kpi-sub">All verified paid orders</div>
         </div>
-        <div className="xl-kpi">
+        <div className="xl-kpi xl-kpi--emerald">
           <div className="xl-kpi-label">Paid</div>
           <div className="xl-kpi-value">{summary.paidCount}</div>
           <div className="xl-kpi-sub xl-kpi-sub--ok">Confirmed by backend</div>
         </div>
-        <div className="xl-kpi">
+        <div className="xl-kpi xl-kpi--amber">
           <div className="xl-kpi-label">Pending</div>
           <div className="xl-kpi-value">{summary.pendingCount}</div>
           <div className={`xl-kpi-sub ${summary.pendingCount > 0 ? "xl-kpi-sub--warn" : ""}`}>
             Awaiting confirmation
           </div>
         </div>
-        <div className="xl-kpi">
+        <div className="xl-kpi xl-kpi--rose">
           <div className="xl-kpi-label">Failed</div>
           <div className="xl-kpi-value">{summary.failedCount}</div>
           <div className={`xl-kpi-sub ${summary.failedCount > 0 ? "xl-kpi-sub--bad" : ""}`}>
@@ -1127,25 +1127,25 @@ export function ReportsPage() {
         </div>
       </div>
 
-      <div className="xl-kpi-strip" style={{ gridTemplateColumns: "repeat(4, minmax(0, 1fr))" }}>
-        <div className="xl-kpi">
+      <div className="xl-kpi-strip xl-kpi-strip--4">
+        <div className="xl-kpi xl-kpi--emerald">
           <div className="xl-kpi-label">Collected revenue</div>
           <div className="xl-kpi-value">{formatGhs(paidRevenuePesewas)}</div>
           <div className="xl-kpi-sub">{paidOrdersCount} paid orders</div>
         </div>
-        <div className="xl-kpi">
+        <div className="xl-kpi xl-kpi--blue">
           <div className="xl-kpi-label">New customers</div>
           <div className="xl-kpi-value">{newCustomersCount}</div>
           <div className="xl-kpi-sub">In selected period</div>
         </div>
-        <div className="xl-kpi">
+        <div className="xl-kpi xl-kpi--rose">
           <div className="xl-kpi-label">Failed payments</div>
           <div className="xl-kpi-value">{failedPaymentsCount}</div>
           <div className={`xl-kpi-sub ${failedPaymentsCount > 0 ? "xl-kpi-sub--bad" : "xl-kpi-sub--ok"}`}>
             {failedPaymentsCount > 0 ? "Check Payments tab" : "None in period"}
           </div>
         </div>
-        <div className="xl-kpi">
+        <div className="xl-kpi xl-kpi--indigo">
           <div className="xl-kpi-label">Packages sold</div>
           <div className="xl-kpi-value">{packageSales.length}</div>
           <div className="xl-kpi-sub">Distinct plans with sales</div>
@@ -2135,7 +2135,7 @@ export function SettingsPage({ admin }: { admin: AdminIdentity }) {
               />
               <span className="xl-check-text">
                 <strong>Allow customers to pay online</strong>
-                <span>When turned off, only voucher codes can be used to get online.</span>
+                <span>When turned off, only ticket usernames and passwords can be used to get online.</span>
               </span>
             </label>
           </div>

@@ -59,7 +59,6 @@ import {
   formatVoucherData,
   formatVoucherDuration,
   loginWithQrToken,
-  loginWithVoucherCode,
   loginWithVoucherCredentials,
   type VoucherAuthResult,
 } from "./voucherApi";
@@ -943,9 +942,7 @@ function PurchaseNotice({
 function LoginPage() {
   const { t, formatDateTime } = useLanguage();
   const [localMode, setLocalMode] = useState(false);
-  const [tab, setTab] = useState<"voucher" | "credentials" | "qr">("voucher");
-  const [voucherCode, setVoucherCode] = useState("");
-  const [voucherPassword, setVoucherPassword] = useState("");
+  const [tab, setTab] = useState<"credentials" | "qr">("credentials");
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -987,7 +984,7 @@ function LoginPage() {
       setStatusMessage(
         result.routerConfirmed
           ? "Connected! MikroTik confirmed your hotspot session."
-          : result.routerNotice || "Voucher authenticated and session started.",
+          : result.routerNotice || "Authenticated and session started.",
       );
     } catch (cause) {
       setStatusMessage(null);
@@ -1008,31 +1005,6 @@ function LoginPage() {
       void handleQrDecoded(qrParam);
     }
   }, [handleQrDecoded]);
-
-  async function handleVoucherSubmit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    setSubmitting(true);
-    setError(null);
-    setStatusMessage(null);
-    setAuthResult(null);
-    try {
-      const result = await loginWithVoucherCode({
-        voucherCode: voucherCode.trim(),
-        password: voucherPassword.trim(),
-        ...readHotspotChapContext(),
-      });
-      setAuthResult(result);
-      setStatusMessage(
-        result.routerConfirmed
-          ? "Connected! MikroTik confirmed your hotspot session."
-          : result.routerNotice || "Voucher authenticated and session started.",
-      );
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : t("login.errorFallback"));
-    } finally {
-      setSubmitting(false);
-    }
-  }
 
   async function handleCredentialsSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -1059,7 +1031,7 @@ function LoginPage() {
     }
   }
 
-  function switchTab(next: "voucher" | "credentials" | "qr") {
+  function switchTab(next: "credentials" | "qr") {
     setTab(next);
     setError(null);
     setStatusMessage(null);
@@ -1073,7 +1045,7 @@ function LoginPage() {
           <p className="eyebrow"><span /> {t("login.eyebrow").toUpperCase()}</p>
           <h1>{t("login.title")}</h1>
           <p className="xl-hotspot-subtitle">
-            Connect to XLINK Wi-Fi using your voucher code, username &amp; password, or by scanning the QR code on your voucher.
+            Connect to XLINK Wi-Fi using your username &amp; password, or by scanning the QR code on your ticket.
           </p>
 
           <section className="customer-access-panel xl-hotspot-card">
@@ -1083,22 +1055,12 @@ function LoginPage() {
               <button
                 type="button"
                 role="tab"
-                aria-selected={tab === "voucher"}
-                className={`xl-login-tab${tab === "voucher" ? " is-active" : ""}`}
-                onClick={() => switchTab("voucher")}
-              >
-                <Ticket size={15} aria-hidden="true" />
-                <span>Voucher</span>
-              </button>
-              <button
-                type="button"
-                role="tab"
                 aria-selected={tab === "credentials"}
                 className={`xl-login-tab${tab === "credentials" ? " is-active" : ""}`}
                 onClick={() => switchTab("credentials")}
               >
                 <KeyRound size={15} aria-hidden="true" />
-                <span>Username</span>
+                <span>Username &amp; Password</span>
               </button>
               <button
                 type="button"
@@ -1127,16 +1089,10 @@ function LoginPage() {
                       <dd>{authResult.voucher?.packageName || authResult.account?.packageName}</dd>
                     </div>
                   ) : null}
-                  {authResult.voucher?.voucherCode ? (
-                    <div>
-                      <dt>Voucher code</dt>
-                      <dd>{authResult.voucher.voucherCode}</dd>
-                    </div>
-                  ) : null}
-                  {authResult.account?.username || authResult.voucher?.username ? (
+                  {authResult.account?.username || authResult.voucher?.username || authResult.voucher?.voucherCode ? (
                     <div>
                       <dt>Username</dt>
-                      <dd>{authResult.account?.username || authResult.voucher?.username}</dd>
+                      <dd>{authResult.account?.username || authResult.voucher?.username || authResult.voucher?.voucherCode}</dd>
                     </div>
                   ) : null}
                   {authResult.voucher?.dataLimitBytes !== undefined ? (
@@ -1168,35 +1124,6 @@ function LoginPage() {
                   </Link>
                 </div>
               </div>
-            )}
-
-            {!authResult && tab === "voucher" && (
-              <form className="local-checkout-form" onSubmit={handleVoucherSubmit}>
-                <label>
-                  Voucher code
-                  <input
-                    autoComplete="off"
-                    placeholder="XL-XXXX-XXXX"
-                    value={voucherCode}
-                    onChange={(event) => setVoucherCode(event.target.value.toUpperCase())}
-                    required
-                  />
-                </label>
-                <label>
-                  {t("login.passwordLabel")}
-                  <input
-                    type="password"
-                    autoComplete="current-password"
-                    placeholder="Enter voucher password"
-                    value={voucherPassword}
-                    onChange={(event) => setVoucherPassword(event.target.value)}
-                    required
-                  />
-                </label>
-                <button className="purchase-button" type="submit" disabled={submitting}>
-                  {submitting ? "Connecting…" : "Connect"}
-                </button>
-              </form>
             )}
 
             {!authResult && tab === "credentials" && (
@@ -1232,7 +1159,7 @@ function LoginPage() {
               <QrScanner
                 busy={submitting}
                 onScan={(decoded) => void handleQrDecoded(decoded)}
-                onManualFallback={() => switchTab("voucher")}
+                onManualFallback={() => switchTab("credentials")}
               />
             )}
           </section>
@@ -2312,7 +2239,7 @@ function LocalAdminPage({ admin }: { admin: AdminIdentity }) {
       </section>}
       <div className="admin-table-wrap"><table className="admin-table">
         <thead><tr><th>Username</th><th>Package</th><th>Status</th><th>Created</th>{canManage && <th>Action</th>}</tr></thead>
-        <tbody>{data.vouchers.map((voucher) => <tr key={voucher.code}><td><div className="voucher-code-cell"><code>{voucher.code}</code><button className="admin-table-action-button voucher-copy-button" type="button" aria-label={`Copy voucher code ${voucher.code}`} onClick={() => void handleCopyVoucher(voucher.code)}>{copiedVoucherCode === voucher.code ? <Check size={14} /> : <Copy size={14} />}{copiedVoucherCode === voucher.code ? "Copied" : "Copy"}</button></div></td><td>{voucher.packageName}</td><td>{voucher.disabled ? "Disabled" : voucher.usedAt ? "Redeemed" : "Available"}</td><td>{formatDate(voucher.createdAt)}</td>{canManage && <td>{!voucher.disabled && !voucher.usedAt && <button className="admin-table-action-button" type="button" onClick={() => void handleDisable(() => disableLocalVoucher(voucher.code), "Voucher")}>Disable</button>}</td>}</tr>)}</tbody>
+        <tbody>{data.vouchers.map((voucher) => <tr key={voucher.code}><td><div className="voucher-code-cell"><code>{voucher.code}</code><button className="admin-table-action-button voucher-copy-button" type="button" aria-label={`Copy username ${voucher.code}`} onClick={() => void handleCopyVoucher(voucher.code)}>{copiedVoucherCode === voucher.code ? <Check size={14} /> : <Copy size={14} />}{copiedVoucherCode === voucher.code ? "Copied" : "Copy"}</button></div></td><td>{voucher.packageName}</td><td>{voucher.disabled ? "Disabled" : voucher.usedAt ? "Redeemed" : "Available"}</td><td>{formatDate(voucher.createdAt)}</td>{canManage && <td>{!voucher.disabled && !voucher.usedAt && <button className="admin-table-action-button" type="button" onClick={() => void handleDisable(() => disableLocalVoucher(voucher.code), "Voucher")}>Disable</button>}</td>}</tr>)}</tbody>
       </table></div>
     </>;
   } else if (data && pathname === "/admin/reports") {

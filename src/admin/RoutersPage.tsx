@@ -1200,7 +1200,7 @@ export function RoutersPage({ admin }: { admin: AdminIdentity }) {
                     </div>
 
                     {/* 4-step plain-English progress indicator */}
-                    <div className="xl-stage-list" aria-label="Router connection progress" style={{ gridTemplateColumns: "repeat(4, minmax(0, 1fr))" }}>
+                    <div className="xl-stage-list xl-stage-list--4" aria-label="Router connection progress">
                       {[
                         { num: 1, title: "Setting up router" },
                         { num: 2, title: "Connecting securely" },

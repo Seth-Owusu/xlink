@@ -477,10 +477,10 @@ export function SmsPage({ admin }: { admin: AdminIdentity }) {
         </div>
       </div>
 
-      <section className="xl-kpi-strip" style={{ marginBottom: 16 }}>
-        <div className="xl-kpi">
+      <section className="xl-kpi-strip" aria-label="SMS overview">
+        <div className="xl-kpi xl-kpi--blue">
           <span className="xl-kpi-label">Moolre provider</span>
-          <strong className="xl-kpi-value" style={{ fontSize: 18 }}>
+          <strong className="xl-kpi-value xl-kpi-value--compact">
             {status?.configured ? "Configured" : "Not configured"}
           </strong>
           <span className="xl-kpi-sub">
@@ -489,18 +489,18 @@ export function SmsPage({ admin }: { admin: AdminIdentity }) {
               : "Set MOOLRE_SMS_VAS_KEY & SENDER_ID"}
           </span>
         </div>
-        <div className="xl-kpi">
+        <div className="xl-kpi xl-kpi--emerald">
           <span className="xl-kpi-label">Sent today / month</span>
-          <strong className="xl-kpi-value" style={{ fontSize: 18 }}>
+          <strong className="xl-kpi-value xl-kpi-value--compact">
             {usage ? `${usage.todayCount} / ${usage.monthCount}` : "—"}
           </strong>
           <span className="xl-kpi-sub">
             {usage ? `${usage.sent} accepted · ${usage.failed} failed` : "Loading usage"}
           </span>
         </div>
-        <div className="xl-kpi">
+        <div className="xl-kpi xl-kpi--indigo">
           <span className="xl-kpi-label">By language</span>
-          <strong className="xl-kpi-value" style={{ fontSize: 18 }}>
+          <strong className="xl-kpi-value xl-kpi-value--compact">
             {usage ? `EN ${usage.byLanguage.en} · FR ${usage.byLanguage.fr}` : "—"}
           </strong>
           <span className="xl-kpi-sub">

@@ -16,24 +16,23 @@ interface VoucherCardProps {
 
 export function VoucherCard({ voucher, compact = false, hideActions = false }: VoucherCardProps) {
   const [sharedMessage, setSharedMessage] = useState("");
-  const displayCode = voucher.voucherCode || voucher.code || "—";
+  const displayUsername = voucher.username || voucher.voucherCode || voucher.code || "—";
 
   async function handleShare() {
-    // Share voucher details safely without placing raw passwords or signed QR tokens in plain URL query strings
+    // Share ticket details safely without placing raw passwords or signed QR tokens in plain URL query strings
     const summaryLines = [
-      `XLINK HOTSPOT Voucher`,
+      `XLINK HOTSPOT Ticket`,
       `Package: ${voucher.packageName}`,
-      `Voucher Code: ${displayCode}`,
-      `Username: ${voucher.username}`,
+      `Username: ${displayUsername}`,
       `Data: ${formatVoucherData(voucher.dataLimitBytes)} • Validity: ${formatVoucherDuration(voucher.durationSeconds)}`,
       voucher.expiresAt ? `Expires: ${new Date(voucher.expiresAt).toLocaleString()}` : "",
-      `Connect to XLINK Wi-Fi and enter your code and password at the captive portal.`,
+      `Connect to XLINK Wi-Fi and sign in with your username and password.`,
     ].filter(Boolean);
     const shareText = summaryLines.join("\n");
 
     try {
       if (typeof navigator !== "undefined" && typeof navigator.share === "function") {
-        await navigator.share({ title: `XLINK Voucher ${displayCode}`, text: shareText });
+        await navigator.share({ title: `XLINK Ticket ${displayUsername}`, text: shareText });
         setSharedMessage("Shared");
       } else if (typeof navigator !== "undefined" && navigator.clipboard) {
         await navigator.clipboard.writeText(shareText);
@@ -53,10 +52,10 @@ export function VoucherCard({ voucher, compact = false, hideActions = false }: V
     <article className={`xl-vcard ${compact ? "xl-vcard--compact" : ""}`}>
       <header className="xl-vcard-header">
         <div className="xl-vcard-brand">
-          <Wifi size={18} aria-hidden="true" />
+          <Wifi size={14} aria-hidden="true" />
           <div>
-            <span className="xl-vcard-brand-name">XLINK HOTSPOT</span>
-            <span className="xl-vcard-brand-sub">Wi-Fi Access Voucher</span>
+            <span className="xl-vcard-brand-name">XLINK</span>
+            <span className="xl-vcard-brand-sub">Wi-Fi Ticket</span>
           </div>
         </div>
         <div className="xl-vcard-price">
@@ -79,25 +78,20 @@ export function VoucherCard({ voucher, compact = false, hideActions = false }: V
             ) : null}
           </div>
 
-          <div className="xl-vcard-code-box">
-            <span className="xl-vcard-label">Voucher code</span>
-            <strong className="xl-vcard-code">{displayCode}</strong>
-          </div>
-
           <dl className="xl-vcard-creds">
             <div>
               <dt>Username</dt>
-              <dd>{voucher.username || "—"}</dd>
+              <dd>{displayUsername}</dd>
             </div>
             <div>
               <dt>Password</dt>
-              <dd>{voucher.password || "Hidden for security"}</dd>
+              <dd>{voucher.password || "Hidden"}</dd>
             </div>
           </dl>
 
           {voucher.expiresAt ? (
             <p className="xl-vcard-expiry">
-              Valid until <strong>{new Date(voucher.expiresAt).toLocaleString()}</strong>
+              Exp: <strong>{new Date(voucher.expiresAt).toLocaleDateString()}</strong>
             </p>
           ) : null}
         </div>
@@ -107,29 +101,23 @@ export function VoucherCard({ voucher, compact = false, hideActions = false }: V
             {voucher.qrDataUrl ? (
               <img
                 src={voucher.qrDataUrl}
-                alt={`QR login code for voucher ${displayCode}`}
+                alt={`QR login code for ${displayUsername}`}
                 className="xl-vcard-qr-img"
               />
             ) : (
-              <div className="xl-vcard-qr-placeholder">QR code unavailable</div>
+              <div className="xl-vcard-qr-placeholder">No QR</div>
             )}
           </div>
           <span className="xl-vcard-qr-caption">
-            <ShieldCheck size={12} aria-hidden="true" />
-            Scan to connect
+            <ShieldCheck size={10} aria-hidden="true" />
+            Scan
           </span>
-          {voucher.qrExpiresAt ? (
-            <span className="xl-vcard-qr-exp">
-              QR exp: {new Date(voucher.qrExpiresAt).toLocaleDateString()}
-            </span>
-          ) : null}
         </div>
       </div>
 
       <footer className="xl-vcard-footer">
         <p className="xl-vcard-instructions">
-          Connect to <strong>XLINK Wi-Fi</strong>, open the captive portal, and scan the QR code or
-          sign in with your voucher code / username and password. Keep credentials private.
+          Sign in on XLINK Wi-Fi with your username &amp; password or scan QR.
         </p>
 
         {!hideActions ? (
@@ -139,15 +127,15 @@ export function VoucherCard({ voucher, compact = false, hideActions = false }: V
               className="xl-vcard-btn xl-vcard-btn--primary"
               onClick={() => downloadVoucherPdf(voucher)}
             >
-              <Download size={14} aria-hidden="true" />
-              Download PDF
+              <Download size={12} aria-hidden="true" />
+              PDF
             </button>
             <button type="button" className="xl-vcard-btn" onClick={handlePrint}>
-              <Printer size={14} aria-hidden="true" />
+              <Printer size={12} aria-hidden="true" />
               Print
             </button>
             <button type="button" className="xl-vcard-btn" onClick={() => void handleShare()}>
-              {sharedMessage ? <Check size={14} aria-hidden="true" /> : <Share2 size={14} aria-hidden="true" />}
+              {sharedMessage ? <Check size={12} aria-hidden="true" /> : <Share2 size={12} aria-hidden="true" />}
               {sharedMessage || "Share"}
             </button>
           </div>

@@ -1323,10 +1323,9 @@ export function VouchersPage() {
                 onClick={() =>
                   downloadCsvFile(
                     "xlink-generated-vouchers.csv",
-                    ["Voucher Code", "Username", "Password", "Package", "Price (GHS)", "Data", "Validity", "Expires"],
+                    ["Username", "Password", "Package", "Price (GHS)", "Data", "Validity", "Expires"],
                     generated.map((v) => [
-                      String(v.voucherCode || v.code || ""),
-                      String(v.username || ""),
+                      String(v.username || v.voucherCode || v.code || ""),
                       String(v.password || ""),
                       String(v.packageName || ""),
                       (Number(v.pricePesewas || 0) / 100).toFixed(2),
@@ -1365,7 +1364,7 @@ export function VouchersPage() {
             className="xl-input xl-input--search"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search code, username, customer, package"
+            placeholder="Search username, customer, package"
             aria-label="Search vouchers"
           />
         </div>
@@ -1409,11 +1408,10 @@ export function VouchersPage() {
           onClick={() =>
             downloadCsvFile(
               "xlink-vouchers-report.csv",
-              ["Voucher Code", "Customer", "Username", "Package", "Price (GHS)", "Status", "Uses", "QR Status", "Created", "Redeemed", "Expires"],
+              ["Username", "Customer", "Package", "Price (GHS)", "Status", "Uses", "QR Status", "Created", "Redeemed", "Expires"],
               filtered.map((r) => [
-                String(r.voucherCode ?? "—"),
+                String(r.username || r.voucherCode || "—"),
                 String(r.customerPhone || r.customerName || "—"),
-                String(r.username ?? "—"),
                 String(r.packageName ?? "—"),
                 (Number(r.pricePesewas || 0) / 100).toFixed(2),
                 String(r.status ?? ""),
@@ -1449,9 +1447,8 @@ export function VouchersPage() {
             <table className="xl-table">
               <thead>
                 <tr>
-                  <th>Voucher code</th>
-                  <th>Customer</th>
                   <th>Username</th>
+                  <th>Customer</th>
                   <th>Package</th>
                   <th className="xl-num">Price</th>
                   <th>Created</th>
@@ -1465,9 +1462,8 @@ export function VouchersPage() {
               <tbody>
                 {filtered.map((row) => (
                   <tr key={row.id}>
-                    <td className="xl-mono"><strong>{row.voucherCode || "—"}</strong></td>
+                    <td className="xl-mono"><strong>{row.username || row.voucherCode || "—"}</strong></td>
                     <td>{row.customerPhone || row.customerName || "—"}</td>
-                    <td className="xl-mono">{row.username || "—"}</td>
                     <td>{row.packageName || "—"}</td>
                     <td className="xl-num xl-tabular">{formatGhs(row.pricePesewas || 0)}</td>
                     <td>{formatDateTime(row.createdAt)}</td>
@@ -1525,7 +1521,7 @@ export function VouchersPage() {
           >
             <div className="xl-modal-head">
               <div>
-                <h2 id="xl-voucher-detail-title">Voucher {detail.voucherCode || detail.id}</h2>
+                <h2 id="xl-voucher-detail-title">Ticket {detail.username || detail.voucherCode || detail.id}</h2>
                 <p>No password hashes or stored credentials are displayed. Use customer recovery for lost passwords.</p>
               </div>
               <button type="button" className="xl-btn xl-btn--sm" onClick={() => setDetail(null)} aria-label="Close">
@@ -1537,7 +1533,7 @@ export function VouchersPage() {
               <div className="xl-detail-grid">
                 <div><span>Status</span><strong className={`xl-status xl-status--${statusTone(detail.status)}`}>{plainStatusLabel(detail.status)}</strong></div>
                 <div><span>Package</span><strong>{detail.packageName || "—"}</strong></div>
-                <div><span>Username</span><strong className="xl-mono">{detail.username || "—"}</strong></div>
+                <div><span>Username</span><strong className="xl-mono">{detail.username || detail.voucherCode || "—"}</strong></div>
                 <div><span>Price</span><strong>{formatGhs(detail.pricePesewas || 0)}</strong></div>
                 <div><span>Data</span><strong>{formatVoucherData(detail.dataLimitBytes)}</strong></div>
                 <div><span>Validity</span><strong>{formatVoucherDuration(detail.durationSeconds)}</strong></div>

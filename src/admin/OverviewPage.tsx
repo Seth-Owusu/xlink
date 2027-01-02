@@ -150,19 +150,19 @@ function buildRevenueSeries(
 function RevenueSvgChart({ points }: { points: ChartPoint[] }) {
   const maxVal = Math.max(...points.map((p) => p.amountPesewas), 1);
   const width = 680;
-  const height = 200;
-  const padX = 24;
+  const height = 210;
+  const padX = 28;
   const padTop = 18;
-  const padBottom = 30;
+  const padBottom = 34;
   const plotW = width - padX * 2;
   const plotH = height - padTop - padBottom;
   const count = Math.max(points.length, 1);
   const step = plotW / count;
-  const barW = Math.max(4, Math.min(28, step * 0.62));
-  const labelStride = Math.max(1, Math.ceil(points.length / 7));
+  const barW = Math.max(5, Math.min(30, step * 0.6));
+  const labelStride = Math.max(1, Math.ceil(points.length / 6));
 
   return (
-    <svg viewBox={`0 0 ${width} ${height}`} role="img" aria-label="Revenue bar chart">
+    <svg viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="xMidYMid meet" role="img" aria-label="Revenue bar chart">
       {[0, 0.5, 1].map((ratio) => {
         const y = padTop + plotH * (1 - ratio);
         return (
@@ -172,15 +172,17 @@ function RevenueSvgChart({ points }: { points: ChartPoint[] }) {
             y1={y}
             x2={width - padX}
             y2={y}
-            stroke="#e5e7eb"
+            stroke="#e2e8f0"
             strokeWidth="1"
+            strokeDasharray={ratio > 0 ? "3 3" : undefined}
           />
         );
       })}
       {points.map((pt, i) => {
-        const h = pt.amountPesewas > 0 ? Math.max(3, (pt.amountPesewas / maxVal) * plotH) : 0;
+        const h = pt.amountPesewas > 0 ? Math.max(4, (pt.amountPesewas / maxVal) * plotH) : 2;
         const x = padX + i * step + (step - barW) / 2;
         const y = padTop + plotH - h;
+        const showLabel = i % labelStride === 0 || (i === points.length - 1 && (points.length - 1) % labelStride >= Math.ceil(labelStride / 2));
         return (
           <g key={pt.key}>
             <title>{`${pt.label}: ${formatGhs(pt.amountPesewas)} (${pt.count} paid)`}</title>
@@ -189,16 +191,16 @@ function RevenueSvgChart({ points }: { points: ChartPoint[] }) {
               y={y}
               width={barW}
               height={h}
-              rx="3"
-              fill={pt.amountPesewas > 0 ? "#0f1115" : "#e5e7eb"}
+              rx="4"
+              fill={pt.amountPesewas > 0 ? "#2563eb" : "#e2e8f0"}
             />
-            {i % labelStride === 0 || i === points.length - 1 ? (
+            {showLabel ? (
               <text
                 x={x + barW / 2}
-                y={height - 10}
+                y={height - 12}
                 textAnchor="middle"
                 fontSize="11"
-                fill="#5c6470"
+                fill="#526074"
               >
                 {pt.label}
               </text>
@@ -407,32 +409,47 @@ export function OverviewPage() {
 
       {/* 6 Business Metrics */}
       <section className="xl-kpi-strip" aria-label="Business summary">
-        <Link to="/admin/payments" className="xl-kpi">
-          <span className="xl-kpi-label">Revenue today</span>
+        <Link to="/admin/payments" className="xl-kpi xl-kpi--emerald">
+          <div className="xl-kpi-head">
+            <span className="xl-kpi-label">Revenue today</span>
+            <span className="xl-kpi-icon" aria-hidden="true"><CreditCard size={15} /></span>
+          </div>
           <strong className="xl-kpi-value">{formatGhs(summary.revenueTodayPesewas)}</strong>
           <span className="xl-kpi-sub">
             {summary.paymentsToday ?? 0} paid · {formatGhs(summary.revenueMonthPesewas)} this month
           </span>
         </Link>
-        <Link to="/admin/customers" className="xl-kpi">
-          <span className="xl-kpi-label">Active customers</span>
+        <Link to="/admin/customers" className="xl-kpi xl-kpi--blue">
+          <div className="xl-kpi-head">
+            <span className="xl-kpi-label">Active customers</span>
+            <span className="xl-kpi-icon" aria-hidden="true"><Users size={15} /></span>
+          </div>
           <strong className="xl-kpi-value">{summary.activeSessions}</strong>
           <span className="xl-kpi-sub">Active Wi-Fi sessions</span>
         </Link>
-        <Link to="/admin/customers" className="xl-kpi">
-          <span className="xl-kpi-label">Total customers</span>
+        <Link to="/admin/customers" className="xl-kpi xl-kpi--indigo">
+          <div className="xl-kpi-head">
+            <span className="xl-kpi-label">Total customers</span>
+            <span className="xl-kpi-icon" aria-hidden="true"><Users size={15} /></span>
+          </div>
           <strong className="xl-kpi-value">{summary.totalCustomers}</strong>
           <span className="xl-kpi-sub">Registered customer accounts</span>
         </Link>
-        <Link to="/admin/vouchers" className="xl-kpi">
-          <span className="xl-kpi-label">Active vouchers</span>
+        <Link to="/admin/vouchers" className="xl-kpi xl-kpi--amber">
+          <div className="xl-kpi-head">
+            <span className="xl-kpi-label">Active vouchers</span>
+            <span className="xl-kpi-icon" aria-hidden="true"><Ticket size={15} /></span>
+          </div>
           <strong className="xl-kpi-value">{activeVouchers}</strong>
           <span className={`xl-kpi-sub${vouchers.length > 0 && unusedVouchers < 5 ? " xl-kpi-sub--warn" : ""}`}>
             {unusedVouchers} unused ready to sell
           </span>
         </Link>
-        <Link to="/admin/routers" className="xl-kpi">
-          <span className="xl-kpi-label">Connected routers</span>
+        <Link to="/admin/routers" className="xl-kpi xl-kpi--teal">
+          <div className="xl-kpi-head">
+            <span className="xl-kpi-label">Connected routers</span>
+            <span className="xl-kpi-icon" aria-hidden="true"><RouterIcon size={15} /></span>
+          </div>
           <strong className="xl-kpi-value">
             {connectedRouters} / {summary.totalRouters}
           </strong>
@@ -446,8 +463,11 @@ export function OverviewPage() {
                   : "Management API verified"}
           </span>
         </Link>
-        <Link to="/admin/payments" className="xl-kpi">
-          <span className="xl-kpi-label">Pending payments</span>
+        <Link to="/admin/payments" className="xl-kpi xl-kpi--rose">
+          <div className="xl-kpi-head">
+            <span className="xl-kpi-label">Pending payments</span>
+            <span className="xl-kpi-icon" aria-hidden="true"><AlertTriangle size={15} /></span>
+          </div>
           <strong className="xl-kpi-value">{pendingPayments}</strong>
           <span className={`xl-kpi-sub${summary.failedTransactions > 0 ? " xl-kpi-sub--warn" : ""}`}>
             {summary.failedTransactions} failed total

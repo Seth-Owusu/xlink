@@ -166,17 +166,17 @@ export function QrScanner({
       if (errName === "NotAllowedError" || errName === "PermissionDeniedError") {
         setErrorMessage(
           labels.denied ||
-            "Camera permission was denied. Allow camera access in your browser settings or enter your voucher code manually.",
+            "Camera permission was denied. Allow camera access in your browser settings or sign in with your username and password.",
         );
       } else if (errName === "NotFoundError" || errName === "DevicesNotFoundError") {
         setErrorMessage(
           labels.unavailable ||
-            "No camera was found on this device. Please sign in manually using your voucher code or username.",
+            "No camera was found on this device. Please sign in manually using your username and password.",
         );
       } else {
         setErrorMessage(
           labels.unavailable ||
-            "Unable to start the camera. Close other apps using the camera or enter your voucher code manually.",
+            "Unable to start the camera. Close other apps using the camera or sign in with your username and password.",
         );
       }
     }

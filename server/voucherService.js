@@ -361,7 +361,7 @@ export function createVoucherService({
         const record = devStorage.devData.insertVoucherRecord({
           voucherCode,
           tokenHash,
-          username: credentials.username,
+          username: voucherCode,
           passwordHash,
           packageId: String(plan._id ?? plan.id),
           packageSnapshot,
@@ -397,7 +397,7 @@ export function createVoucherService({
           id: record.id,
           code: voucherCode,
           voucherCode,
-          username: credentials.username,
+          username: voucherCode,
           password: credentials.password,
           packageId: String(plan._id ?? plan.id),
           packageName: packageSnapshot.name,
@@ -429,7 +429,7 @@ export function createVoucherService({
         const created = await Voucher.create({
           tokenHash,
           voucherCode,
-          username: credentials.username,
+          username: voucherCode,
           passwordHash,
           packageId: plan._id,
           packageSnapshot,
@@ -466,7 +466,7 @@ export function createVoucherService({
           id: String(created._id),
           code: voucherCode,
           voucherCode,
-          username: credentials.username,
+          username: voucherCode,
           password: credentials.password,
           packageId: String(plan._id),
           packageName: packageSnapshot.name,
@@ -1358,13 +1358,21 @@ export function createVoucherService({
     }
     const now = new Date();
     const upperUser = rawUser.toUpperCase();
+    const cleanCode = normalizeVoucherCode(rawUser);
+    const formattedCode = formatVoucherCode(rawUser);
 
-    // First check voucher-linked username entitlement
+    // First check voucher-linked username or voucher code (username acts as voucher code)
     let voucher = null;
     if (isUsingDevStorage()) {
-      voucher = devStorage.devData.findRawVoucherByUsername(upperUser);
+      voucher =
+        devStorage.devData.findRawVoucherByUsername(upperUser) ||
+        (cleanCode ? devStorage.devData.findRawVoucherByCode(formattedCode) : null) ||
+        (cleanCode ? devStorage.devData.findRawVoucherByCode(cleanCode) : null);
     } else {
-      voucher = await Voucher.findOne({ username: upperUser }).select("+passwordHash").lean();
+      const orFilters = [{ username: upperUser }];
+      if (formattedCode) orFilters.push({ voucherCode: formattedCode }, { tokenHash: hashSecret(formattedCode) });
+      if (cleanCode && cleanCode !== formattedCode) orFilters.push({ voucherCode: cleanCode }, { tokenHash: hashSecret(cleanCode) });
+      voucher = await Voucher.findOne({ $or: orFilters }).select("+passwordHash +tokenHash").lean();
       if (voucher?.hotspotAccountId) {
         const acct = await HotspotAccount.findById(voucher.hotspotAccountId).select("accessStatus totalBytes dataLimitBytes expiresAt").lean();
         if (acct) {

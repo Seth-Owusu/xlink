@@ -8817,7 +8817,7 @@ a:focus-visible {
 
 .xl-login-tabs {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 6px;
   padding: 4px;
   margin-bottom: 16px;
@@ -9038,112 +9038,105 @@ a:focus-visible {
   cursor: not-allowed;
 }
 
-/* Reusable Printable Voucher Card */
+/* Reusable Compact Printable Ticket Card */
 .xl-vcard {
   border: 1px solid #cbd5e1;
-  border-radius: 14px;
+  border-radius: 10px;
   overflow: hidden;
   background: #ffffff;
   color: #0f172a;
-  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.06);
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.05);
   break-inside: avoid;
+  font-size: 12px;
 }
 
 .xl-vcard-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding: 12px 16px;
+  gap: 8px;
+  padding: 7px 11px;
   background: #0f172a;
   color: #ffffff;
+  border-bottom: 2px solid #2563eb;
 }
 
 .xl-vcard-brand {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 7px;
+  min-width: 0;
 }
 
 .xl-vcard-brand-name {
   display: block;
-  font-size: 14px;
+  font-size: 12px;
   font-weight: 800;
   letter-spacing: 0.04em;
+  line-height: 1.1;
 }
 
 .xl-vcard-brand-sub {
   display: block;
-  font-size: 11px;
+  font-size: 9.5px;
   color: #cbd5e1;
+  line-height: 1.15;
 }
 
 .xl-vcard-price {
-  font-size: 15px;
+  font-size: 12.5px;
   font-weight: 700;
   white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
 
 .xl-vcard-body {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 136px;
-  gap: 14px;
-  padding: 14px 16px;
+  grid-template-columns: minmax(0, 1fr) 88px;
+  gap: 10px;
+  padding: 10px 11px;
   align-items: start;
+}
+
+.xl-vcard-info {
+  min-width: 0;
 }
 
 .xl-vcard-package {
   margin: 0;
-  font-size: 16px;
+  font-size: 13px;
   font-weight: 700;
   color: #0f172a;
+  line-height: 1.25;
+  overflow-wrap: anywhere;
 }
 
 .xl-vcard-meta {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
-  margin-top: 4px;
-  font-size: 12px;
-  color: #475569;
-}
-
-.xl-vcard-code-box {
-  margin-top: 12px;
-  padding: 8px 10px;
-  border-radius: 10px;
-  border: 1px solid #cbd5e1;
-  background: #f8fafc;
-}
-
-.xl-vcard-label {
-  display: block;
-  font-size: 10px;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-  color: #64748b;
-}
-
-.xl-vcard-code {
-  display: block;
+  gap: 4px;
   margin-top: 2px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 17px;
-  font-weight: 800;
-  letter-spacing: 0.06em;
-  color: #0f172a;
+  font-size: 10.5px;
+  color: #475569;
 }
 
 .xl-vcard-creds {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px;
-  margin: 10px 0 0;
+  grid-template-columns: 1fr;
+  gap: 6px;
+  margin: 8px 0 0;
+}
+
+.xl-vcard-creds > div {
+  padding: 5px 8px;
+  border-radius: 7px;
+  border: 1px solid #e2e8f0;
+  background: #f8fafc;
+  min-width: 0;
 }
 
 .xl-vcard-creds dt {
-  font-size: 10px;
+  font-size: 9px;
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.05em;
@@ -9151,17 +9144,18 @@ a:focus-visible {
 }
 
 .xl-vcard-creds dd {
-  margin: 2px 0 0;
+  margin: 1px 0 0;
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 700;
+  color: #0f172a;
   word-break: break-all;
 }
 
 .xl-vcard-expiry {
-  margin: 10px 0 0;
-  font-size: 11.5px;
-  color: #475569;
+  margin: 6px 0 0;
+  font-size: 10px;
+  color: #64748b;
 }
 
 .xl-vcard-qr-col {
@@ -9172,10 +9166,10 @@ a:focus-visible {
 }
 
 .xl-vcard-qr-frame {
-  width: 126px;
-  height: 126px;
-  padding: 6px;
-  border-radius: 10px;
+  width: 82px;
+  height: 82px;
+  padding: 4px;
+  border-radius: 8px;
   border: 1px solid #e2e8f0;
   background: #ffffff;
   display: flex;
@@ -9190,16 +9184,16 @@ a:focus-visible {
 }
 
 .xl-vcard-qr-placeholder {
-  font-size: 11px;
+  font-size: 10px;
   color: #94a3b8;
 }
 
 .xl-vcard-qr-caption {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  margin-top: 6px;
-  font-size: 10.5px;
+  gap: 3px;
+  margin-top: 4px;
+  font-size: 9.5px;
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.04em;
@@ -9207,58 +9201,60 @@ a:focus-visible {
 }
 
 .xl-vcard-qr-exp {
-  margin-top: 2px;
-  font-size: 10px;
+  margin-top: 1px;
+  font-size: 9px;
   color: #64748b;
 }
 
 .xl-vcard-footer {
-  padding: 10px 16px 12px;
+  padding: 7px 11px 8px;
   border-top: 1px solid #e2e8f0;
   background: #f8fafc;
 }
 
 .xl-vcard-instructions {
   margin: 0;
-  font-size: 11.5px;
-  line-height: 1.45;
+  font-size: 10px;
+  line-height: 1.35;
   color: #475569;
 }
 
 .xl-vcard-actions {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
-  margin-top: 10px;
+  gap: 6px;
+  margin-top: 7px;
 }
 
 .xl-vcard-btn {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  min-height: 32px;
-  padding: 0 11px;
-  border-radius: 8px;
+  gap: 4px;
+  min-height: 28px;
+  padding: 0 9px;
+  border-radius: 6px;
   border: 1px solid #cbd5e1;
   background: #ffffff;
   color: #0f172a;
-  font-size: 12px;
+  font-size: 11px;
   font-weight: 600;
   cursor: pointer;
 }
 
 .xl-vcard-btn--primary {
-  background: #0f172a;
-  border-color: #0f172a;
+  background: #2563eb;
+  border-color: #2563eb;
   color: #ffffff;
 }
 
 @media (max-width: 520px) {
   .xl-vcard-body {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr) 74px;
+    gap: 8px;
   }
-  .xl-vcard-qr-col {
-    order: -1;
+  .xl-vcard-qr-frame {
+    width: 72px;
+    height: 72px;
   }
   .xl-hotspot-summary {
     grid-template-columns: 1fr;
